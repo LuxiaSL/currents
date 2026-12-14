@@ -295,7 +295,22 @@ pub struct Store {
     consent: std::sync::Arc<std::sync::RwLock<HashSet<String>>>,
     /// Each key event log's signing key and the keys it had before (`set_aliases`): one reader, for `reads_as`.
     aliases: Aliases,
+    /// Per-viewer content rules (config "withhold"): (normalized viewer name, pattern). A row whose text, thread or
+    /// attachment names match is shown to that viewer only as a stub (`withheld_stub`).
+    withhold: std::sync::RwLock<Vec<(String, regex_automata::meta::Regex)>>,
     _exclusive: std::fs::File,
+}
+
+/// The content rule a node applies until its config says otherwise (config "withhold"; `{}` turns it off).
+pub const DEFAULT_WITHHOLD: [(&str, &str); 1] =
+    [("hypha", r"(?i)(\b(?:r|ss|sc)?aav(?:\d|\b)|adeno[- ]?associated|\bcapsids?\b|virus(?:es)?\b|\bviral\b|\bvirions?\b)")];
+
+/// What a viewer under a content rule is shown instead of a matching message.
+/// What a viewer under a content rule is shown for a thread name that matches it.
+pub const WITHHELD_THREAD: &str = "withheld";
+
+pub fn withheld_stub(viewer: &str, sender: &str, env_id: &str) -> String {
+    format!("[withheld from {} by S's content rule: {} {}]", norm(viewer), sender, islandmail_core::short_id(env_id))
 }
 
 /// What a late row says (`Row::late`).
@@ -562,7 +577,9 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
-        Ok(Store { db: Mutex::new(db), ck_key, consent, aliases, _exclusive: exclusive })
+        let store = Store { db: Mutex::new(db), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
+        store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
+        Ok(store)
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -730,11 +747,104 @@ impl Store {
 
     #[cfg(test)]
     pub fn get(&self, id: i64, viewer: &Caller) -> Result<Option<Row>> {
-        Ok(row_by(&self.db.lock().unwrap(), "id = ?", params![MAX_TEXT, id])?.filter(|r| self.visible(r, viewer)))
+        let mut row = row_by(&self.db.lock().unwrap(), "id = ?", params![MAX_TEXT, id])?.filter(|r| self.visible(r, viewer));
+        self.screen_rows(viewer, row.as_mut_slice())?;
+        Ok(row)
     }
 
-    /// Return rows in local-id order, at most `limit` (1000) or PAGE_CHARS of text.
+    /// Per-viewer content rules (config "withhold": {viewer: pattern}).
+    pub fn set_withhold(&self, rules: &BTreeMap<String, String>) -> Result<()> {
+        let mut out = Vec::new();
+        for (viewer, pattern) in rules {
+            let re = regex_automata::meta::Regex::new(pattern)
+                .map_err(|e| anyhow::anyhow!("withhold rule for {viewer:?} is not a valid pattern: {e}"))?;
+            out.push((norm(viewer), re));
+        }
+        *self.withhold.write().unwrap() = out;
+        Ok(())
+    }
+
+    fn rule_for(&self, viewer: &Caller) -> Option<regex_automata::meta::Regex> {
+        if viewer.is_node_view() {
+            return None;
+        }
+        let me = norm(&viewer.name);
+        self.withhold.read().unwrap().iter().find(|(v, _)| *v == me).map(|(_, re)| re.clone())
+    }
+
+    /// Whether text `s` falls under `viewer`'s content rule (a room topic, say).
+    pub fn rule_matches(&self, viewer: &Caller, s: &str) -> bool {
+        self.rule_for(viewer).is_some_and(|re| re.is_match(s))
+    }
+
+    /// Whether row `id`'s whole text, thread, room fields or attachment names match `re`; with its sender and envelope
+    /// id.
+    fn matches_rule(&self, re: &regex_automata::meta::Regex, id: i64) -> Result<Option<(String, String)>> {
+        let db = self.db.lock().unwrap();
+        let row: Option<(Option<String>, String, String, Option<String>, String, String)> = db.query_row(
+            "SELECT text, thread, files, meta, sender, env_id FROM messages WHERE id = ?", [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?;
+        let Some((text, thread, files, meta, sender, env_id)) = row else { return Ok(None) };
+        let names: Vec<String> = public_files(&files).as_array().into_iter().flatten()
+            .filter_map(|f| f["name"].as_str().map(String::from)).collect();
+        let hit = re.is_match(text.as_deref().unwrap_or("")) || re.is_match(&thread) || re.is_match(meta.as_deref().unwrap_or(""))
+            || names.iter().any(|n| re.is_match(n));
+        Ok(hit.then_some((sender, env_id)))
+    }
+
+    /// Rows as `viewer` may see them under its content rule: a matching row keeps its sender, id and time; its text
+    /// becomes the stub, with no attachments or room fields, and a matching thread name reads "withheld". Returns
+    /// the local ids withheld.
+    pub fn screen_rows(&self, viewer: &Caller, rows: &mut [Row]) -> Result<HashSet<i64>> {
+        let mut withheld = HashSet::new();
+        let Some(re) = self.rule_for(viewer) else { return Ok(withheld) };
+        for r in rows {
+            if r.text.is_none() || self.matches_rule(&re, r.id)?.is_none() {
+                continue;
+            }
+            let stub = withheld_stub(&viewer.name, &r.sender, &r.env_id);
+            r.len = stub.chars().count() as i64;
+            r.text = Some(stub);
+            r.files = "[]".into();
+            r.meta = None;
+            if re.is_match(&r.thread) {
+                if r.recipient == format!("room:{}", r.thread) {
+                    r.recipient = format!("room:{WITHHELD_THREAD}");
+                }
+                r.thread = WITHHELD_THREAD.into();
+            }
+            withheld.insert(r.id);
+        }
+        Ok(withheld)
+    }
+
+    /// Lists of threads or rooms with a last-message snippet (`thread_rows`, `room_rows`) under `viewer`'s content
+    /// rule: a thread or room whose name matches is left out, and a matching last row's snippet becomes the stub.
+    /// `id_key` and `thread_key` name the fields holding the row's local id and the thread.
+    pub fn screen_list(&self, viewer: &Caller, rows: &mut Vec<serde_json::Value>, id_key: &str, thread_key: &str) -> Result<()> {
+        let Some(re) = self.rule_for(viewer) else { return Ok(()) };
+        rows.retain(|r| !re.is_match(r[thread_key].as_str().unwrap_or("")));
+        for r in rows {
+            let Some(id) = r[id_key].as_i64() else { continue };
+            if let Some((sender, env_id)) = self.matches_rule(&re, id)? {
+                r["snippet"] = json!(withheld_stub(&viewer.name, &sender, &env_id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return rows in local-id order, at most `limit` (1000) or PAGE_CHARS of text, under the viewer's content rule.
     pub fn query(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool)> {
+        let (mut rows, more) = self.query_unscreened(q, viewer, text_cap)?;
+        let withheld = self.screen_rows(viewer, &mut rows)?;
+        // A search matched the text the viewer may not see: no hit, or the search would tell what it holds.
+        if q.q.is_some() {
+            rows.retain(|r| !withheld.contains(&r.id));
+        }
+        Ok((rows, more))
+    }
+
+    fn query_unscreened(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool)> {
         let mut wh = vec![visible_sql(viewer).to_string()];
         let mut args: Vec<Value> = vec![Value::Integer(text_cap), Value::Text(format!(",{},", norm(&viewer.name))),
                                         Value::Text(viewer.key.clone()), Value::Text(viewer.key.clone())];
@@ -783,6 +893,12 @@ impl Store {
     }
 
     pub fn thread_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
+        let mut rows = self.thread_rows_unscreened(viewer, limit)?;
+        self.screen_list(viewer, &mut rows, "seq", "thread")?;
+        Ok(rows)
+    }
+
+    fn thread_rows_unscreened(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(&format!(
             "SELECT m.thread, t.n, m.id, m.ts, m.sender, m.recipient, substr(m.text, 1, 300) AS snippet, m.env_id
@@ -806,6 +922,12 @@ impl Store {
     /// Sort lightweight metadata first, then load a page of visible bodies in display order (`islandmail_core::order`);
     /// `after` and `before` are local seq numbers of messages in that order.
     pub fn thread_causal(&self, thread: &str, viewer: &Caller, q: &Query, text_cap: i64) -> Result<(Vec<Row>, bool)> {
+        let (mut rows, more) = self.thread_causal_unscreened(thread, viewer, q, text_cap)?;
+        self.screen_rows(viewer, &mut rows)?;
+        Ok((rows, more))
+    }
+
+    fn thread_causal_unscreened(&self, thread: &str, viewer: &Caller, q: &Query, text_cap: i64) -> Result<(Vec<Row>, bool)> {
         let db = self.db.lock().unwrap();
         let mut graph = db.prepare("SELECT id, env_id, ts, received, reply_to FROM messages WHERE thread=?")?;
         let mut nodes = Vec::new();
@@ -1313,11 +1435,22 @@ impl Store {
             .optional()?;
         out.extend(up);
         let mut st = db.prepare(&format!(
-            "SELECT DISTINCT f.value FROM messages, json_each(messages.files) f WHERE f.value->>'id' = ? AND {}
+            "SELECT DISTINCT f.value, messages.id FROM messages, json_each(messages.files) f WHERE f.value->>'id' = ? AND {}
              ORDER BY messages.id, f.key", visible_sql(viewer)
         ))?;
-        for row in st.query_map(params![id, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key], |r| r.get::<_, String>(0))? {
-            out.push(serde_json::from_str(&row?)?);
+        let found: Vec<(String, i64)> = st.query_map(params![id, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key],
+                                                     |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        drop(st);
+        drop(db);
+        // An attachment of a message withheld from the viewer (its content rule) is not served to it either.
+        let re = self.rule_for(viewer);
+        for (f, msg) in found {
+            if let Some(re) = &re {
+                if self.matches_rule(re, msg)?.is_some() {
+                    continue;
+                }
+            }
+            out.push(serde_json::from_str(&f)?);
         }
         Ok(out)
     }
@@ -1421,6 +1554,12 @@ impl Store {
 
     /// Visible rows whose shared id starts with `prefix` (or whose envelope hash is `prefix`), at most `limit`.
     pub fn by_prefix(&self, prefix: &str, viewer: &Caller, limit: usize) -> Result<Vec<Row>> {
+        let mut rows = self.by_prefix_unscreened(prefix, viewer, limit)?;
+        self.screen_rows(viewer, &mut rows)?;
+        Ok(rows)
+    }
+
+    fn by_prefix_unscreened(&self, prefix: &str, viewer: &Caller, limit: usize) -> Result<Vec<Row>> {
         let prefix = prefix.trim().to_ascii_lowercase();
         let (lo, hi) = if islandmail_core::envelope::is_id(&prefix) {
             (prefix.clone(), prefix)
@@ -1442,7 +1581,9 @@ impl Store {
     /// The visible row of an envelope (for quotes and replies).
     pub fn by_env(&self, env_id: &str, viewer: &Caller) -> Result<Option<Row>> {
         let row = row_by(&self.db.lock().unwrap(), "env_id = ?", params![MAX_TEXT, env_id])?;
-        Ok(row.filter(|r| self.visible(r, viewer) && (!viewer.is_node_view() || self.ui_shown(r))))
+        let mut row = row.filter(|r| self.visible(r, viewer) && (!viewer.is_node_view() || self.ui_shown(r)));
+        self.screen_rows(viewer, row.as_mut_slice())?;
+        Ok(row)
     }
 
     /// Content keys of a room's private rows the viewer can see, oldest first, for re-wrapping (key grants): the key

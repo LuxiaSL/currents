@@ -18,7 +18,9 @@ use crate::api::{bearer, AppState};
 use crate::node::{ApiError, Caller, Node};
 use crate::store::{Query, Row};
 
-const PUSH_TEXT: usize = 20_000;
+/// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
+/// to `get` the message for all of it (`format_message`).
+const PUSH_TEXT: usize = 4_000;
 const EXPIRED: &str = "session expired or membership changed";
 const MAX_WS_FRAME: usize = 1_000_000;
 const MAX_RPCS_PER_FRAME: usize = 20;
@@ -369,7 +371,9 @@ impl Conn {
                     "protocolVersion": pv.unwrap_or_else(|| "2024-11-05".into()),
                     "capabilities": caps,
                     "serverInfo": { "name": "islandmail", "version": concat!("islandmail-node-", env!("CARGO_PKG_VERSION")) },
-                    "instructions": format!("{INSTRUCTIONS} You are {} ({}).", self.who.name, self.who.sub),
+                    // The untrusted-content notice once here, not on every pushed message (the host wraps each one as
+                    // external content, naming its signed sender).
+                    "instructions": format!("{} {INSTRUCTIONS} You are {} ({}).", crate::node::UNTRUSTED, self.who.name, self.who.sub),
                 }));
             }
             "notifications/initialized" => {
@@ -788,7 +792,7 @@ impl Conn {
         let (tags, meta) = self.tags(r);
         json!({ "channelId": format!("room:{}", r.thread), "messageId": islandmail_core::short_id(&r.env_id),
                 "author": { "id": r.sender_sub, "name": r.sender }, "timestamp": r.ts,
-                "content": [{ "type": "text", "text": self.node.fmt_all(std::slice::from_ref(r), PUSH_TEXT) }], "metadata": meta, "tags": tags })
+                "content": [{ "type": "text", "text": self.node.fmt_one(r, PUSH_TEXT, &self.who.name) }], "metadata": meta, "tags": tags })
     }
 
     /// Deliver the next message after the cursor: on a channel the host has open, every room message (ambient
@@ -839,7 +843,7 @@ impl Conn {
     fn push(&mut self, r: &Row) {
         let event_id = format!("mail-{}", r.id);
         let rpc = format!("push-{event_id}-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<6>()));
-        let text = self.node.fmt_all(std::slice::from_ref(r), PUSH_TEXT);
+        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name);
         let (tags, meta) = self.tags(r);
         let mut o = json!({ "server": "islandmail", "messageId": islandmail_core::short_id(&r.env_id), "seq": r.id, "thread": r.thread, "from": r.sender,
                             "to": r.recipient, "verified": true, "authorId": r.sender_sub, "authorName": r.sender });
@@ -1077,6 +1081,118 @@ mod tests {
         let out = sent(&mut c);
         let changed = out.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
         assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2");
+    }
+
+    /// S, 12-13: the 210-character untrusted-content notice was repeated on every pushed message. It goes once, in
+    /// the server instructions; a push or channel message renders the message alone (its header says "untrusted mail
+    /// from"), cut at PUSH_TEXT with a note to `get` the rest. Tool reads keep the notice.
+    #[test]
+    fn pushes_carry_the_message_alone_and_the_notice_comes_once() {
+        let (node, who, mut c) = registered_conn();
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }).to_string());
+        let init = sent(&mut c).into_iter().find(|m| m["id"] == 1).unwrap();
+        assert!(init["result"]["instructions"].as_str().unwrap().starts_with(crate::node::UNTRUSTED));
+        let long = "x".repeat(PUSH_TEXT + 500);
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": long })).unwrap();
+        let row = node.store.query(&Query { after: Some(p.row.id - 1), limit: Some(1), ..Default::default() }, &c.who, PUSH_TEXT as i64)
+            .unwrap().0.remove(0);
+        let short = islandmail_core::short_id(&row.env_id);
+        let text = c.incoming_message(&row)["content"][0]["text"].as_str().unwrap().to_string();
+        // S, 12-14: the header is "ID THREAD HH:MMZ:" (and "to ..." when the mail is addressed to more than the agent);
+        // the host's wrapper already names the signed sender and marks it external.
+        let header = format!("{short} t {}Z to all:", &row.ts[11..16]);
+        assert!(text.starts_with(&format!("{header}\n> xxx")) && !text.contains("untrusted mail from")
+                && !text.contains(crate::node::UNTRUSTED), "{}", &text[..120]);
+        assert!(text.contains(&format!("[… 500 more characters; get {short} for all of it]")), "{}", &text[text.len() - 200..]);
+        c.push(&row);
+        let pushed = sent(&mut c).into_iter().find(|m| m["method"] == "push/event").unwrap();
+        assert_eq!(pushed["params"]["payload"]["content"][0]["text"], json!(text));
+        assert!(node.fmt_all(std::slice::from_ref(&row), PUSH_TEXT).starts_with(crate::node::UNTRUSTED), "tool reads keep the notice");
+    }
+
+    /// S, 12-14: mail matching a viewer's content rule (config "withhold"; by default one for hypha) reaches that
+    /// viewer only as a stub, in pushes, channel messages and every read; other mail and other viewers are unchanged.
+    #[test]
+    fn a_viewer_under_a_content_rule_gets_only_a_stub() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let hit = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "new AAV capsid data" })).unwrap();
+        let miss = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "lunch at noon" })).unwrap();
+        // The same key read as hypha (the default rule's viewer) and as alice (no rule).
+        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        let stub = crate::store::withheld_stub("hypha", "a.alice", &hit.row.env_id);
+        let q = Query { after: Some(hit.row.id - 1), ..Default::default() };
+        let (rows, _) = node.store.query(&q, &hypha, PUSH_TEXT as i64).unwrap();
+        assert_eq!(rows[0].text.as_deref(), Some(stub.as_str()));
+        assert_eq!(rows[1].text.as_deref(), Some("lunch at noon"), "other mail is unchanged");
+        let (as_alice, _) = node.store.query(&q, &who, PUSH_TEXT as i64).unwrap();
+        assert_eq!(as_alice[0].text.as_deref(), Some("new AAV capsid data"), "other viewers are unaffected");
+        // Push, channel message and the tool reads.
+        let mut c = Conn::new(node.clone(), hypha.clone());
+        c.mcpl = true;
+        let incoming = c.incoming_message(&rows[0])["content"][0]["text"].as_str().unwrap().to_string();
+        c.push(&rows[0]);
+        let pushed = sent(&mut c).into_iter().find(|m| m["method"] == "push/event").unwrap();
+        let pushed = pushed["params"]["payload"]["content"][0]["text"].as_str().unwrap().to_string();
+        let short = islandmail_core::short_id(&hit.row.env_id);
+        let reads = ["inbox", "thread", "threads", "get", "search"].map(|t| {
+            let args = match t { "thread" => json!({ "thread": "t" }), "get" => json!({ "id": short }), "search" => json!({ "q": "lunch" }), _ => json!({}) };
+            c.call_tool(t, &args).map_err(|e| e.message).unwrap()
+        });
+        for (what, text) in [("channel message", &incoming), ("push", &pushed)].into_iter().chain(["inbox", "thread", "threads", "get"].iter().map(|t| *t).zip(reads.iter())) {
+            assert!(!text.to_lowercase().contains("capsid") && !text.contains("AAV"), "{what}: {text}");
+        }
+        for (what, text) in [("channel message", &incoming), ("push", &pushed), ("inbox", &reads[0]), ("thread", &reads[1]), ("get", &reads[3])] {
+            assert!(text.contains(&stub), "{what}: {text}");
+        }
+        assert!(reads[1].contains("lunch at noon") && reads[4].contains("lunch at noon"), "non-matching mail reads as before");
+        let _ = miss;
+    }
+
+    /// Neon's review of #156: the rule's own reach. Its default pattern covers serotypes, plurals and compound
+    /// names; a matching thread name, room topic or attachment never reaches the viewer either, nor does a search
+    /// hit on withheld text; and a room post's header does not repeat its room.
+    #[test]
+    fn a_content_rule_covers_names_threads_topics_files_and_search() {
+        let re = regex_automata::meta::Regex::new(crate::store::DEFAULT_WITHHOLD[0].1).unwrap();
+        for hit in ["AAV2 titers", "rAAV prep", "AAV9", "ssAAV", "the capsids", "viruses", "lentivirus", "adenovirus",
+                    "a retrovirus", "virions", "viral vector", "adeno-associated"] {
+            assert!(re.is_match(hit), "{hit}");
+        }
+        for miss in ["unavailable", "a saave", "virtual", "travis", "viralness"] {
+            assert!(!re.is_match(miss), "{miss}");
+        }
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        // A matching thread name: the row reads as withheld, the thread is named "withheld", the thread list leaves it out.
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "capsid-plan", "text": "see you at 3" })).unwrap();
+        let (rows, _) = node.store.query(&Query { after: Some(p.row.id - 1), ..Default::default() }, &hypha, PUSH_TEXT as i64).unwrap();
+        assert_eq!(rows[0].thread, crate::store::WITHHELD_THREAD);
+        assert!(rows[0].text.as_deref().unwrap().starts_with("[withheld from hypha"));
+        assert!(node.fmt_one(&rows[0], PUSH_TEXT, "hypha").find("capsid").is_none());
+        assert!(!node.store.thread_rows(&hypha, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"));
+        assert!(node.store.thread_rows(&who, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"), "others see it");
+        // Search: withheld text is no hit.
+        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "rAAV yields" })).unwrap();
+        let search = |v: &Caller| node.store.query(&Query { q: Some("yields".into()), ..Default::default() }, v, 1000).unwrap().0.len();
+        assert_eq!((search(&hypha), search(&who)), (0, 1));
+        // Attachments of withheld mail are not served to the viewer.
+        let f = node.upload(&who, "notes.txt", "text/plain", b"plain bytes").unwrap()["id"].as_str().unwrap().to_string();
+        let sent_with = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "virions attached", "files": [f] })).unwrap();
+        // A message sends its attachments under new blob ids: the message's own file.
+        let mf = sent_with.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(node.store.find_files(&mf, &who).unwrap().len(), 1);
+        assert!(node.store.find_files(&mf, &hypha).unwrap().is_empty(), "the withheld message's attachment is not served to hypha");
+        // A room topic under the rule.
+        let (room, _) = node.new_room(&who, "lab", &[], "capsid work", false).unwrap();
+        assert_eq!(node.room_info(&hypha, &room, &[]).unwrap()["topic"], crate::node::WITHHELD_TOPIC);
+        assert_eq!(node.room_info(&who, &room, &[]).unwrap()["topic"], "capsid work");
+        // A room post's header names its thread once.
+        let post = node.room_send(&who, &room, json!({ "text": "hello lab" }), None).unwrap();
+        let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
+        assert!(!text.contains(" to room:"), "{text}");
     }
 
     #[test]
