@@ -130,9 +130,12 @@ impl Held {
         if !bytes.is_empty() && !bytes.ends_with(b"\n") {
             bytes.push(b'\n');
         }
+        if bytes.len() > KEEP {
+            return no("a text has at most 1 MB".into());
+        }
         let waiting = self.taken.load(Relaxed) - end.sent.load(Relaxed);
         if waiting as usize + bytes.len() > KEEP {
-            return no(format!("{} has not taken in the last {waiting} bytes yet, and at most {KEEP} may wait", end.other));
+            return no(format!("{waiting} bytes are still on their way to {}, and at most 1 MB may wait", end.other));
         }
         self.taken.fetch_add(bytes.len() as u64, Relaxed);
         if !bytes.is_empty() {
@@ -168,6 +171,11 @@ impl Held {
         let mut piece = log.piece(start);
         if let Some(b) = before {
             piece.truncate(b.saturating_sub(start) as usize);
+            // From the start of a line; what is left of the one before comes with the next page back.
+            if let Some(n) = piece.iter().position(|c| *c == b'\n').filter(|n| start > log.first && n + 1 < piece.len()) {
+                piece.drain(..=n);
+                start += n as u64 + 1;
+            }
         } else {
             log.read = start + piece.len() as u64;
         }

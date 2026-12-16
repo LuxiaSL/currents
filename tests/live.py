@@ -146,8 +146,8 @@ def main():
         check("a waiting read returns with the answer, every line quoted", answer and "> a line\n> > not from alice" in answer[0][0]
               and answer[0][1] - start < 5, "%r" % answer)
         out = bo("write", "alice/plan", "-", input="y" * 1_100_000)
-        check("too much is not taken in part", "nothing was taken" in out and "nothing new" in al("read", "plan"), out)
-        long = "".join("row %d\n" % i for i in range(1000))
+        check("too much is not taken in part", "nothing was taken: a text has at most 1 MB" in out and "nothing new" in al("read", "plan"), out)
+        long = "".join("row %d\n" % i for i in range(1200))
         bo("write", "alice/plan", "-", input=long)
         wait_for(lambda: "%d unread" % len(long) in al(), timeout=10)
         got, parts = "", 0
@@ -158,7 +158,7 @@ def main():
                 break
         check("a long text comes in pieces of whole lines", got == long and parts == 3, "%d pieces" % parts)
         r = json.loads(al("read", "plan", "--before", str(r["position"]), "--json"))
-        check("and can be paged back", r["text"] and r["text"] in long and r["unread"] == 0, r["text"][:40])
+        check("and can be paged back", r["text"].startswith("row ") and r["text"] in long and r["unread"] == 0, r["text"][:40])
         bo("write", "alice/plan", "last words")
         bo("close", "alice/plan")
         wait_for(lambda: "bob ended it" in str(req("GET", net.api["a"], "/api/live/read?of=plan&before=1", net.token("a", "alice"))[1]), timeout=15)
