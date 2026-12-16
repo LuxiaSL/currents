@@ -2146,7 +2146,7 @@ impl StoreKeys {
         }
         let file = dir.join("store.key");
         // A new key only for a new store or one still in the clear: never one that would hide an encrypted store.
-        anyhow::ensure!(file.exists() || !encrypted_file(store), "{}: the mail store is encrypted and its key {} is \
+        anyhow::ensure!(file.exists() || in_the_clear(store) != Some(false), "{}: the mail store is encrypted and its key {} is \
             missing: restore that file, or move the store aside to start empty", store.display(), file.display());
         let seed = crate::config::read_or_create_seed(&file)?;
         Ok(StoreKeys {
@@ -2167,13 +2167,13 @@ impl StoreKeys {
     }
 }
 
-/// Whether `path` holds data that is not SQLite in the clear (an encrypted store).
-fn encrypted_file(path: &Path) -> bool {
+/// Whether the store at `path` is SQLite in the clear (from a build before the store key) or encrypted; None: no data yet.
+fn in_the_clear(path: &Path) -> Option<bool> {
     use std::io::Read;
     let mut head = [0u8; 16];
     match std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) {
-        Ok(0) | Err(_) => false,
-        Ok(_) => &head != b"SQLite format 3\0",
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(&head == b"SQLite format 3\0"),
     }
 }
 
@@ -2235,18 +2235,22 @@ fn readable(db: &Connection) -> bool {
 /// The store opened under its key (SQLCipher: pages, WAL and journal encrypted). A store from a build before this one
 /// is in the clear: it is encrypted into a new file once, which then replaces it.
 fn open_keyed(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Result<Connection> {
-    let db = Connection::open_with_flags(full, flags)?;
-    set_key(&db, keys)?;
-    if readable(&db) {
-        return Ok(db);
+    // Not tried on a store in the clear: it can only fail there, and SQLCipher logs three errors for it.
+    if in_the_clear(full) != Some(true) {
+        let db = Connection::open_with_flags(full, flags)?;
+        set_key(&db, keys)?;
+        if readable(&db) {
+            return Ok(db);
+        }
     }
-    drop(db);
     let plain = Connection::open_with_flags(full, flags)?;
     anyhow::ensure!(readable(&plain), "{}: the mail store does not open with its key ({}): restore that store.key, or \
         move the store aside to start empty", full.display(), key_dir(full).join("store.key").display());
     let version: i64 = plain.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let empty = !plain.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
     anyhow::ensure!(empty || version == STORE_VERSION || version == 1, "{}: unsupported store version {version}", full.display());
+    tracing::info!("{}: encrypting the mail store once; this can take a minute or more with a large store, please let it finish",
+                   full.display());
     plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE")?;
     let mut tmp = full.as_os_str().to_owned();
     tmp.push(".encrypting");
@@ -3017,8 +3021,13 @@ mod tests {
         }
         let clear = std::fs::read(&path)?;
         assert!(clear.starts_with(b"SQLite format 3\0"));
+        // The key is tried on every store but one in the clear, so also on a new, empty file.
+        let new = dir.join("new.sqlite");
+        std::fs::write(&new, "")?;
+        assert_eq!((in_the_clear(&new), in_the_clear(&path)), (None, Some(true)));
         let store = Store::open(&path)?;
         drop(store);
+        assert_eq!(in_the_clear(&path), Some(false));
         let bytes = std::fs::read(&path)?;
         assert!(!bytes.starts_with(b"SQLite format 3"), "no SQLite header in the clear");
         assert!(!bytes.windows(15).any(|w| w == b"the quiet words"), "no stored text in the clear");

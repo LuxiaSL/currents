@@ -43,8 +43,8 @@ The first start encrypts and converts the mail store. v0.1.x can't open it after
 - That start takes longer, and the node doesn't answer until it is done. In our tests on Windows: about 10 seconds
   with 8,000 messages, up to a minute with 30,000. If something restarts your node when it doesn't answer, pause it
   until then: a conversion stopped halfway begins again.
-- Three `ERROR` lines at that start, the first with `hmac check failed for pgno=1`, are harmless if the node then
-  comes up.
+- v0.2.0 to v0.2.4 log three `ERROR` lines at that start, the first with `hmac check failed for pgno=1`. They are
+  harmless if the node then comes up.
 - Update every copy of the client with the node (the installer does both). A v0.1.x client can't send through an
   upgraded node: `404 /api/recipients`.
 - While a host you write to is still on v0.1.x, a send can take about 15 seconds, at most once an hour for each such
