@@ -2850,7 +2850,9 @@ def live_pipe(a, path):
                 if m["puts"]:
                     threading.Thread(target=put, daemon=True).start()
             elif "eof" in m:
-                out.close()  # whatever reads our stdout sees its end now, though we may still be sending
+                # Whatever reads our stdout sees its end now, though we may still be sending. Closing Python's own
+                # object leaves the descriptor open.
+                os.close(out.fileno())
             elif "end" in m:
                 sys.stderr.write(_one_line(m["end"]) + "\n")
                 code = 0 if m["clean"] else 1
@@ -2867,8 +2869,9 @@ def cmd_live(a):
     rows = api(load_identity(a.as_), "GET", "/api/live")["connections"]
     for r in rows:
         way = "both ways" if r["puts"] and r["gets"] else "you send" if r["puts"] else "you receive"
-        print("%s  %s %s, %s; %d bytes sent, %d received" % (
-            _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]), way, r["sent"], r["received"]))
+        print("%s  %s %s since %s, %s; %d bytes sent, %d received" % (
+            _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
+            time.strftime("%H:%M", time.localtime(r["since"] / 1000)), way, r["sent"], r["received"]))
     if not rows:
         print("no live connections")
 

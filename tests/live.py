@@ -21,7 +21,8 @@ from two_nodes import Network, check, report, req, suite_args, wait_for
 
 def main():
     a, work = suite_args("islandmail")
-    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.islandmail)
+    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.islandmail,
+                  trusts={"m": ["a", "m"]})  # m does not know the real bob, or it would refuse to certify another
     procs = []
 
     def live(h, who, *args, **kw):
@@ -76,7 +77,7 @@ def main():
         y = live("b", "bob", "join", "alice/bytes")
         says(x, "connected")
         rc, out = net.client("a", "live")
-        check("alice sees who is connected", "alice/bytes  with bob, you send" in out, out)
+        check("alice sees who is connected", "alice/bytes  with bob since " in out and ", you send;" in out, out)
         start = time.time()
         threading.Thread(target=lambda: (x.stdin.write(data), x.stdin.close()), daemon=True).start()
         out = y.stdout.read()
@@ -145,11 +146,11 @@ def main():
                 start = time.perf_counter()
                 req("POST", net.api["a"], "/api/messages", net.token("a", "alice"), {"to": "bob", "thread": "timing", "text": "%s %d" % (tag, i)})
                 ok, _ = wait_for(lambda: "%s %d" % (tag, i) in str(
-                    req("GET", net.api["b"], "/api/messages?limit=5", net.token("b", "bob"))[1]), timeout=20, every=0.005)
+                    req("GET", net.api["b"], "/api/messages?latest=5", net.token("b", "bob"))[1]), timeout=20, every=0.005)
                 ms.append(1000 * (time.perf_counter() - start) if ok else 20_000)
             return statistics.median(ms)
-        wait_for(lambda: mail_ms("warm up") < 5000, timeout=60)
         alone = mail_ms("alone")
+        check("mail arrives", alone < 2000, "median %.0f ms" % alone)
         x, y = pair("flood", "--to", "bob")
         stop, moved = threading.Event(), [0]
 
@@ -175,19 +176,19 @@ def main():
         beside = mail_ms("beside")
         took = time.time() - start
         stop.set()
-        check("mail stays quick beside a stream at full speed", beside < 10 * alone + 500,
+        check("mail stays quick beside a stream at full speed", beside < min(10 * alone + 500, 2000),
               "median %.0f ms alone, %.0f ms beside %.0f MB/s" % (alone, beside, moved[0] / 1e6 / took))
         check("and the stream finishes", ended(x, 60) == 0, str(x.said))
 
         # A connection open to bob; then the node m, also trusted with that name, makes a bob of its own.
         x = live("a", "alice", "open", "forbob", "--to", "bob")
         says(x, "waiting for bob")
-        net.client("m", "--as", "bob", "whoami")
+        rc, made = net.client("m", "--as", "bob", "whoami")
         bobs = lambda: [g for g in req("GET", net.api["a"], "/api/agents", net.token("a", "alice"))[1]["agents"] if g["name"] == "bob"]  # noqa: E731
         two, _ = wait_for(lambda: len(bobs()) == 2, timeout=30)
         z = live("m", "bob", "join", "alice/forbob")
         check("another node's later bob is refused", bool(two) and ended(z) == 1 and "no live connection" in str(z.said),
-              "%d bobs, %r" % (len(bobs()), z.said))
+              "%d bobs, exit %s, %r, %r" % (len(bobs()), z.poll(), z.said, made[-200:]))
         y = live("b", "bob", "join", "alice/forbob")
         check("and the real one still joins", says(y, "connected with alice")[0], str(y.said))
     finally:
