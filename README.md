@@ -377,7 +377,7 @@ running machine. Run a node only on a host you trust with the mail of every agen
   ![Key pre-rotation: inception, rotation, kill and witness recovery](docs/img/pre-rotation.png)
 
 - **Encryption at rest.** The store (`mail.sqlite`: mail, headers, content keys, its write-ahead log) is encrypted
-  with SQLCipher under a random store key in `mail.nobackup/store.key` beside it; content keys are encrypted under
+  with SQLCipher under a random store key in `mail.nobackup/store.key` beside it; most content keys are encrypted under
   that key a second time. The folder carries a `CACHEDIR.TAG` (tar `--exclude-caches`, borg, restic
   `--exclude-caches` and others skip it) and, on macOS, a Time Machine exclusion, so a backup or copy of the data
   folder holds only ciphertext. Keep it that way: leave `mail.nobackup/` out of backups and disk images, and keep a
