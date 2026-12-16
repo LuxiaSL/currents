@@ -167,6 +167,41 @@ def main():
         gone = [wait_for(lambda: "no live connections" in f(), timeout=10)[0] for f in (al, bo)]
         check("then it is gone at both sides", all(gone), "%s %s" % (al(), bo()))
 
+        # An old connection that bob has not read to its end keeps its name at his node.
+        news = lambda what: wait_for(lambda: what in bo(), timeout=10)[0]  # noqa: E731
+        al("open", "plan", "--with", "bob", "--hold")
+        bo("join", "alice/plan", "--hold")
+        al("write", "plan", "old news")
+        news("9 unread")
+        al("close", "plan")
+        wait_for(lambda: "no live connections" in al(), timeout=15)
+        al("open", "plan", "--with", "bob", "--hold")
+        out = bo("join", "alice/plan", "--hold")
+        check("a join without a place at its own node is refused", "you already have alice/plan" in out, out)
+        time.sleep(0.5)
+        check("and does not use up the opener's connection", "waiting for bob" in al(), al())
+        bo("read", "alice/plan", "--wait", "5")
+        out = bo("join", "alice/plan", "--hold")
+        check("once the old one is read it joins", "connected with alice" in out, out)
+        al("close", "plan")
+        bo("close", "alice/plan")
+
+        # A character that arrives in two halves.
+        x = live("a", "alice", "open", "half", "--to", "bob")
+        says(x, "waiting for bob")
+        bo("join", "alice/half", "--hold")
+        says(x, "connected with bob")
+        x.stdin.write(b"\xc3")
+        x.stdin.flush()
+        news("1 unread")
+        r = json.loads(bo("read", "alice/half", "--json"))
+        x.stdin.write(b"\xa9\n")
+        x.stdin.close()
+        news("3 unread")
+        out = json.loads(bo("read", "alice/half", "--json"))["text"]
+        check("half a character waits for its other half", r["text"] == "" and r["unread"] == 1 and out == "\u00e9\n", "%r then %r" % (r, out))
+        check("and that end finishes", ended(x) == 0, str(x.said))
+
         # Three ways to end it early.
         x, y = pair("closed", "--with", "bob")
         start = time.time()

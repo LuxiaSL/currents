@@ -82,10 +82,11 @@ impl Log {
         if let Some(line) = out.iter().rposition(|b| *b == b'\n').filter(|_| more) {
             out.truncate(line + 1);
         }
-        if let Err(e) = std::str::from_utf8(&out) {
-            if e.error_len().is_none() && e.valid_up_to() > 0 {
-                out.truncate(e.valid_up_to());
-            }
+        let begun = |b: &&[u8]| std::str::from_utf8(b).is_err_and(|e| e.error_len().is_none());
+        let half = out.utf8_chunks().last().map(|c| c.invalid()).filter(begun).map_or(0, <[u8]>::len);
+        // The rest of it may still come, unless this is all there will be.
+        if half < out.len() || !(self.eof || self.end.is_some()) {
+            out.truncate(out.len() - half);
         }
         out
     }

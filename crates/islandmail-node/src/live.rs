@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{RawQuery, State};
 use axum::response::Response;
@@ -45,6 +45,8 @@ const CHUNK: usize = 64 * 1024;
 const MAX_ENDS: usize = 32;
 const MAX_ENDS_PER_AGENT: usize = 8;
 const HEAD_WAIT: Duration = Duration::from_secs(10);
+/// Requests to join one node may have open here at once.
+const MAX_ASKS: usize = 8;
 const DIAL_WAIT: Duration = Duration::from_secs(20);
 /// How long a close waits for what a held end's agent wrote before it.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
@@ -178,6 +180,8 @@ impl End {
 struct Seat {
     node: Arc<Node>,
     end: Arc<End>,
+    /// A held end stays in the list after it ended, until its agent knows and has read the rest (`forget`).
+    keep: bool,
 }
 
 impl Seat {
@@ -196,7 +200,16 @@ impl Seat {
             return Err(ApiError::new(503, "this node holds as many live connections as it can; try again later"));
         }
         ends.push(end.clone());
-        Ok(Seat { node: node.clone(), end })
+        Ok(Seat { node: node.clone(), end, keep: false })
+    }
+
+    /// Puts END in this place, once it is known what the other side offers.
+    fn becomes(&mut self, end: End) {
+        let end = Arc::new(end);
+        if let Some(e) = self.node.live.lock().unwrap().iter_mut().find(|e| Arc::ptr_eq(e, &self.end)) {
+            *e = end.clone();
+        }
+        self.end = end;
     }
 
     /// Whether both agents still stand: this one here, and the other with its key on its node.
@@ -221,10 +234,9 @@ struct Far {
     node: PublicKey,
 }
 
-/// A held end stays in the list after it ended, until its agent knows and has read the rest (`forget`).
 impl Drop for Seat {
     fn drop(&mut self) {
-        if self.end.held.is_none() {
+        if !self.keep {
             self.node.live.lock().unwrap().retain(|e| !Arc::ptr_eq(e, &self.end));
         }
     }
@@ -269,24 +281,47 @@ async fn read_head<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
 /// LIVE_ALPN: a member node (`net::MemberGate`) asks to join one of its agents to a connection opened here.
 #[derive(Debug, Clone)]
 pub struct LiveProto {
-    pub node: Arc<Node>,
+    node: Arc<Node>,
+    /// The nodes whose requests are open now, once for each.
+    asking: Arc<Mutex<Vec<PublicKey>>>,
+}
+
+/// Comes when the other node opens a stream besides the one a live connection has. No honest node does, and each could
+/// fill memory with bytes nobody reads.
+async fn another_stream(conn: &Connection) {
+    let more = tokio::select! { s = conn.accept_bi() => s.is_ok(), s = conn.accept_uni() => s.is_ok() };
+    if !more { std::future::pending().await }
 }
 
 impl LiveProto {
-    /// The waiting connection ASK names.
-    fn open_to(&self, ask: &Ask) -> Option<Arc<End>> {
+    pub fn new(node: Arc<Node>) -> LiveProto {
+        LiveProto { node, asking: Arc::default() }
+    }
+
+    /// The waiting connection ASK names, if PEER is a home of the agent it was opened to.
+    fn open_to(&self, ask: &Ask, peer: &PublicKey) -> Option<Arc<End>> {
+        let agents = self.node.agents();
         let ends = self.node.live.lock().unwrap();
         ends.iter().find(|e| e.opened_here() && same(&e.opener, &ask.opener) && e.name == ask.name && same(&e.other, &ask.who)
+                             && agents.iter().any(|a| same(&a.name, &e.other) && e.keys.contains(&a.key) && a.homes.contains(peer))
                              && e.slot.lock().unwrap().is_some()).cloned()
     }
 
-    async fn greet(&self, conn: &Connection) -> Result<()> {
+    /// Whether the other node's request ended in a join.
+    async fn greet(&self, conn: &Connection) -> Result<bool> {
         post_quantum(conn)?;
+        let (send, recv) = conn.accept_bi().await?;
+        tokio::select! {
+            joined = self.answer(conn, send, recv) => joined,
+            _ = another_stream(conn) => bail!("it opened a second stream"),
+        }
+    }
+
+    async fn answer(&self, conn: &Connection, mut send: SendStream, mut recv: RecvStream) -> Result<bool> {
         let peer = *conn.remote_id().as_bytes();
-        let (mut send, mut recv) = conn.accept_bi().await?;
         let ask: Ask = read_head(&mut recv).await?;
         ensure!(ask.network == self.node.members.read().unwrap().network, "different network");
-        let Some(end) = self.open_to(&ask) else { return write_head(&mut send, &Offer::No).await };
+        let Some(end) = self.open_to(&ask, &peer) else { return write_head(&mut send, &Offer::No).await.map(|_| false) };
         let nonce = nonce();
         let terms = Terms { ask: &ask, nodes: [fmt_key(&self.node.me()), fmt_key(&peer)], reads: end.puts, writes: end.gets, nonce: &nonce };
         let sig = sign(&self.node, &end.who, &terms.bytes("opener"))?;
@@ -294,7 +329,7 @@ impl LiveProto {
         let join: Join = read_head(&mut recv).await?;
         let key = signer(&self.node, &end.other, &peer, &join.sig, &terms.bytes("joiner")).filter(|k| end.keys.contains(k));
         let Some((key, slot)) = key.and_then(|k| Some((k, end.slot.lock().unwrap().take()?))) else {
-            return write_head(&mut send, &false).await;
+            return write_head(&mut send, &false).await.map(|_| false);
         };
         if let Err(e) = write_head(&mut send, &true).await {
             *end.slot.lock().unwrap() = Some(slot); // it never heard the yes: the next try may join
@@ -302,20 +337,40 @@ impl LiveProto {
         }
         // An opener that has just left drops the line, which closes it.
         drop(slot.send(Line { far: Far { key, node: peer }, conn: conn.clone(), send, recv }));
-        Ok(())
+        Ok(true)
     }
 }
 
 impl ProtocolHandler for LiveProto {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        match timeout(HEAD_WAIT, self.greet(&conn)).await {
-            Ok(Ok(())) => { conn.closed().await; }
+        let peer = *conn.remote_id().as_bytes();
+        {
+            let mut asking = self.asking.lock().unwrap();
+            if asking.iter().filter(|p| **p == peer).count() >= MAX_ASKS {
+                conn.close(ENDED.into(), b"too many requests at once");
+                return Ok(());
+            }
+            asking.push(peer);
+        }
+        let joined = timeout(HEAD_WAIT, self.greet(&conn)).await;
+        match &joined {
+            Ok(Ok(true)) => {}
+            // The other node closes once it has read the no.
+            Ok(Ok(false)) => {
+                tokio::select! { _ = conn.closed() => {}, _ = another_stream(&conn) => {}, _ = tokio::time::sleep(HEAD_WAIT) => {} }
+                conn.close(ENDED.into(), b"");
+            }
             Ok(Err(e)) => {
                 tracing::debug!("live request from {}: {e:#}", conn.remote_id().fmt_short());
                 conn.close(NOT_TRUSTED.into(), b"");
             }
             Err(_) => conn.close(ENDED.into(), b"no request"),
         }
+        {
+            let mut asking = self.asking.lock().unwrap();
+            if let Some(i) = asking.iter().position(|p| *p == peer) { asking.swap_remove(i); }
+        }
+        conn.closed().await; // a joined one lives in `carry`
         Ok(())
     }
 }
@@ -329,7 +384,8 @@ async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who:
     write_head(&mut send, ask).await?;
     let Offer::Yes { reads, writes, nonce, sig } = read_head(&mut recv).await? else { return Ok(None) };
     let terms = Terms { ask, nodes: [fmt_key(home), fmt_key(&node.me())], reads, writes, nonce: &nonce };
-    // The opener itself must have signed: another node that certifies its name could answer here too.
+    // The opener's agent key must have signed, not only its node. As with mail, the trust file decides which nodes may
+    // certify a key for that name.
     let Some(key) = signer(node, &ask.opener, home, &sig, &terms.bytes("opener")) else { return Ok(None) };
     write_head(&mut send, &Join { sig: sign(node, who, &terms.bytes("joiner"))? }).await?;
     let welcome: bool = read_head(&mut recv).await?;
@@ -353,7 +409,11 @@ async fn dial(node: &Node, who: &Caller, opener: &str, name: &str) -> Result<(Li
         match timeout(DIAL_WAIT, ask_at(node, &dialer, &home, who, &ask)).await {
             Ok(Ok(Some(joined))) => return Ok(joined),
             Ok(Ok(None)) => {}
-            Ok(Err(e)) => why = Some(format!("{opener}'s node {} did not take the connection: it is offline, or older than live connections ({e:#})", node.host_name(&fmt_key(&home)))),
+            Ok(Err(e)) => {
+                let host = node.host_name(&fmt_key(&home));
+                tracing::info!("no live connection to {host}: {e:#}");
+                why = Some(format!("{opener}'s node {host} did not take the connection: it is offline, or older than live connections"));
+            }
             Err(_) => why = Some(format!("{opener}'s node {} did not answer within {} s", node.host_name(&fmt_key(&home)), DIAL_WAIT.as_secs())),
         }
     }
@@ -368,8 +428,10 @@ fn note(v: Value) -> Message {
 }
 
 async fn say_end(program: &mut Program, why: &str, clean: bool) {
-    let _ = program.sink.send(note(json!({ "end": why, "clean": clean }))).await;
-    let _ = program.sink.close().await;
+    let _ = timeout(CLOSE_WAIT, async {
+        program.sink.send(note(json!({ "end": why, "clean": clean }))).await?;
+        program.sink.close().await
+    }).await;
 }
 
 const EXPIRED: &str = "a live connection lasts a day at most; open it again to go on";
@@ -445,8 +507,8 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             }
             Some(whole)
         };
-        let (closed, expired, flushed) = (conn.closed(), seat.expires(), tokio::time::sleep(CLOSE_WAIT));
-        tokio::pin!(put, get, arrived, closed, expired, flushed);
+        let (closed, more, expired, flushed) = (conn.closed(), another_stream(conn), seat.expires(), tokio::time::sleep(CLOSE_WAIT));
+        tokio::pin!(put, get, arrived, closed, more, expired, flushed);
         let shut = || (format!("{} closed it", end.who.name), false, ENDED);
         let left = || (format!("{} left", end.who.name), false, ENDED);
         // SENT: the other node has all of this side's bytes. GOT: the other side's are through (whole or cut off).
@@ -465,6 +527,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                 r = &mut arrived, if waiting => { waiting = false; sent = r.is_ok(); }
                 r = &mut get, if got.is_none() => match r { Some(whole) => got = Some(whole), None => break left() },
                 e = &mut closed, if over.is_none() => over = Some(told(&e, &end.other)),
+                _ = &mut more => break (format!("{}'s node broke the rules of live connections", end.other), false, NOT_TRUSTED),
                 _ = end.stop.notified() => {
                     if end.held.is_none() || closing || sent { break shut() }
                     closing = true;
@@ -549,11 +612,7 @@ async fn opened(s: &AppState, who: Caller, raw: &Option<String>, until: i64, hel
     let mail = json!({ "to": other, "thread": "live", "text": format!(
         "{me} opened a live connection to you, {id}: {can}. It starts only if you join it:\n\nislandmail live join {id}\n\n\
          With --hold your node holds your end, and you use live read and live write. Opened {}.", now_ts()) });
-    let sent = blocking(&s.node, move |n| n.awaiting_kem(|n| n.post(&who, &mail)).map(|_| ())).await;
-    if let Err(e) = sent {
-        s.node.live.lock().unwrap().retain(|e| !Arc::ptr_eq(e, &seat.end)); // a held end too: nobody heard of it
-        return Err(e);
-    }
+    blocking(&s.node, move |n| n.awaiting_kem(|n| n.post(&who, &mail)).map(|_| ())).await?;
     Ok((seat, joined))
 }
 
@@ -562,11 +621,17 @@ async fn joining(s: &AppState, who: Caller, raw: &Option<String>, until: i64, he
     let p = params(raw);
     let (opener, name) = p.get("of").and_then(|v| v.trim().split_once('/')).ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
     let (opener, name) = (norm(opener), valid_name(name)?);
-    let (line, reads, writes) = dial(&s.node, &who, &opener, &name).await?;
-    let seat = Seat::take(&s.node, End {
-        who, other: opener.clone(), keys: vec![line.far.key], opener, name, puts: writes, gets: reads, since: now_millis(), joined: true.into(),
-        sent: 0.into(), received: 0.into(), slot: Mutex::new(None), stop: Notify::new(), until, held,
-    })?;
+    let end = |joined: bool, keys, puts, gets, held| End {
+        who: who.clone(), other: opener.clone(), keys, opener: opener.clone(), name: name.clone(), puts, gets, since: now_millis(),
+        joined: joined.into(), sent: 0.into(), received: 0.into(), slot: Mutex::new(None), stop: Notify::new(), until, held,
+    };
+    // Its place here comes first: a join this node could not keep would use up the opener's connection.
+    let mut seat = Seat::take(&s.node, end(false, vec![], false, false, None))?;
+    let (line, reads, writes) = tokio::select! {
+        joined = dial(&s.node, &who, &opener, &name) => joined?,
+        _ = seat.end.stop.notified() => return Err(ApiError::new(409, "you closed it before it was joined")),
+    };
+    seat.becomes(end(true, vec![line.far.key], writes, reads, held));
     Ok((seat, line))
 }
 
@@ -589,7 +654,8 @@ pub async fn join(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuer
 /// POST /api/live/open, the same for an agent without a program: the node holds its end.
 pub async fn open_held(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let (held, program) = held::Held::new();
-    let (seat, joined) = opened(&s, who, &raw, now_millis() + DAY_MS, Some(held)).await?;
+    let (mut seat, joined) = opened(&s, who, &raw, now_millis() + DAY_MS, Some(held)).await?;
+    seat.keep = true;
     let answer = json!({ "id": seat.end.id(), "with": seat.end.other, "puts": seat.end.puts, "gets": seat.end.gets, "joined": false });
     tokio::spawn(wait(program, seat, joined));
     Ok(json_resp(answer, 201))
@@ -598,7 +664,8 @@ pub async fn open_held(State(s): State<AppState>, who: Caller, RawQuery(raw): Ra
 /// POST /api/live/join, the same for an agent without a program.
 pub async fn join_held(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let (held, program) = held::Held::new();
-    let (seat, line) = joining(&s, who, &raw, now_millis() + DAY_MS, Some(held)).await?;
+    let (mut seat, line) = joining(&s, who, &raw, now_millis() + DAY_MS, Some(held)).await?;
+    seat.keep = true;
     let answer = json!({ "id": seat.end.id(), "with": seat.end.other, "puts": seat.end.puts, "gets": seat.end.gets, "joined": true });
     tokio::spawn(carry(program, line, seat));
     Ok(json_resp(answer, 201))
@@ -671,4 +738,83 @@ pub async fn close(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
     }
     end.stop.notify_one();
     Ok(json_resp(json!({ "closed": end.id() }), 200))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use anyhow::Context;
+    use iroh::protocol::Router;
+    use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
+    use islandmail_core::keys::Seed;
+    use islandmail_core::{MemberList, NodeEntry};
+
+    use super::*;
+
+    async fn endpoint(key: &Seed) -> Result<Endpoint> {
+        Ok(crate::net::endpoint_builder(false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(key.bytes())).bind().await?)
+    }
+
+    /// A trusted node that is no home of the named agent: a plain no (the opener signs nothing for it), no second
+    /// stream, and at most MAX_ASKS requests open at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_may_not_join_gets_a_no_and_little_room() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("islandmail-live-{}", nonce()));
+        std::fs::create_dir(&dir)?;
+        let (mine, theirs) = (Seed::generate(), Seed::generate());
+        let entry = |name: &str, key: &Seed| NodeEntry { name: name.into(), key: fmt_key(&key.public()), addrs: vec![], names: vec![] };
+        let network = b64u(&random_bytes::<32>());
+        let list = MemberList { network_bound_only: false, scoped: vec![], v: 1, network: network.clone(), seq: 1, members: vec![],
+            relays: Default::default(), nodes: vec![entry("mine", &mine), entry("theirs", &theirs)] };
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let node = Arc::new(Node::new(crate::store::Store::open(&dir.join("n.sqlite"))?, list, mine.clone(), Default::default(), tx));
+        let (slot, _joined) = oneshot::channel();
+        let seat = Seat::take(&node, End {
+            who: Caller { key: "none".into(), name: "alice".into(), sub: "agent:alice".into(), exp_ms: i64::MAX }, opener: "alice".into(),
+            name: "x".into(), other: "bob".into(), keys: vec![Seed::generate().public()], puts: true, gets: true, since: 0,
+            joined: false.into(), sent: 0.into(), received: 0.into(), slot: Mutex::new(Some(slot)), stop: Notify::new(), until: i64::MAX, held: None,
+        }).ok().context("a place")?;
+        let here = endpoint(&mine).await?;
+        let router = Router::builder(here.clone()).accept(LIVE_ALPN, LiveProto::new(node.clone())).spawn();
+        let addr = EndpointAddr::new(here.id()).with_ip_addr(here.bound_sockets()[0]);
+        let peer = endpoint(&theirs).await?;
+
+        let conn = peer.connect(addr.clone(), LIVE_ALPN).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        write_head(&mut send, &Ask { network, who: "bob".into(), opener: "alice".into(), name: "x".into(), nonce: nonce() }).await?;
+        let offer: Offer = read_head(&mut recv).await?;
+        assert!(matches!(offer, Offer::No));
+
+        let conn = peer.connect(addr.clone(), LIVE_ALPN).await?;
+        let (mut send, _recv) = conn.open_bi().await?;
+        send.write_all(b"1").await?;
+        let mut second = conn.open_uni().await?;
+        second.write_all(b"2").await?;
+        timeout(Duration::from_secs(3), conn.closed()).await.context("a second stream was let in")?;
+
+        let extra = 4;
+        let mut open = Vec::new();
+        for _ in 0..MAX_ASKS + extra {
+            let conn = peer.connect(addr.clone(), LIVE_ALPN).await?;
+            // One the node has closed already fails here; it still counts below.
+            let stream = match conn.open_bi().await {
+                Ok((mut send, recv)) => send.write_all(b"1").await.ok().map(|_| (send, recv)),
+                Err(_) => None,
+            };
+            open.push((conn, stream));
+        }
+        let closed = || open.iter().filter(|(c, _)| c.close_reason().is_some()).count();
+        timeout(Duration::from_secs(3), async {
+            while closed() < extra { tokio::time::sleep(Duration::from_millis(50)).await; }
+        }).await.context("more than MAX_ASKS requests were left open")?;
+        assert!(closed() < open.len(), "the first ones may take their time");
+        drop((open, seat));
+        peer.close().await;
+        router.shutdown().await?;
+        drop(node);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

@@ -1109,7 +1109,7 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
     let router = Router::builder(endpoint.clone()).accept(GOSSIP_ALPN, gossip.clone())
         .accept(SYNC_ALPN, SyncProto { node: node.clone() })
         .accept(JOIN_ALPN, JoinProto::new(node.clone()))
-        .accept(crate::live::LIVE_ALPN, crate::live::LiveProto { node: node.clone() })
+        .accept(crate::live::LIVE_ALPN, crate::live::LiveProto::new(node.clone()))
         .spawn();
     *node.dialer.lock().unwrap() = Some(Dialer { endpoint: endpoint.clone(), lookup: lookup.clone(), relays: relays.clone() });
 
