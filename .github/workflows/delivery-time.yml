@@ -1,0 +1,31 @@
+name: delivery-time
+
+# A measurement on a throwaway branch, never merged: released nodes, throwaway keys, loopback.
+on:
+  push:
+    branches: [ci-tmp/live-delivery]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The released nodes
+        run: |
+          for v in v0.2.5 v0.2.1; do
+            gh release download "$v" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/$v" -p islandmail-node-x86_64-linux -p SHA256SUMS
+            (cd "$RUNNER_TEMP/$v" && sha256sum -c --ignore-missing SHA256SUMS && chmod +x islandmail-node-x86_64-linux)
+          done
+      - run: pip install -r clients/requirements.txt
+      - name: Measure
+        run: |
+          python3 tests/delivery_time.py --bin "$RUNNER_TEMP/v0.2.5/islandmail-node-x86_64-linux" \
+            --old-bin "$RUNNER_TEMP/v0.2.1/islandmail-node-x86_64-linux" --islandmail clients/islandmail.py
