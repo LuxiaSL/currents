@@ -209,7 +209,7 @@ const STORE_VERSION: i64 = islandmail_core::versions::STORE;
 const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b WHERE m.blobs != '[]'";
 
 /// Read-only connections (`Store::read`).
-const READERS: usize = 4;
+pub(crate) const READERS: usize = 4;
 /// The WAL's size, in pages of 4 KiB, from which a write waits for the reads that keep it from starting over: 64 MiB.
 const WAL_PAGES: i32 = 16_384;
 /// Rows dropped in one transaction (`Store::prune_sealed`), and the pause that lets waiting writers in after each.
@@ -580,6 +580,18 @@ fn page(rows: impl IntoIterator<Item = rusqlite::Result<Row>>, limit: usize, lat
     Ok((out, more))
 }
 
+/// Using the store on an async worker keeps every other task on that worker waiting, so a debug build stops there: use
+/// `spawn_blocking` or `block_in_place`. It aborts because a panic would end only that task, and no test would see it.
+fn off_the_workers() {
+    #[cfg(debug_assertions)]
+    if tokio::task::try_id().is_some() && std::panic::catch_unwind(|| drop(tokio::sync::Mutex::new(()).blocking_lock())).is_err() {
+        use std::io::Write;
+        // Not eprintln, which the test harness would keep.
+        let _ = writeln!(std::io::stderr(), "the store was used on an async worker\n{}", std::backtrace::Backtrace::force_capture());
+        std::process::abort();
+    }
+}
+
 fn like_prefix(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -719,11 +731,13 @@ impl Store {
 
     /// A connection to read with: the first free one or, when all are busy, the last once it is free.
     pub(crate) fn read(&self) -> std::sync::MutexGuard<'_, Connection> {
+        off_the_workers();
         self.readers.iter().find_map(|r| r.try_lock().ok()).unwrap_or_else(|| self.readers[READERS - 1].lock().unwrap())
     }
 
     /// The connection to write with.
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        off_the_workers();
         self.db.lock().unwrap()
     }
 
