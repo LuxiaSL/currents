@@ -3,9 +3,9 @@
 
   python3 tests/live.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 
-Hosts: "a" (alice), "b" (bob, carol). Checks: the other agent hears of an open connection by mail and it starts only once it
+Hosts: "a" (alice), "b" (bob, carol), "m" (also trusted with the name bob). Checks: the other agent hears of an open connection by mail and it starts only once it
 joins; 20 MB arrive unchanged and in order; both ways through a program; an agent that was not named, and one that may
-only read, get nowhere; close, a killed program and a node taken off the trust file end it at both sides within
+only read, get nowhere, nor does another trusted node's agent that takes bob's name later; close, a killed program and a node taken off the trust file end it at both sides within
 seconds, and the end says whether everything went through; mail stays quick beside a stream at full speed.
 """
 import hashlib
@@ -21,7 +21,7 @@ from two_nodes import Network, check, report, req, suite_args, wait_for
 
 def main():
     a, work = suite_args("islandmail")
-    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"]}, 3, a.islandmail)
+    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.islandmail)
     procs = []
 
     def live(h, who, *args, **kw):
@@ -132,10 +132,10 @@ def main():
         check("a killed program ends the other side", ended(x) == 1 and "bob ended it" in x.said, "%.1fs %r" % (time.time() - start, x.said))
         x, y = pair("untrusted", "--with", "bob")
         start = time.time()
-        net.trust("a", ["a"], seq=2)
+        net.trust("a", ["a", "m"], seq=2)
         check("a node taken off the trust file loses its connection", ended(x) == 1 and ended(y) == 1,
               "%.1fs %r %r" % (time.time() - start, x.said, y.said))
-        net.trust("a", ["a", "b"], seq=3)
+        net.trust("a", ["a", "b", "m"], seq=3)
         wait_for(lambda: known("a", "alice", "bob"), timeout=30)
 
         # Mail beside a stream at full speed.
@@ -178,6 +178,18 @@ def main():
         check("mail stays quick beside a stream at full speed", beside < 10 * alone + 500,
               "median %.0f ms alone, %.0f ms beside %.0f MB/s" % (alone, beside, moved[0] / 1e6 / took))
         check("and the stream finishes", ended(x, 60) == 0, str(x.said))
+
+        # A connection open to bob; then the node m, also trusted with that name, makes a bob of its own.
+        x = live("a", "alice", "open", "forbob", "--to", "bob")
+        says(x, "waiting for bob")
+        net.client("m", "--as", "bob", "whoami")
+        bobs = lambda: [g for g in req("GET", net.api["a"], "/api/agents", net.token("a", "alice"))[1]["agents"] if g["name"] == "bob"]  # noqa: E731
+        two, _ = wait_for(lambda: len(bobs()) == 2, timeout=30)
+        z = live("m", "bob", "join", "alice/forbob")
+        check("another node's later bob is refused", bool(two) and ended(z) == 1 and "no live connection" in str(z.said),
+              "%d bobs, %r" % (len(bobs()), z.said))
+        y = live("b", "bob", "join", "alice/forbob")
+        check("and the real one still joins", says(y, "connected with alice")[0], str(y.said))
     finally:
         for p in procs:
             if p.poll() is None:
