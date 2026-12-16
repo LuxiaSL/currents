@@ -85,6 +85,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/files/{id}", get(download))
         .route("/mcpl", get(mcpl::handler))
+        .route("/api/live", get(crate::live::list))
+        .route("/api/live/open", get(crate::live::open))
+        .route("/api/live/join", get(crate::live::join))
+        .route("/api/live/close", axum::routing::post(crate::live::close))
         .fallback(|| async { ApiError::new(404, "no such endpoint") })
         .with_state(state)
 }

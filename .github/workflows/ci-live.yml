@@ -1,0 +1,32 @@
+name: ci-live
+
+# Throwaway branch only, never merged: one quick build and the live suite.
+on:
+  push:
+    branches: [ci-tmp/live]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default stable && rustup target add x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ubuntu-22.04-x86_64-unknown-linux-gnu
+          save-if: false
+      - name: Build
+        run: cargo build --locked --release -p islandmail-node --target x86_64-unknown-linux-gnu
+      - run: pip install -r clients/requirements.txt 'websockets>=12,<17'
+      - name: Measure
+        run: |
+          mkdir -p "$RUNNER_TEMP/t"
+          TMPDIR="$RUNNER_TEMP/t" python3 tests/run.py --jobs 2 --bin target/x86_64-unknown-linux-gnu/release/islandmail-node live mcpl_command || { grep -h live "$RUNNER_TEMP"/t/*/live/*.log | tail -60; exit 1; }
