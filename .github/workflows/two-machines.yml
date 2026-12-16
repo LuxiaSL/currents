@@ -1,0 +1,68 @@
+name: two-machines
+
+# Throwaway branch only, never merged: live connections between two GitHub machines. Its keys are made for one run.
+on:
+  push:
+    branches: [ci-tmp/far]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  same:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pip install --break-system-packages -r clients/requirements.txt
+      - run: gh run download 49932340223 -R "$GITHUB_REPOSITORY" -n node-linux -D bin && chmod +x bin/islandmail-node
+      - name: Both sides on one machine
+        run: |
+          T="python3 tests/two_machines.py"
+          O="--bin bin/islandmail-node --islandmail clients/islandmail.py"
+          $T keys one $O
+          $T run one right $O > right.txt 2>&1 &
+          $T run one left $O && wait $! && R=0 || R=1
+          cat right.txt
+          $T keys far $O
+          exit $R
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: far-keys
+          path: far
+          retention-days: 1
+
+  left:
+    needs: same
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pip install --break-system-packages -r clients/requirements.txt
+      - run: gh run download 49932340223 -R "$GITHUB_REPOSITORY" -n node-linux -D bin && chmod +x bin/islandmail-node
+      - run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n far-keys -D far
+      - run: python3 tests/two_machines.py run far left --bin bin/islandmail-node --islandmail clients/islandmail.py --relay n0 --mb 500
+
+  right:
+    needs: same
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pip install --break-system-packages -r clients/requirements.txt
+      - run: gh run download 49932340223 -R "$GITHUB_REPOSITORY" -n node-linux -D bin && chmod +x bin/islandmail-node
+      - run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n far-keys -D far
+      - run: python3 tests/two_machines.py run far right --bin bin/islandmail-node --islandmail clients/islandmail.py --relay n0 --mb 500
