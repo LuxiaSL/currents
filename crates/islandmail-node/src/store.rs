@@ -654,6 +654,10 @@ impl Store {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(empty || version == STORE_VERSION || version == 1, "{}: unsupported store version {version}", path.display());
         let tx = db.transaction()?;
+        if !empty && index_due(&tx)? {
+            tracing::info!("{}: bringing the mail store up to date once; this can take a minute or more with a large store, \
+                            please let it finish", path.display());
+        }
         // Version 1 kept each envelope inside its row, so every scan of the rows decrypted the envelopes too. Its rows
         // are copied into a new table (densely packed) and its envelopes into `envelopes`.
         let v1 = tx.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'env'")?.exists([])?;
@@ -675,20 +679,21 @@ impl Store {
                 INSERT INTO messages ({cols}, node) SELECT {cols}, coalesce(json_extract(env, '$.node'), '') FROM messages_v1;
                 UPDATE sqlite_sequence SET seq = (SELECT seq FROM sqlite_sequence WHERE name = 'messages_v1') WHERE name = 'messages';
                 DROP TABLE messages_v1;"))?;
+            // v0.1.x kept content keys in the clear: they go under the store key now. No later store holds one, and the
+            // search reads every row, so no other start does it.
+            let legacy: Vec<(String, String)> = tx.prepare("SELECT env_id, ck FROM messages WHERE ck IS NOT NULL AND ck NOT LIKE 'k2.%'")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            for (env_id, ck) in legacy {
+                let sealed = islandmail_core::b64u_decode(&ck).and_then(|k| <[u8; 32]>::try_from(k).ok())
+                    .map(|k| seal_ck(&ck_key, &env_id, &k)).transpose()?;
+                tx.execute("UPDATE messages SET ck = ? WHERE env_id = ?", params![sealed, env_id])?;
+            }
         }
         tx.execute_batch(&format!("PRAGMA user_version = {STORE_VERSION}"))?;
         // A store from before `room_vis`: fill it once from the rows (later rows reach it through its triggers).
         if !tx.prepare("SELECT 1 FROM settings WHERE k = 'room_vis'")?.exists([])? {
             tx.execute_batch(ROOM_VIS_FILL)?;
             tx.execute("INSERT INTO settings (k, v) VALUES ('room_vis', '1')", [])?;
-        }
-        // Content keys a build before the store key kept in the clear go under it now.
-        let legacy: Vec<(String, String)> = tx.prepare("SELECT env_id, ck FROM messages WHERE ck IS NOT NULL AND ck NOT LIKE 'k2.%'")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        for (env_id, ck) in legacy {
-            let sealed = islandmail_core::b64u_decode(&ck).and_then(|k| <[u8; 32]>::try_from(k).ok())
-                .map(|k| seal_ck(&ck_key, &env_id, &k)).transpose()?;
-            tx.execute("UPDATE messages SET ck = ? WHERE env_id = ?", params![sealed, env_id])?;
         }
         tx.commit()?;
         if v1 {
@@ -2228,6 +2233,17 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Resul
     Ok(())
 }
 
+/// Whether this store still lacks an index of SCHEMA on `messages`: building it reads every row.
+fn index_due(db: &Connection) -> Result<bool> {
+    let mut found = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?")?;
+    for (name, _) in SCHEMA.lines().filter_map(|l| l.strip_prefix("CREATE INDEX IF NOT EXISTS ")?.split_once(" ON messages (")) {
+        if !found.exists([name])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn readable(db: &Connection) -> bool {
     db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0)).is_ok()
 }
@@ -2581,8 +2597,8 @@ mod tests {
     /// Beta report: a node kept every envelope it could not open (mail for other hosts) for good, so it could count
     /// and time other people's mail indefinitely. Sealed rows past relay_days go, their ids stay: day hashes still
     /// match peers that keep them and sync does not fetch them again; a key grant for one makes sync fetch it again.
-    /// Content keys are kept only under the store key (`<store>.key`), bound to their envelope; keys a build before
-    /// it kept in the clear are moved under it when the store opens.
+    /// Content keys are kept only under the store key (`<store>.key`), bound to their envelope (those of a v0.1.x store,
+    /// in the clear, go under it when it is converted: `a_version_1_store_moves_its_envelopes_out_of_the_rows`).
     #[test]
     fn content_keys_are_kept_under_the_store_key() -> Result<()> {
         use islandmail_core::envelope::Draft;
@@ -2613,11 +2629,10 @@ mod tests {
         // Bound to its envelope: moved to another row it does not open.
         store.set_raw_ck(&b.id, Some(&raw))?;
         assert!(store.content_key(&b.id).is_err());
-        // A key kept in the clear (an older store) goes under the store key at the next open.
-        store.set_raw_ck(&b.id, Some(&islandmail_core::b64u(&kb)))?;
+        store.set_raw_ck(&b.id, None)?;
+        store.set_content_key(&b.id, &kb)?;
         drop(store);
         let store = Store::open(&path)?;
-        assert!(store.raw_ck(&b.id)?.unwrap().starts_with(CK_PREFIX));
         assert_eq!((store.content_key(&a.id)?, store.content_key(&b.id)?), (Some(ka), Some(kb)));
         drop(store);
         std::fs::remove_dir_all(dir)?;
@@ -2986,19 +3001,25 @@ mod tests {
             plain.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, env_id TEXT NOT NULL UNIQUE,
                 day TEXT NOT NULL, ts TEXT NOT NULL, sender TEXT NOT NULL, sender_sub TEXT NOT NULL, recipient TEXT NOT NULL,
                 thread TEXT NOT NULL, mode TEXT NOT NULL, text TEXT, parents TEXT NOT NULL, env TEXT NOT NULL,
-                received INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'mail');
+                received INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'mail', ck TEXT);
                 CREATE INDEX messages_thread ON messages (thread, id);
                 INSERT INTO messages (id, env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, parents, env, received)
                   VALUES (7, 'e7', '2026-12-01', '2026-12-01T00:00:00Z', 'a', 's', 'b', 't', 'members', 'hi', '[]',
                           '{\"node\":\"n1\",\"pad\":\"x\"}', 1);
                 PRAGMA user_version = 1;")?;
+            // v0.1.x kept content keys in the clear.
+            plain.execute("UPDATE messages SET ck = ?", [islandmail_core::b64u(&[7; 32])])?;
+            assert!(index_due(&plain)?);
         }
         let store = Store::open(&path)?;
+        assert!(store.raw_ck("e7")?.unwrap().starts_with(CK_PREFIX));
+        assert_eq!(store.content_key("e7")?, Some([7; 32]));
         assert_eq!(store.envelopes(&["e7".into()])?, vec![r#"{"node":"n1","pad":"x"}"#.to_string()]);
         let db = store.conn();
         assert_eq!(db.query_row("SELECT id, node, text FROM messages", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
                    r.get::<_, String>(2)?)))?, (7, "n1".into(), "hi".into()));
         assert!(!db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'env'")?.exists([])?);
+        assert!(!index_due(&db)?);
         db.execute("DELETE FROM messages WHERE id = 7", [])?;
         assert_eq!(db.query_row("SELECT count(*) FROM envelopes", [], |r| r.get::<_, i64>(0))?, 0, "an envelope goes with its row");
         drop(db);
