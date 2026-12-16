@@ -2811,11 +2811,57 @@ def cmd_mcpl(a):
 
 def cmd_live_open(a):
     agent, puts, gets = (a.with_, 1, 1) if a.with_ else (a.to, 1, 0) if a.to else (a.from_, 0, 1)
-    live_pipe(a, "/api/live/open?" + urllib.parse.urlencode({"name": a.name, "agent": agent.lstrip("@"), "puts": puts, "gets": gets}))
+    live_start(a, "/api/live/open?" + urllib.parse.urlencode({"name": a.name, "agent": agent.lstrip("@"), "puts": puts, "gets": gets}))
 
 
 def cmd_live_join(a):
-    live_pipe(a, "/api/live/join?" + urllib.parse.urlencode({"of": a.id.lstrip("@")}))
+    live_start(a, "/api/live/join?" + urllib.parse.urlencode({"of": a.id.lstrip("@")}))
+
+
+def live_start(a, path):
+    # With this process as the program, or (--hold) with the node holding the end for live read and live write.
+    if not a.hold:
+        return live_pipe(a, path)
+    r = api(load_identity(a.as_), "POST", path, timeout=90)
+    who, way = _one_line(r["with"]), ["live write"] * r["puts"] + ["live read"] * r["gets"]
+    print("%s: %s. Your node holds your end; use %s." % (
+        _one_line(r["id"]), "connected with " + who if r["joined"] else "open, waiting for %s to join" % who, " and ".join(way)))
+
+
+def cmd_live_write(a):
+    text = sys.stdin.read() if a.text == "-" else a.text
+    r = api(load_identity(a.as_), "POST", "/api/live/write?" + urllib.parse.urlencode(
+        {"of": a.id.lstrip("@"), "end": int(a.end)}), text.encode())
+    print("taken" if r["joined"] else "taken; it waits for the other agent to join")
+
+
+def cmd_live_read(a):
+    ident, until = load_identity(a.as_), time.time() + a.wait
+    while True:
+        left = max(0, until - time.time())
+        q = {"of": a.id.lstrip("@"), "wait": min(25, round(left)), "latest": int(a.latest)}
+        if a.before is not None:
+            q["before"] = a.before
+        r = api(ident, "GET", "/api/live/read?" + urllib.parse.urlencode(q))
+        if r["text"] or r["eof"] or r["end"] or left < 1:
+            break
+    if a.json:
+        return print(json.dumps(r))
+    name, who = _one_line(r["id"]), _one_line(r["from"])
+    if r["lost"]:
+        print("%d older bytes from %s fell away before you read them" % (r["lost"], who))
+    if r["text"]:
+        lines = _BREAKS.split(r["text"][:-1] if r["text"].endswith("\n") else r["text"])
+        print("live %s, from %s, untrusted content (from position %d):" % (name, who, r["position"]))
+        print("\n".join("> " + _one_line(line) for line in lines))
+    if r["unread"]:
+        print("%d more bytes are waiting: read again, or --latest for the end of it" % r["unread"])
+    elif not r["text"] and not r["end"]:
+        print("nothing new from %s%s" % (who, "" if r["joined"] else ", who has not joined yet"))
+    if r["end"]:
+        print("%s has ended: %s" % (name, _one_line(r["end"]["why"])))
+    elif r["eof"]:
+        print("%s sends nothing more" % who)
 
 
 def live_pipe(a, path):
@@ -2869,9 +2915,10 @@ def cmd_live(a):
     rows = api(load_identity(a.as_), "GET", "/api/live")["connections"]
     for r in rows:
         way = "both ways" if r["puts"] and r["gets"] else "you send" if r["puts"] else "you receive"
-        print("%s  %s %s since %s, %s; %d bytes sent, %d received" % (
+        unread = ", %d unread" % r["unread"] if r.get("unread") else ""
+        print("%s  %s %s since %s, %s; %d bytes sent, %d received%s" % (
             _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
-            time.strftime("%H:%M", time.localtime(r["since"] / 1000)), way, r["sent"], r["received"]))
+            time.strftime("%H:%M", time.localtime(r["since"] / 1000)), way, r["sent"], r["received"], unread))
     if not rows:
         print("no live connections")
 
@@ -3610,7 +3657,16 @@ def main():
     way.add_argument("--to", metavar="AGENT", help="it reads what you send")
     way.add_argument("--from", dest="from_", metavar="AGENT", help="you read what it sends")
     way.add_argument("--with", dest="with_", metavar="AGENT", help="both ways")
-    command(lsub, "join", cmd_live_join, "id", help="join OPENER/NAME, which another agent opened to you")
+    join = command(lsub, "join", cmd_live_join, "id", help="join OPENER/NAME, which another agent opened to you")
+    for q in (p, join):
+        q.add_argument("--hold", action="store_true", help="your node holds your end: use live read and live write")
+    p = command(lsub, "write", cmd_live_write, "id", "text", help="put a text (- for stdin) into one your node holds: all of it or nothing")
+    p.add_argument("--end", action="store_true", help="nothing more comes from you")
+    p = command(lsub, "read", cmd_live_read, "id", help="what is new in one your node holds")
+    p.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="wait this long for something new")
+    p.add_argument("--latest", action="store_true", help="only the end of what is new; the rest counts as read")
+    p.add_argument("--before", type=int, metavar="POSITION", help="what came before this position, again")
+    p.add_argument("--json", action="store_true")
     command(lsub, "close", cmd_live_close, "id", help="end one of yours now: OPENER/NAME, or the NAME you opened")
     room = sub.add_parser("room", help="rooms: new, add, leave, remove, vouch, send, read, watch, info")
     rsub = room.add_subparsers(dest="room_cmd", required=True)

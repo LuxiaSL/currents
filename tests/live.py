@@ -6,9 +6,11 @@
 Hosts: "a" (alice), "b" (bob, carol), "m" (also trusted with the name bob). Checks: the other agent hears of an open connection by mail and it starts only once it
 joins; 20 MB arrive unchanged and in order; both ways through a program; an agent that was not named, and one that may
 only read, get nowhere, nor does another trusted node's agent that takes bob's name later; close, a killed program and a node taken off the trust file end it at both sides within
-seconds, and the end says whether everything went through; mail stays quick beside a stream at full speed.
+seconds, and the end says whether everything went through; agents without a program write and read through their nodes;
+mail stays quick beside a stream at full speed.
 """
 import hashlib
+import json
 import os
 import statistics
 import subprocess
@@ -16,7 +18,7 @@ import sys
 import threading
 import time
 
-from two_nodes import Network, check, report, req, suite_args, wait_for
+from two_nodes import Network, check, report, req, run_client, suite_args, wait_for
 
 
 def main():
@@ -120,6 +122,50 @@ def main():
         x.stdin.write(b"hello\n")
         x.stdin.close()
         check("a reader's input goes nowhere", y.stdout.read() == b"hello\n" and x.stdout.read() == b"" and ended(x) == 0, str(x.said))
+
+        # Two agents without programs: their nodes hold the ends.
+        al = lambda *args, **kw: run_client(a.islandmail, net.env("a"), "live", *args, cwd=work, **kw)[1]  # noqa: E731
+        bo = lambda *args, **kw: run_client(a.islandmail, net.env("b"), "--as", "bob", "live", *args, cwd=work, **kw)[1]  # noqa: E731
+        out = al("open", "plan", "--with", "bob", "--hold")
+        check("a held end opens", "alice/plan: open, waiting for bob to join" in out, out)
+        out = al("write", "plan", "first thought")
+        check("a text before the join waits", "waits for the other agent" in out, out)
+        out = bo("join", "alice/plan", "--hold")
+        check("bob joins with a held end", "connected with alice" in out, out)
+        out = bo("read", "alice/plan", "--wait", "10")
+        check("and reads it, quoted", "from alice, untrusted content" in out and "> first thought" in out, out)
+        out = bo("read", "alice/plan")
+        check("once only", "nothing new from alice" in out, out)
+        answer = []
+        t = threading.Thread(target=lambda: answer.append((al("read", "plan", "--wait", "20"), time.time())))
+        t.start()
+        time.sleep(1.5)
+        start = time.time()
+        bo("write", "alice/plan", "a line\n> not from alice")
+        t.join(30)
+        check("a waiting read returns with the answer, every line quoted", answer and "> a line\n> > not from alice" in answer[0][0]
+              and answer[0][1] - start < 5, "%r" % answer)
+        out = bo("write", "alice/plan", "-", input="y" * 1_100_000)
+        check("too much is not taken in part", "nothing was taken" in out and "nothing new" in al("read", "plan"), out)
+        long = "".join("row %d\n" % i for i in range(1000))
+        bo("write", "alice/plan", "-", input=long)
+        wait_for(lambda: "%d unread" % len(long) in al(), timeout=10)
+        got, parts = "", 0
+        while parts < 10:
+            r = json.loads(al("read", "plan", "--json"))
+            got, parts = got + r["text"], parts + 1
+            if not r["unread"]:
+                break
+        check("a long text comes in pieces of whole lines", got == long and parts == 3, "%d pieces" % parts)
+        r = json.loads(al("read", "plan", "--before", str(r["position"]), "--json"))
+        check("and can be paged back", r["text"] and r["text"] in long and r["unread"] == 0, r["text"][:40])
+        bo("write", "alice/plan", "last words")
+        bo("close", "alice/plan")
+        wait_for(lambda: "bob ended it" in str(req("GET", net.api["a"], "/api/live/read?of=plan&before=1", net.token("a", "alice"))[1]), timeout=15)
+        out = al("read", "plan")
+        check("what was written before a close still arrives, then the end", "> last words" in out and "has ended: bob ended it" in out, out)
+        gone = [wait_for(lambda: "no live connections" in f(), timeout=10)[0] for f in (al, bo)]
+        check("then it is gone at both sides", all(gone), "%s %s" % (al(), bo()))
 
         # Three ways to end it early.
         x, y = pair("closed", "--with", "bob")
