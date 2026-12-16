@@ -10,11 +10,12 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request or branch cancels that ref's older runs. main, tags, schedules and manual runs each
-# get a group of their own (the run id), so they are never cancelled or replaced while pending.
+# A newer push to a pull request or branch cancels that ref's older runs. On main one run works and one waits: a newer
+# merge replaces the waiting one, so a wave of merges is tested at its last commit. Tags and manual runs each get a
+# group of their own (the run id), so they are never cancelled or replaced while pending.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main')) && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/'))) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # What this run needs to build. A pull request that only touches docs skips the build (the job reports "skipped",
