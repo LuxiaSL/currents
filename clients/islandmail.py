@@ -2837,16 +2837,23 @@ def live_start(a, path):
     if a.again and not a.program:
         raise Fail("--again starts a program again: name it after --")
     if not a.hold:
-        code, lost = live_pipe(a, path)
-        wait, since = 1, time.time()
-        while lost and a.again and not (a.until and time.time() * 1000 >= a.until):
-            time.sleep(wait)
+        code, lost, seen, since, told = 1, True, False, time.time(), None
+        while True:
             try:
-                code, lost = live_pipe(a, path + "&quiet=1" + ("&until=%d" % a.until if a.until else ""))
-                wait, since = 1, time.time()
-            except (Fail, OSError):
-                # The other side, or this node, is not back yet; after a day without it, it is asked less often.
-                wait = min(2 * wait, 30 if time.time() - since < 86400 else 600)
+                code, lost = live_pipe(a, path + ("&quiet=1" if seen else "") + ("&until=%d" % a.until if a.until else ""))
+                seen, since = True, time.time()
+            except (Fail, OSError) as e:
+                # The other side, or this node, is not back; or, the first time, the other side is not there yet.
+                if not a.again or not seen and not re.match("(404|502|503) ", str(e)):
+                    raise
+                if not seen and str(e) != told:
+                    told = str(e)
+                    sys.stderr.write("islandmail: %s; trying again until it is there\n" % told)
+            if not lost or not a.again or a.until and time.time() * 1000 >= a.until:
+                break
+            # The longer it has been away, the less often it is asked.
+            away = time.time() - since
+            time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))
         os._exit(code)  # sys.exit would wait for stdin, which a thread is reading
     r = api(load_identity(a.as_), "POST", path, timeout=90)
     who, way = _one_line(r["with"]), ["live write"] * r["puts"] + ["live read"] * r["gets"]

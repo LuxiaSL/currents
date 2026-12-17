@@ -56,10 +56,12 @@ const MAX_ENDS: usize = 32;
 const MAX_HELD: usize = 128;
 const MAX_ENDS_PER_AGENT: usize = 8;
 const HEAD_WAIT: Duration = Duration::from_secs(10);
-/// A node silent for this long has vanished; one that is there says so every QUIET / 4. What this side sends into the
+/// A node silent for this long has vanished; one that is there says so every BEAT. What this side sends into the
 /// silence starts the time once more, so it is noticed after twice this at most. The shorter time of the two nodes
-/// counts for both, so the joining one sets it.
-const QUIET: Duration = Duration::from_millis(4500);
+/// counts for both, so the joining one sets it. Long enough that a network away for ten seconds only makes things late:
+/// a relay's TCP needs a few more to notice that it is back.
+const QUIET: Duration = Duration::from_secs(25);
+const BEAT: Duration = Duration::from_secs(1);
 /// Requests to join one node may have open here at once.
 const MAX_ASKS: usize = 8;
 const DIAL_WAIT: Duration = Duration::from_secs(20);
@@ -550,7 +552,7 @@ impl ProtocolHandler for LiveProto {
 /// not open to it there.
 async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who: &Caller, ask: &Ask, until: i64) -> Result<Option<(Line, bool, bool)>> {
     let entry = node.members.read().unwrap().node_by_key(home).cloned().ok_or_else(|| anyhow!("it is not on this node's trust file"))?;
-    let quick = QuicTransportConfig::builder().max_idle_timeout(Some(QUIET.try_into()?)).keep_alive_interval(QUIET / 4).build();
+    let quick = QuicTransportConfig::builder().max_idle_timeout(Some(QUIET.try_into()?)).keep_alive_interval(BEAT).build();
     let conn = dialer.connect(&entry, LIVE_ALPN, ConnectOptions::new().with_transport_config(quick)).await?;
     post_quantum(&conn)?;
     let (mut send, mut recv) = conn.open_bi().await?;
