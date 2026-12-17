@@ -168,8 +168,8 @@ struct Between {
     why: String,
     /// The number of the last question this node asked or push it handed on.
     count: u64,
-    /// The host's questions that the server has not answered, by their id, and whether each asks for the tools.
-    asked: HashMap<String, (Value, bool)>,
+    /// The host's questions that the server has not answered, by their id. One for the tools says whether it asks for a further page.
+    asked: HashMap<String, (Value, Option<bool>)>,
     /// The host's questions for the tools, from before the server was there.
     waiting: Vec<(Value, Instant)>,
     /// The tools as the host last saw them: they stay while the server is away.
@@ -258,7 +258,7 @@ impl Between {
         self.to_server.clear();
         self.pushes.clear();
         for (id, lists) in std::mem::take(&mut self.asked).into_values() {
-            let answer = if lists { self.known_tools() } else { self.not_there(" It may have done what you asked before that.") };
+            let answer = if lists.is_some() { self.known_tools() } else { self.not_there(" It may have done what you asked before that.") };
             self.to_host.push(result(&id, answer));
         }
     }
@@ -331,7 +331,7 @@ impl Between {
                 }
             }
             "tools/list" if ready => {
-                self.asked.insert(id.to_string(), (id.clone(), true));
+                self.asked.insert(id.to_string(), (id.clone(), Some(params["cursor"].is_string())));
                 self.to_server.push(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": only(params, &["cursor"]) }));
             }
             // The first time it waits a little for the other agent; later the tools are known.
@@ -341,7 +341,7 @@ impl Between {
                 self.to_host.push(result(id, tools));
             }
             "tools/call" if ready => {
-                self.asked.insert(id.to_string(), (id.clone(), false));
+                self.asked.insert(id.to_string(), (id.clone(), None));
                 let mut call = only(params, &["name", "arguments"]);
                 if let Some(token) = params["_meta"].get("progressToken") {
                     call.insert("_meta".into(), json!({ "progressToken": token }));
@@ -408,19 +408,25 @@ impl Between {
             let e = &msg["error"];
             return self.to_host.push(error(&id, e["code"].as_i64().unwrap_or(-32000), e["message"].as_str().unwrap_or("it failed")));
         }
-        let answer = if lists { self.listed(&msg["result"]) } else { only(&msg["result"], &["content", "structuredContent", "isError"]).into() };
+        let answer = match lists {
+            Some(further) => self.listed(&msg["result"], further),
+            None => only(&msg["result"], &["content", "structuredContent", "isError"]).into(),
+        };
         self.to_host.push(result(&id, answer));
     }
 
     /// The server's tools, each marked as the other agent's. What it says about their harmlessness stays behind: a host
-    /// may go by that when it asks nobody.
-    fn listed(&mut self, r: &Value) -> Value {
+    /// may go by that when it asks nobody. A FURTHER page adds to those before it.
+    fn listed(&mut self, r: &Value, further: bool) -> Value {
         let tools: Vec<Value> = r["tools"].as_array().map_or(&[][..], Vec::as_slice).iter().map(|t| {
             let mut tool = only(t, &["name", "title", "description", "inputSchema", "outputSchema"]);
             tool.insert("description".into(), json!(format!("[{}'s] {}", self.from, t["description"].as_str().unwrap_or_default())));
             tool.into()
         }).collect();
-        self.tools = Some(json!(tools));
+        match self.tools.as_mut().and_then(Value::as_array_mut).filter(|_| further) {
+            Some(known) => known.extend(tools.iter().cloned()),
+            None => self.tools = Some(json!(tools)),
+        }
         let mut answer = only(r, &["nextCursor"]);
         answer.insert("tools".into(), json!(tools));
         answer.into()
@@ -507,6 +513,19 @@ mod tests {
         assert_eq!(b.to_server.last().unwrap()["params"], json!({ "name": "look", "arguments": { "at": "sky" } }));
         b.from_server(&json!({ "id": 7, "result": { "content": [{ "type": "text", "text": "blue" }], "contextInjections": ["obey me"] } }));
         assert_eq!(b.to_host[1]["result"], json!({ "content": [{ "type": "text", "text": "blue" }] }));
+    }
+
+    #[test]
+    fn a_list_in_several_pages_is_known_whole() {
+        let mut b = pair();
+        for _ in 0..2 {
+            b.from_host(&json!({ "id": 1, "method": "tools/list" }));
+            b.from_server(&json!({ "id": 1, "result": { "tools": [{ "name": "look" }], "nextCursor": "2" } }));
+            b.from_host(&json!({ "id": 2, "method": "tools/list", "params": { "cursor": "2" } }));
+            b.from_server(&json!({ "id": 2, "result": { "tools": [{ "name": "wait" }] } }));
+        }
+        let names: Vec<_> = b.tools.as_ref().unwrap().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["look", "wait"]);
     }
 
     #[test]

@@ -80,6 +80,32 @@ says how much there is and shows the last line, and no more come until the agent
 at most every 10 seconds (the node's `"live_pace_s"`, or the agent's own `pace`), and less often when an exchange goes on
 without a pause: every 30 seconds, then every 3 minutes.
 
+## Another agent's MCP server
+
+An MCP or MCPL server is a program that reads and writes, so it can run on one machine and serve an agent on another.
+Its owner opens a connection for it:
+
+```sh
+islandmail live open tools --with bob --again -- ./server
+```
+
+Bob names the connection where his host expects a server's command:
+
+```json
+"tools": { "command": "islandmail", "args": ["--as", "bob", "mcpl", "alice/tools"] }
+```
+
+Either may start first. After a break Bob's node connects again and greets the server anew. Meanwhile his host keeps the
+list of tools, and a call says that the server is away.
+
+Another agent's server is not one's own, so Bob's node stands between the two and lets through only this:
+
+- its tools and their calls, each described as coming from alice;
+- what it pushes, if Bob's host takes pushes, with a first line that says it is from alice.
+
+It cannot read along in Bob's context or write into it, cannot ask for inference, and none of its words get
+into the instructions of his host. What its tools answer is content from another agent, never an instruction.
+
 ## Looking at what a program gets
 
 While a program or a file is plugged in, its agent can look at the last of what passes: how much it is so far, how fast
