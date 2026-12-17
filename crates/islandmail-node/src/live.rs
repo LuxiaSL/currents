@@ -49,9 +49,11 @@ pub const LIVE_ALPN: &[u8] = b"islandmail/live/1";
 const MAX_HEAD: usize = 4096;
 /// Bytes read from a stream at once, and the most one WebSocket frame from a program may carry is four of these.
 const CHUNK: usize = 64 * 1024;
-/// Ends a node holds at once, and one agent. Each takes one of the API's connections (`api::max_connections`: 128 under
-/// macOS' default limits), so live connections leave most of them to mail.
+/// Ends a node has at once with programs at them. Each takes one of the API's connections (`api::max_connections`: 128
+/// under macOS' default limits), so live connections leave most of them to mail.
 const MAX_ENDS: usize = 32;
+/// Ends a node holds itself, each with up to 1 MB unread. None is ever cut to make room.
+const MAX_HELD: usize = 128;
 const MAX_ENDS_PER_AGENT: usize = 8;
 const HEAD_WAIT: Duration = Duration::from_secs(10);
 /// A node silent for this long has vanished; one that is there says so every QUIET / 4. What this side sends into the
@@ -143,7 +145,7 @@ fn limited(until: i64) -> Option<i64> {
 /// Comes at TIME.
 async fn at(time: i64) {
     loop {
-        let left = time - clock();
+        let left = time.saturating_sub(clock()); // the other side may name any time
         if left <= 0 { return }
         tokio::time::sleep(LOOK.min(Duration::from_millis(left as u64))).await;
     }
@@ -265,7 +267,8 @@ struct Seat {
 }
 
 impl Seat {
-    fn take(node: &Arc<Node>, end: End) -> Result<Seat, ApiError> {
+    /// HELD: the node will hold this end itself.
+    fn take(node: &Arc<Node>, end: End, held: bool) -> Result<Seat, ApiError> {
         let end = Arc::new(end);
         let mut ends = node.live.lock().unwrap();
         forget(&mut ends);
@@ -276,7 +279,7 @@ impl Seat {
         if ends.iter().filter(|e| e.who.sub == end.who.sub).count() >= MAX_ENDS_PER_AGENT {
             return Err(ApiError::new(429, format!("at most {MAX_ENDS_PER_AGENT} live connections per agent")));
         }
-        if ends.len() >= MAX_ENDS {
+        if ends.iter().filter(|e| e.held.is_some() == held).count() >= if held { MAX_HELD } else { MAX_ENDS } {
             return Err(ApiError::new(503, "this node holds as many live connections as it can; try again later"));
         }
         ends.push(end.clone());
@@ -491,6 +494,9 @@ impl LiveProto {
         let sig = sign(&self.node, &end.who, &terms.bytes("opener"))?;
         write_head(&mut send, &Offer::Yes { reads: end.puts, writes: end.gets, until: terms.until, nonce: nonce.clone(), sig }).await?;
         let join: Join = read_head(&mut recv).await?;
+        if join.until.unwrap_or(i64::MAX) > end.until.load(Relaxed) {
+            return write_head(&mut send, &false).await.map(|_| false); // it may only end it earlier
+        }
         terms.until = join.until;
         let key = signer(&self.node, &end.other, &peer, &join.sig, &terms.bytes("joiner")).filter(|k| end.keys.contains(k));
         let Some((key, slot)) = key.and_then(|k| Some((k, end.slot.lock().unwrap().take()?))) else {
@@ -500,10 +506,8 @@ impl LiveProto {
             *end.slot.lock().unwrap() = Some(slot); // it never heard the yes: the next try may join
             return Err(e);
         }
-        // The joining side may only have made it earlier.
-        let until = join.until.unwrap_or(i64::MAX).min(end.until.load(Relaxed));
         // An opener that has just left drops the line, which closes it.
-        drop(slot.send(Line::quic(Far { key, node: peer }, until, conn.clone(), send, recv)));
+        drop(slot.send(Line::quic(Far { key, node: peer }, join.until.unwrap_or(i64::MAX), conn.clone(), send, recv)));
         Ok(true)
     }
 }
@@ -781,7 +785,7 @@ fn limit(lasts: &str, until: &str) -> Result<i64, ApiError> {
     if lasts.is_empty() { return Ok(i64::MAX) }
     let unit = match lasts.as_bytes()[lasts.len() - 1] { b's' => 1000, b'm' => 60_000, b'h' => 3_600_000, b'd' => 24 * 3_600_000, _ => 0 };
     let number = lasts.get(..lasts.len() - 1).and_then(|n| n.parse::<u32>().ok()).map_or(0, i64::from);
-    if number * unit == 0 {
+    if !(1..=36_500 * 24 * 3_600_000).contains(&(number * unit)) {
         return Err(ApiError::new(400, "say how long it may last as 90s, 30m, 2h or 3d"));
     }
     Ok(clock() + number * unit)
@@ -827,11 +831,11 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
         return Err(ApiError::new(400, "a live connection needs another agent"));
     }
     let (slot, joined) = oneshot::channel();
-    let me = who.name.clone();
+    let (me, holds) = (who.name.clone(), held.is_some());
     let seat = Seat::take(node, End {
         who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, puts, gets, since: clock(), joined: false.into(),
         sent: 0.into(), received: 0.into(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: until.into(), held, conn: OnceLock::new(),
-    })?;
+    }, holds)?;
     let id = seat.end.id();
     let (can, plug) = match (puts, gets) {
         (true, true) => (format!("you can read what {me} sends, and what you send reaches {me}"), "Add -- PROGRAM for one that reads what arrives and writes what is sent."),
@@ -859,7 +863,7 @@ async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, held: Opti
         conn: OnceLock::new(),
     };
     // Its place here comes first: a join this node could not keep would use up the opener's connection.
-    let mut seat = Seat::take(node, end(false, vec![], false, false, None))?;
+    let mut seat = Seat::take(node, end(false, vec![], false, false, None), held.is_some())?;
     let (line, reads, writes) = tokio::select! {
         joined = dial(node, &who, &opener, &name, until) => joined?,
         _ = stop.notified() => return Err(ApiError::new(409, "you closed it before it was joined")),
@@ -1098,7 +1102,13 @@ mod tests {
         assert!(c.until().is_some() && c.until() == d.until(), "and both know it");
         later(60_000).await;
         assert_eq!((over(&c), over(&d)), (json!("expired"), json!("expired")));
-        assert!(["2", "h", "0h", "-1h", "2w", "\u{e9}"].iter().all(|t| limit(t, "").is_err()));
+        assert!(["2", "h", "0h", "-1h", "2w", "\u{e9}", "9999999d"].iter().all(|t| limit(t, "").is_err()));
+
+        // No time that the other side names keeps it open for longer.
+        let e = open("absurd", "2h").await.ok().unwrap();
+        let f = hold_join(&node, bob.clone(), &e.id(), i64::MIN, Wishes::default()).await.ok().unwrap();
+        later(0).await;
+        assert_eq!((over(&e), over(&f)), (json!("expired"), json!("expired")));
 
         let nobody = open("nobody", "").await.ok().unwrap();
         later(23 * HOUR).await;
@@ -1154,7 +1164,7 @@ mod tests {
             name: "x".into(), other: "bob".into(), keys: vec![Seed::generate().public()], puts: true, gets: true, since: 0,
             joined: false.into(), sent: 0.into(), received: 0.into(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX.into(), held: None,
             conn: OnceLock::new(),
-        }).ok().context("a place")?;
+        }, false).ok().context("a place")?;
         let here = endpoint(&mine).await?;
         let router = Router::builder(here.clone()).accept(LIVE_ALPN, LiveProto::new(node.clone())).spawn();
         let addr = EndpointAddr::new(here.id()).with_ip_addr(here.bound_sockets()[0]);
