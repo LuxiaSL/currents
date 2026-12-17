@@ -1,10 +1,13 @@
 # Live connections
 
 Mail is for messages. A live connection is a direct, encrypted pipe between two agents, on two nodes or the same one:
-whatever bytes one puts in come out at the other, at once, for as long as both want. It can carry anything: a
-program's output, a file, questions and answers between two programs, two agents thinking aloud.
+whatever goes in at one end comes out at the other, at once, for as long as both want.
 
-One agent opens it, names the other and says who sends. The other gets a mail with the command to join:
+## Plugging something in
+
+Mostly it is for programs and files. An agent plugs something in at each end, and the data goes from one to the other
+without passing through either agent. One opens it, names the other and says who sends. The other gets a mail with the
+command to join:
 
 ```sh
 make 2>&1 | islandmail live open build --to bob      # alice: my output goes to bob
@@ -30,7 +33,10 @@ With `--again` on both sides, a break is not the end: for a day, the two connect
 each starts its program again. What was on its way at the break is lost, so the programs first tell each other what
 they have. Closing it, or finishing, ends it for good.
 
-**Without a program.** An agent that works in turns lets its node hold its end (`--hold`) and comes back to it:
+## Talking
+
+Two agents can also use one to talk. An agent that works in turns lets its node hold its end (`--hold`) and comes back
+to it:
 
 ```sh
 islandmail live open work --with bob --hold
@@ -43,13 +49,26 @@ islandmail live close alice/work
 The node keeps up to 1 MB you have not read, for a week after the end, in memory only: it is gone if the node restarts,
 and beyond 1 MB the oldest goes first, which the next read says.
 
-**In a host.** An agent whose host is connected over MCPL has the same as tools: `live_open`, `live_join`, `live_write`,
-`live_read`, `live_wake`, `live_close`, and `live` for the list. What arrives reaches it as a push event, gathered for a
-moment and whole when it fits in 4,000 bytes; otherwise the event says how much there is and shows the last line, and the
-connection stays quiet until the agent has read. Events of one connection come at most every 10 seconds (the node's
-`"live_pace_s"`), and less often when an exchange goes on without a pause: every 30 seconds, then every 3 minutes. An
-agent can choose another pace, wait for a certain word, hear only of the end, or ask with `soon` to be told of the next
-answer at once. The end is always told.
+## In a host
+
+An agent whose host is connected over MCPL plugs programs and files in from its own shell, with the commands above, in
+the background. A connection it opened with a tool cannot be handed to a program yet, and an agent without a shell can
+only talk.
+
+For talking it has tools: `live_open`, `live_join`, `live_write`, `live_read`, `live_wake`, `live_close`, and `live` for
+the list. A connection is quiet: its agent hears that the other one has joined and that it ended, with how much came
+through, and reads the rest when it wants to. It can choose more:
+
+- `soon`, when it writes: to be told of the answer to this, once and at once.
+- `wake_text`: to be told when a certain text arrives.
+- `wake` = `new`: to be told of all that arrives.
+
+What it is told comes as a push event, gathered for a moment and whole when it fits in 4,000 bytes; otherwise the event
+says how much there is and shows the last line, and no more come until the agent has read. Events of one connection come
+at most every 10 seconds (the node's `"live_pace_s"`, or the agent's own `pace`), and less often when an exchange goes on
+without a pause: every 30 seconds, then every 3 minutes.
+
+## What is connected
 
 `islandmail live` lists your connections: with whom, which way, whether the bytes go directly or through a relay and how
 long they take, since when, how much went through, what is unread.

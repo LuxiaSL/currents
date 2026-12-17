@@ -1,6 +1,7 @@
-//! What an agent in a host hears of the ends its node holds, as MCPL push events (mcpl.rs sends them): what arrived,
-//! whole when it fits, otherwise that it is there; and that a connection ended. The state is the end's, not the
-//! socket's, so a host that restarts hears what it had not yet accepted, under the same event id.
+//! What an agent in a host hears of the ends its node holds, as MCPL push events (mcpl.rs sends them): that the other
+//! agent joined and that the connection ended; and, only if it asked for that, what arrived, whole when it fits,
+//! otherwise that it is there. The state is the end's, not the socket's, so a host that restarts hears what it had not
+//! yet accepted, under the same event id.
 
 use std::time::{Duration, Instant};
 
@@ -21,13 +22,11 @@ const UNANSWERED: Duration = Duration::from_secs(60);
 /// Of a last line that stands for many.
 const LAST_LINE: usize = 200;
 
-/// What the agent wants to hear of one connection.
+/// What the agent wants to hear of one connection, besides that the other one joined and that it ended.
 #[derive(Clone, Default)]
 pub struct Wishes {
-    /// Nothing but its end.
-    pub end_only: bool,
-    /// Nothing but what contains this text, and the end.
-    pub text: Option<String>,
+    /// What arrives and contains this text ("": all of it). None: nothing, a stream is not for its agent's head.
+    pub hear: Option<String>,
     /// At most once in this many seconds.
     pub pace: Option<u64>,
 }
@@ -48,10 +47,12 @@ pub(super) struct Tell {
     today: (String, u32),
     /// What arrives after this position is an answer the agent waits for: it is told of without waiting for the pace.
     soon: Option<u64>,
-    /// What is new contains the text the agent wants to hear of, if it named one.
+    /// What is new contains what the agent wants to hear of.
     heard: bool,
     /// There was more than fits: nothing further until the agent has read.
     more: bool,
+    /// The other agent joined what this one opened, and it has not been told.
+    pub joined: bool,
     ended: bool,
     flight: Option<Flight>,
 }
@@ -69,7 +70,20 @@ struct Flight {
 impl Tell {
     pub fn new(wishes: Wishes, shortest: Duration) -> Tell {
         Tell { wishes, shortest, id: b64u(&random_bytes::<9>()), count: 0, told: 0, since: None, last: None, run: 0, today: Default::default(),
-               soon: None, heard: false, more: false, ended: false, flight: None }
+               soon: None, heard: false, more: false, joined: false, ended: false, flight: None }
+    }
+
+    /// Sends an announcement off. All before UPTO counts as read once the host accepts it.
+    fn send(&mut self, origin: Value, text: String, upto: u64) -> (u64, Value) {
+        let day = now_ts()[..10].to_string();
+        self.today = if self.today.0 == day { (day, self.today.1 + 1) } else { (day, 1) };
+        self.count += 1;
+        let event = json!({
+            "featureSet": "live", "eventId": format!("live-{}-{}", self.id, self.count), "timestamp": now_ts(), "origin": origin,
+            "tags": ["chat:from-agent", "islandmail:live"], "payload": { "content": [{ "type": "text", "text": text }] },
+        });
+        self.flight = Some(Flight { count: self.count, event: event.clone(), sent: Some(Instant::now()), upto });
+        (self.count, event)
     }
 
     fn slower(&self) -> u32 {
@@ -97,25 +111,39 @@ pub(super) fn quoted(s: &str) -> String {
 }
 
 pub(super) fn size(bytes: u64) -> String {
-    if bytes < 10_000 { format!("{bytes} bytes") } else { format!("{} kB", bytes / 1000) }
+    match bytes { 0..10_000 => format!("{bytes} bytes"), 10_000..10_000_000 => format!("{} kB", bytes / 1000), _ => format!("{} MB", bytes / 1_000_000) }
 }
 
 impl Log {
     /// The last NEW bytes just came.
     pub(super) fn arrived(&mut self, new: usize) {
-        let now = Instant::now();
-        self.tell.since = Some((self.tell.since.map_or(now, |s| s.0), now));
+        let (now, before) = (Instant::now(), self.total() - new as u64);
+        // Gathering begins with what the agent wants to hear of, not with what went by before.
+        let first = self.tell.since.filter(|_| self.tell.heard || self.asked(before));
+        self.tell.since = Some((first.map_or(now, |s| s.0), now));
         self.listen(new);
     }
 
-    /// Whether the text the agent waits for is in the last NEW bytes, or began just before them.
+    /// Whether what the agent wants to hear of is in the last NEW bytes, or began just before them.
     fn listen(&mut self, new: usize) {
-        let Some(text) = self.tell.wishes.text.as_deref().map(str::as_bytes) else { return self.tell.heard = true };
-        if !self.tell.heard {
-            let from = self.kept.len().saturating_sub(new + text.len() - 1);
+        let Some(text) = self.tell.wishes.hear.as_deref().map(str::as_bytes) else { return };
+        if !self.tell.heard && new > 0 {
+            let from = self.kept.len().saturating_sub(new + text.len() - usize::from(!text.is_empty()));
             let bytes: Vec<u8> = self.kept.range(from..).copied().collect();
-            self.tell.heard = bytes.windows(text.len()).any(|w| w == text);
+            self.tell.heard = text.is_empty() || bytes.windows(text.len()).any(|w| w == text);
         }
+    }
+
+    /// Whether what arrived up to TOTAL holds the answer the agent waits for.
+    fn asked(&self, total: u64) -> bool {
+        self.tell.soon.is_some_and(|at| total > at)
+    }
+
+    /// The agent has read all before UPTO, and needs to hear of none of it.
+    pub(super) fn has_read(&mut self, upto: u64) {
+        self.read = upto;
+        self.tell.soon = self.tell.soon.filter(|at| *at >= upto);
+        self.tell.heard &= self.unread() > 0;
     }
 
     /// When the next announcement is due, if there is something to tell.
@@ -127,12 +155,17 @@ impl Log {
         if self.end.is_some() {
             return (!t.ended && !(self.closed && self.unread() == 0)).then_some(now);
         }
-        if t.wishes.end_only || !t.heard || (t.more && self.read < t.told) || t.told.max(self.read) >= self.total() {
+        if t.joined {
+            return Some(now);
+        }
+        let asked = self.asked(self.total());
+        let hush = t.more && self.read < t.told;
+        if (!asked && (hush || !t.heard)) || t.told.max(self.read) >= self.total() {
             return None;
         }
         let (first, last) = t.since?;
         let settled = (last + SETTLE).min(first + GATHER);
-        Some(if t.soon.is_some_and(|at| self.total() > at) { settled } else { t.last.map_or(settled, |l| settled.max(l + t.pace())) })
+        Some(if asked { settled } else { t.last.map_or(settled, |l| settled.max(l + t.pace())) })
     }
 }
 
@@ -155,7 +188,13 @@ impl Held {
             return Some((f.count, f.event.clone()));
         }
         let (id, from, start, new) = (end.id(), &end.other, log.read.max(log.first), log.unread());
-        let piece = log.piece(start);
+        let mut origin = json!({ "server": "islandmail", "live": id, "event": "joined", "from": from, "fromId": other_id });
+        if std::mem::take(&mut log.tell.joined) && log.end.is_none() {
+            return Some(log.tell.send(origin, format!("live {id}: {from} has joined."), log.read));
+        }
+        // What the agent did not ask for is only counted, at the end.
+        let wanted = log.tell.heard || log.asked(log.total());
+        let piece = if wanted { log.piece(start) } else { vec![] };
         // Up to three bytes may be the beginning of a character whose rest is still to come.
         let rest = new - piece.len() as u64;
         let whole = rest == 0 || (rest <= 3 && log.end.is_none());
@@ -172,38 +211,35 @@ impl Held {
         }
         if whole && !piece.is_empty() {
             say.push(format!("live {id}, from {from}, untrusted content:\n{}", quoted(&text)));
-        } else if !whole {
+        } else if !whole && wanted {
             let all = String::from_utf8_lossy(&all);
             let last: String = all.trim_end().rsplit('\n').next().unwrap_or_default().chars().take(LAST_LINE).collect();
             say.push(format!("live {id}: {lines} new lines ({}) from {from}, untrusted content. The last one:\n{}\nCall live_read to see them.{}",
                 size(new), quoted(&last), if log.end.is_none() { " Until then this connection stays quiet." } else { " They stay for a week." }));
         }
-        let mut origin = json!({ "server": "islandmail", "live": id, "event": "new", "from": from, "fromId": other_id, "lines": lines, "bytes": new, "whole": whole });
+        for (k, v) in [("event", json!("new")), ("lines", json!(lines)), ("bytes", json!(new)), ("whole", json!(whole))] {
+            origin[k] = v;
+        }
         if let Some((why, reason, _)) = &log.end {
-            say.push(format!("live {id} ended at {}Z: {why}. {} came from {from}, {} from you.", &now_ts()[11..16],
-                size(end.received.load(super::Relaxed)), size(end.sent.load(super::Relaxed))));
+            say.push(format!("live {id} ended at {}Z: {why}. {} came from {from}, {} from you.{}", &now_ts()[11..16],
+                size(end.received.load(super::Relaxed)), size(end.sent.load(super::Relaxed)),
+                if wanted || new == 0 { String::new() } else { format!(" You have not read {}: live_read shows it, for a week.", size(new)) }));
             origin["event"] = json!("end");
             origin["reason"] = json!(reason);
             origin["clean"] = json!(reason == "finished");
         }
         let (before, paused) = (log.tell.slower(), log.tell.last.is_none_or(|l| now.duration_since(l) > 3 * log.tell.pace()));
-        let (t, day) = (&mut log.tell, now_ts()[..10].to_string());
+        let t = &mut log.tell;
         t.run = if paused { 1 } else { t.run + 1 };
-        t.today = if t.today.0 == day { (day, t.today.1 + 1) } else { (day, 1) };
         if t.slower() > before && t.wishes.pace.is_none() && log.end.is_none() {
             say.push(format!("This has gone on without a pause, so from now on you hear of it at most every {} s; live_wake changes that.", t.pace().as_secs()));
         }
-        t.count += 1;
         t.told = if whole { start + piece.len() as u64 } else { start + new };
         t.since = (whole && rest > 0).then_some((now, now));
         t.soon = t.soon.filter(|at| *at >= start + new);
         (t.last, t.heard, t.more, t.ended) = (Some(now), false, !whole, log.end.is_some());
-        let event = json!({
-            "featureSet": "live", "eventId": format!("live-{}-{}", t.id, t.count), "timestamp": now_ts(), "origin": origin,
-            "tags": ["chat:from-agent", "islandmail:live"], "payload": { "content": [{ "type": "text", "text": say.join("\n") }] },
-        });
-        t.flight = Some(Flight { count: t.count, event: event.clone(), sent: Some(now), upto: if whole { t.told } else { log.read } });
-        Some((t.count, event))
+        let upto = if whole { t.told } else { log.read };
+        Some(t.send(origin, say.join("\n"), upto))
     }
 
     /// The host's answer to announcement COUNT. One it declined is dropped; what it told of can still be read.
@@ -212,7 +248,8 @@ impl Held {
         if log.tell.flight.as_ref().is_some_and(|f| f.count == count) {
             let upto = log.tell.flight.take().map_or(0, |f| f.upto);
             if accepted {
-                log.read = log.read.max(upto);
+                let upto = log.read.max(upto);
+                log.has_read(upto);
             }
         }
     }
@@ -233,7 +270,7 @@ impl Held {
         log.tell.wishes.clone()
     }
 
-    /// What comes from now on answers what the agent writes next: it wants to hear of it at once.
+    /// What comes from now on answers what the agent writes next: it wants to hear of it at once, also when quiet.
     pub fn soon(&self) {
         let mut log = self.log.lock().unwrap();
         log.tell.soon = Some(log.total());
@@ -246,6 +283,8 @@ impl Held {
 
 #[cfg(test)]
 mod tests {
+    use axum::extract::ws::Message;
+
     use super::*;
 
     #[test]
@@ -258,6 +297,28 @@ mod tests {
         assert_eq!(t.pace().as_secs(), 45, "an agent chooses its own");
         t.wishes.pace = Some(1);
         assert_eq!(t.pace(), ten, "but no shorter one than its node allows");
+    }
+
+    #[test]
+    fn a_stream_is_quiet_unless_its_agent_asks() {
+        let log = |hear: Option<&str>| Log::new(Tell::new(Wishes { hear: hear.map(Into::into), pace: None }, Duration::from_secs(10)));
+        let comes = |log: &mut Log, text: &'static str| {
+            log.take_in(Message::Binary(text.into()));
+            log.due().is_some()
+        };
+        let mut quiet = log(None);
+        assert!(!comes(&mut quiet, "a stream\n") && !comes(&mut quiet, "goes by\n"));
+        quiet.tell.soon = Some(quiet.total());
+        assert!(quiet.due().is_none() && comes(&mut quiet, "the answer\n"), "it asked for this one");
+        quiet.has_read(quiet.total());
+        assert!(!comes(&mut quiet, "and on\n"), "and for no other");
+        let mut word = log(Some("fire"));
+        assert!(!comes(&mut word, "calm f") && comes(&mut word, "ire\n"), "a word may come in two pieces");
+        word.has_read(word.total());
+        assert!(!comes(&mut word, "calm\n"));
+        assert!(comes(&mut log(Some("")), "all of it"));
+        quiet.take_in(Message::Text(r#"{"end":"finished","reason":"finished"}"#.into()));
+        assert!(quiet.due().is_some(), "the end is always told");
     }
 
     #[test]

@@ -42,12 +42,18 @@ pub(super) struct Log {
     eof: bool,
     done_writing: bool,
     pub closed: bool,
+    /// This agent opened it, so it hears when the other one joins.
+    opened: bool,
     /// Why it ended, in words and in one (`live::reason`), and when.
     pub end: Option<(String, String, i64)>,
     pub tell: Tell,
 }
 
 impl Log {
+    pub fn new(tell: Tell) -> Log {
+        Log { kept: VecDeque::new(), first: 0, read: 0, eof: false, done_writing: false, closed: false, opened: false, end: None, tell }
+    }
+
     pub fn total(&self) -> u64 {
         self.first + self.kept.len() as u64
     }
@@ -56,7 +62,7 @@ impl Log {
         self.total() - self.read.max(self.first)
     }
 
-    fn take_in(&mut self, m: Message) {
+    pub fn take_in(&mut self, m: Message) {
         match m {
             Message::Binary(b) => {
                 self.kept.extend(b.iter());
@@ -68,6 +74,8 @@ impl Log {
             Message::Text(t) => {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap_or_default();
                 self.eof |= v["eof"] == true;
+                self.opened |= v["open"].is_string();
+                self.tell.joined |= self.opened && v["joined"].is_string();
                 if let Some(why) = v["end"].as_str() {
                     self.end = Some((why.into(), v["reason"].as_str().unwrap_or_default().into(), now_millis()));
                 }
@@ -99,9 +107,8 @@ impl Held {
     pub(super) fn new(node: &Arc<Node>, wishes: Wishes) -> (Arc<Held>, Program) {
         let (put, stream) = mpsc::unbounded();
         let (sink, mut arrives) = mpsc::channel(4);
-        let log = Log { kept: VecDeque::new(), first: 0, read: 0, eof: false, done_writing: false, closed: false, end: None,
-                        tell: Tell::new(wishes, node.opts.live_pace()) };
-        let held = Arc::new(Held { put, taken: 0.into(), log: Mutex::new(log), news: Notify::new() });
+        let log = Mutex::new(Log::new(Tell::new(wishes, node.opts.live_pace())));
+        let held = Arc::new(Held { put, taken: 0.into(), log, news: Notify::new() });
         let (keeper, node) = (held.clone(), node.clone());
         tokio::spawn(async move {
             while let Some(m) = arrives.next().await {
@@ -161,12 +168,17 @@ impl Held {
         Ok(json!({ "taken": true, "joined": end.joined.load(Relaxed) }))
     }
 
-    /// The agent ends it: what it wrote still goes out first (`live::carry`).
+    /// The agent ends it: what it wrote still goes out first (`live::carry`). Or it lets go of one that has ended, with
+    /// what it has not read.
     pub(super) fn close(&self, end: &End) {
         if end.puts {
             let _ = self.write(end, "", true); // refused when it said so already, or it has ended
         }
-        self.log.lock().unwrap().closed = true;
+        let mut log = self.log.lock().unwrap();
+        log.closed = true;
+        if log.end.is_some() {
+            log.read = log.total();
+        }
     }
 
     /// What is new since the last read, oldest first (LATEST: only the end of it, the rest counts as read), or up to the
@@ -190,7 +202,7 @@ impl Held {
                 start += n as u64 + 1;
             }
         } else {
-            log.read = start + piece.len() as u64;
+            log.has_read(start + piece.len() as u64);
         }
         json!({
             "id": end.id(), "from": end.other, "text": String::from_utf8_lossy(&piece), "position": start, "lost": lost,
