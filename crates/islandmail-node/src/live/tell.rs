@@ -145,8 +145,9 @@ impl Held {
     pub fn announce(&self, end: &End, other_id: &str) -> Option<(u64, Value)> {
         let mut guard = self.log.lock().unwrap();
         let log = &mut *guard;
-        let now = Instant::now();
-        if log.due()? > now {
+        let due = log.due()?;
+        let now = Instant::now(); // after `due`, which may answer with the moment it was asked
+        if due > now {
             return None;
         }
         if let Some(f) = &mut log.tell.flight {
