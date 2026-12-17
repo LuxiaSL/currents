@@ -6,7 +6,8 @@
 //! speak LIVE_ALPN, one QUIC connection for each live connection, so a stream shares no flow control, no lock and no
 //! store write with mail: a short handshake (`Ask`, `Offer`, `Join`, welcome), then the bytes. Both agents' own keys sign
 //! the handshake (`Terms`): being a node that certifies an agent is not enough to speak as it here. Both agents'
-//! standing is checked again whenever trust changes. Nothing is stored: a node that restarts ends its connections.
+//! standing is checked again whenever trust changes. Nothing that passes is stored, and a node that restarts ends its
+//! connections; of one that is to last over breaks it keeps whom it is with (`Times`).
 
 pub mod friend;
 mod held;
@@ -193,7 +194,8 @@ pub struct End {
     name: String,
     /// The agent at the other end, and what this one does: puts bytes in, gets the other's.
     other: String,
-    /// The keys the other agent had when this end was made: a key certified for its name later does not count.
+    /// The keys that count for the other agent: those it had when this end was made or, over breaks, the first time
+    /// (`counting`). A key certified for its name later does not.
     keys: Vec<PublicKey>,
     puts: bool,
     gets: bool,
@@ -618,7 +620,7 @@ impl ProtocolHandler for LiveProto {
 
 /// Asks at the node HOME: the joined line, until UNTIL at the latest, and what the asking agent may do, or None when it is
 /// not open to it there.
-async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who: &Caller, ask: &Ask, until: i64) -> Result<Option<(Line, bool, bool)>> {
+async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who: &Caller, ask: &Ask, keys: &[PublicKey], until: i64) -> Result<Option<(Line, bool, bool)>> {
     let entry = node.members.read().unwrap().node_by_key(home).cloned().ok_or_else(|| anyhow!("it is not on this node's trust file"))?;
     let quick = QuicTransportConfig::builder().max_idle_timeout(Some(QUIET.try_into()?)).keep_alive_interval(BEAT).build();
     let conn = dialer.connect(&entry, LIVE_ALPN, ConnectOptions::new().with_transport_config(quick)).await?;
@@ -629,7 +631,7 @@ async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who:
     let mut terms = Terms { ask, nodes: [fmt_key(home), fmt_key(&node.me())], reads, writes, until: theirs, nonce: &nonce };
     // The opener's agent key must have signed, not only its node. As with mail, the trust file decides which nodes may
     // certify a key for that name.
-    let Some(key) = signer(node, &ask.opener, home, &sig, &terms.bytes("opener")) else { return Ok(None) };
+    let Some(key) = signer(node, &ask.opener, home, &sig, &terms.bytes("opener")).filter(|k| keys.contains(k)) else { return Ok(None) };
     let until = until.min(theirs.unwrap_or(i64::MAX));
     terms.until = limited(until);
     write_head(&mut send, &Join { sig: sign(node, who, &terms.bytes("joiner"))?, until: terms.until }).await?;
@@ -638,29 +640,28 @@ async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who:
 }
 
 /// The same on this node, which has checked both agents' tokens itself.
-fn join_here(node: &Node, who: &Caller, opener: &str, name: &str, until: i64) -> Option<(Line, bool, bool)> {
+fn join_here(node: &Node, who: &Caller, opener: &str, name: &str, keys: &[PublicKey], until: i64) -> Option<(Line, bool, bool)> {
     let key = parse_key(&who.key).ok()?;
     let end = node.live.lock().unwrap().iter().find(|e| e.opened_here() && same(&e.opener, opener) && e.name == name
-        && same(&e.other, &who.name) && e.keys.contains(&key) && e.slot.lock().unwrap().is_some()).cloned()?;
+        && same(&e.other, &who.name) && e.keys.contains(&key) && parse_key(&e.who.key).is_ok_and(|k| keys.contains(&k))
+        && e.slot.lock().unwrap().is_some()).cloned()?;
     let (its, slot) = (parse_key(&end.who.key).ok()?, end.slot.lock().unwrap().take()?);
     let [line, theirs] = Line::near(node.me(), key, its, until.min(end.until.load(Relaxed)));
     slot.send(theirs).ok()?;
     Some((line, end.puts, end.gets))
 }
 
-/// Joins WHO to OPENER's connection NAME at whichever of the opener's homes has it open: the line, and what WHO may do.
-async fn dial(node: &Node, who: &Caller, opener: &str, name: &str, until: i64) -> Result<(Line, bool, bool), ApiError> {
-    if let Some(joined) = join_here(node, who, opener, name, until) { return Ok(joined) }
-    let known: Vec<_> = node.agents().into_iter().filter(|a| same(&a.name, opener)).collect();
-    if known.is_empty() {
-        return Err(ApiError::new(404, format!("this node knows no agent {opener}")));
-    }
-    let homes: Vec<PublicKey> = known.into_iter().flat_map(|a| a.homes).filter(|h| *h != node.me()).collect();
+/// Joins WHO to OPENER's connection NAME at whichever home of the opener, as the agent with one of KEYS, has it open: the
+/// line, and what WHO may do.
+async fn dial(node: &Node, who: &Caller, opener: &str, name: &str, keys: &[PublicKey], until: i64) -> Result<(Line, bool, bool), ApiError> {
+    if let Some(joined) = join_here(node, who, opener, name, keys, until) { return Ok(joined) }
+    let homes: Vec<PublicKey> = node.agents().into_iter().filter(|a| same(&a.name, opener) && keys.contains(&a.key))
+        .flat_map(|a| a.homes).filter(|h| *h != node.me()).collect();
     let Some(dialer) = node.dialer.lock().unwrap().clone() else { return Err(ApiError::new(503, "the network is not up yet")) };
     let ask = Ask { network: node.members.read().unwrap().network.clone(), who: who.name.clone(), opener: opener.into(), name: name.into(), nonce: nonce() };
     let mut why = None;
     for home in homes {
-        match timeout(DIAL_WAIT, ask_at(node, &dialer, &home, who, &ask, until)).await {
+        match timeout(DIAL_WAIT, ask_at(node, &dialer, &home, who, &ask, keys, until)).await {
             Ok(Ok(Some(joined))) => return Ok(joined),
             Ok(Ok(None)) => {}
             Ok(Err(e)) => {
@@ -868,6 +869,55 @@ fn limit_in(raw: &Option<String>) -> Result<i64, ApiError> {
     limit(text("for"), text("until"))
 }
 
+/// Whether two agents connect under one name once, or again after every break. Then it stays with the agent it began with:
+/// the keys that agent had the first time are kept, also when a node or a program restarts, until this side closes it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Times {
+    Once,
+    /// The first try since the program at this end started.
+    First,
+    /// Every later try. If nothing is kept any more, it was closed meanwhile.
+    Again,
+}
+
+impl Times {
+    /// As a request gives it: &again=1 the first time, then &again=2.
+    fn asked(raw: &Option<String>) -> Times {
+        match params(raw).get("again").map(String::as_str) { Some("1") => Times::First, Some("2") => Times::Again, _ => Times::Once }
+    }
+}
+
+/// The answers after which a program does not try again: this side closed it, or the other agent has another key.
+pub const CLOSED: u16 = 410;
+const OTHER_KEY: u16 = 412;
+
+/// The keys that count for OTHER in WHO's connection ID.
+async fn counting(node: &Arc<Node>, who: &Caller, id: &str, other: &str, times: Times) -> Result<Vec<PublicKey>, ApiError> {
+    let now: Vec<PublicKey> = node.agents().into_iter().filter(|a| same(&a.name, other)).map(|a| a.key).collect();
+    let (me, id, name, has) = (who.name.clone(), id.to_string(), other.to_string(), now.clone());
+    let keys = if times == Times::Once { now.clone() } else {
+        blocking(node, move |n| {
+            let kept = n.store.live_kept(&me, &id, &name)?;
+            if kept.is_empty() && times == Times::Again {
+                return Err(ApiError::new(CLOSED, format!("you closed {id}")));
+            }
+            let kept = kept.iter().filter(|k| !k.is_empty()).map(|k| parse_key(k)).collect::<Result<Vec<_>>>()?;
+            if kept.is_empty() {
+                n.store.live_keep(&me, &id, &name, &has.iter().map(fmt_key).collect::<Vec<_>>())?;
+                return Ok(has);
+            }
+            if !has.is_empty() && !has.iter().any(|k| kept.contains(k)) {
+                return Err(ApiError::new(OTHER_KEY, format!("{name} has another key than when {id} began; if that is right, `live close {id}` and begin again")));
+            }
+            Ok(kept)
+        }).await?
+    };
+    if now.is_empty() {
+        return Err(ApiError::new(404, format!("this node knows no agent {other}")));
+    }
+    Ok(keys)
+}
+
 /// What an agent opens: NAME to AGENT, which hears of it by mail unless QUIET (it is opened again after a break).
 struct Opening {
     name: String,
@@ -876,6 +926,7 @@ struct Opening {
     gets: bool,
     quiet: bool,
     until: i64,
+    times: Times,
 }
 
 impl Opening {
@@ -883,23 +934,22 @@ impl Opening {
         let p = params(raw);
         let text = |k: &str| p.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
         Ok(Opening { name: text("name"), agent: text("agent"), puts: text("puts") == "1", gets: text("gets") == "1", quiet: text("quiet") == "1",
-                     until: limit_in(raw)? })
+                     until: limit_in(raw)?, times: Times::asked(raw) })
     }
 }
 
 /// The caller's new end of a connection it opens to one agent.
 async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<held::Held>>) -> Result<(Seat, oneshot::Receiver<Line>), ApiError> {
-    let Opening { name, agent, puts, gets, quiet, until } = ask;
+    let Opening { name, agent, puts, gets, quiet, until, times } = ask;
     let name = valid_name(&name)?;
     if !puts && !gets {
         return Err(ApiError::new(400, "say who may do what: puts=1 (you send), gets=1 (you receive), or both"));
     }
-    let named: Vec<_> = node.agents().into_iter().filter(|a| same(&a.name, &agent)).collect();
-    let other = named.first().map(|a| a.name.clone()).ok_or_else(|| ApiError::new(404, format!("this node knows no agent {agent}")))?;
-    let keys = named.iter().map(|a| a.key).collect();
+    let other = node.agents().into_iter().find(|a| same(&a.name, &agent)).map_or(agent, |a| a.name);
     if same(&other, &who.name) {
         return Err(ApiError::new(400, "a live connection needs another agent"));
     }
+    let keys = counting(node, &who, &format!("{}/{name}", norm(&who.name)), &other, times).await?;
     let (slot, joined) = oneshot::channel();
     let (me, holds) = (who.name.clone(), held.is_some());
     let seat = Seat::take(node, End {
@@ -923,9 +973,10 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
 }
 
 /// The caller's new end of a connection another agent opened to it.
-async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, held: Option<Arc<held::Held>>) -> Result<(Seat, Line), ApiError> {
+async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, times: Times, held: Option<Arc<held::Held>>) -> Result<(Seat, Line), ApiError> {
     let (opener, name) = id.trim().split_once('/').ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
     let (opener, name) = (norm(opener), valid_name(name)?);
+    let keys = counting(node, &who, &format!("{opener}/{name}"), &opener, times).await?;
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
         who: who.clone(), other: opener.clone(), keys, opener: opener.clone(), name: name.clone(), puts, gets, since: clock(),
@@ -935,8 +986,8 @@ async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, held: Opti
     // Its place here comes first: a join this node could not keep would use up the opener's connection.
     let mut seat = Seat::take(node, end(false, vec![], false, false, None), held.is_some())?;
     let (line, reads, writes) = tokio::select! {
-        joined = dial(node, &who, &opener, &name, until) => joined?,
-        _ = stop.notified() => return Err(ApiError::new(409, "you closed it before it was joined")),
+        joined = dial(node, &who, &opener, &name, &keys, until) => joined?,
+        _ = stop.notified() => return Err(ApiError::new(CLOSED, "you closed it before it was joined")),
     };
     seat.becomes(end(true, vec![line.far.key], writes, reads, held));
     Ok((seat, line))
@@ -955,7 +1006,7 @@ async fn hold_open(node: &Arc<Node>, who: Caller, ask: Opening, wishes: Wishes) 
 /// Joins one, the same way.
 async fn hold_join(node: &Arc<Node>, who: Caller, id: &str, until: i64, wishes: Wishes) -> Result<Arc<End>, ApiError> {
     let (held, program) = held::Held::new(node, wishes);
-    let (mut seat, line) = joining(node, who, id, until, Some(held)).await?;
+    let (mut seat, line) = joining(node, who, id, until, Times::Once, Some(held)).await?;
     seat.keep = true;
     let end = seat.end.clone();
     end.until.store(line.until, Relaxed); // `carry` does too, but the caller tells its agent now
@@ -985,7 +1036,7 @@ pub async fn open(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuer
 /// GET /api/live/join?of=OPENER/NAME&for=2h: joins one with the program on this WebSocket.
 pub async fn join(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, ws: Upgrade) -> Result<Response, ApiError> {
     let ws = socket_only(ws)?;
-    let (seat, line) = joining(&s.node, who, &of(&raw), limit_in(&raw)?, None).await?;
+    let (seat, line) = joining(&s.node, who, &of(&raw), limit_in(&raw)?, Times::asked(&raw), None).await?;
     Ok(ws.on_upgrade(move |socket| carry(socket.into(), line, seat)))
 }
 
@@ -1001,9 +1052,13 @@ pub async fn join_held(State(s): State<AppState>, who: Caller, RawQuery(raw): Ra
     Ok(now_held(&end))
 }
 
-/// The caller's connection ID: OPENER/NAME, or the NAME of one it opened.
+/// The connection WHO means by ID: OPENER/NAME, or the NAME of one it opened.
+fn full(who: &Caller, id: &str) -> String {
+    if id.contains('/') { norm(id) } else { format!("{}/{}", norm(&who.name), norm(id)) }
+}
+
 fn find(node: &Node, who: &Caller, id: &str) -> Result<Arc<End>, ApiError> {
-    let id = if id.contains('/') { norm(id) } else { format!("{}/{}", norm(&who.name), norm(id)) };
+    let id = full(who, id);
     let mut ends = node.live.lock().unwrap();
     forget(&mut ends);
     let found = mine(&ends, who).find(|e| e.id() == id).cloned();
@@ -1063,11 +1118,18 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     json_resp(json!({ "connections": rows }), 200)
 }
 
-fn end_now(end: &End) {
-    if let Some(h) = &end.held {
-        h.close(end);
+/// Ends WHO's connection ID now and for good: what was kept of it goes too, also during a break, when there is no end here.
+async fn shut(node: &Arc<Node>, who: &Caller, id: &str) -> Result<String, ApiError> {
+    let (id, me) = (full(who, id), who.name.clone());
+    let kept = blocking(node, { let id = id.clone(); move |n| Ok(n.store.live_forget(&me, &id)?) }).await?;
+    match find(node, who, &id) {
+        Ok(end) => {
+            if let Some(h) = &end.held { h.close(&end) }
+            end.stop.notify_one();
+        }
+        Err(e) => if !kept { return Err(e) }
     }
-    end.stop.notify_one();
+    Ok(id)
 }
 
 /// When the next announcement to WHO, an agent whose host is connected (mcpl.rs), is due.
@@ -1099,9 +1161,7 @@ impl End {
 
 /// POST /api/live/close?of=OPENER/NAME (or the NAME of one the caller opened): ends it now.
 pub async fn close(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
-    let end = find(&s.node, &who, &of(&raw))?;
-    end_now(&end);
-    Ok(json_resp(json!({ "closed": end.id() }), 200))
+    Ok(json_resp(json!({ "closed": shut(&s.node, &who, &of(&raw)).await? }), 200))
 }
 
 #[cfg(test)]
@@ -1147,7 +1207,7 @@ mod tests {
         let who = |name: &str, key: &Seed| Caller { key: fmt_key(&key.public()), name: format!("a.{name}"), sub: format!("agent:{name}@t"), exp_ms: 0 };
         let (alice, bob) = (who("alice", &alice), who("bob", &bob));
         let open = |name: &str, lasts: &str| {
-            let ask = Opening { name: name.into(), agent: "a.bob".into(), puts: true, gets: true, quiet: true, until: limit(lasts, "").ok().unwrap() };
+            let ask = Opening { name: name.into(), agent: "a.bob".into(), puts: true, gets: true, quiet: true, until: limit(lasts, "").ok().unwrap(), times: Times::Once };
             hold_open(&node, alice.clone(), ask, Wishes::default())
         };
         let join = |id: String, lasts: &'static str| {

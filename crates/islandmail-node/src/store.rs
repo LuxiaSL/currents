@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL
 CREATE TABLE IF NOT EXISTS receipts_out (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, node TEXT NOT NULL,
   at TEXT NOT NULL, since INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (of, agent, kind, node));
 CREATE INDEX IF NOT EXISTS receipts_out_node ON receipts_out (node, acked, since);
+-- Live connections that last over breaks (live.rs, `Times`): the keys the other agent had the first time.
+CREATE TABLE IF NOT EXISTS live_kept (me TEXT NOT NULL, id TEXT NOT NULL, other TEXT NOT NULL, key TEXT NOT NULL,
+  PRIMARY KEY (me, id, other, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 -- Readers notices: what each local agent's audience held when last checked (certificates, pins, trusted nodes,
@@ -1714,6 +1717,33 @@ impl Store {
             params![sub, id],
         )?;
         Ok(())
+    }
+
+    /* Live connections that last over breaks */
+
+    /// The keys OTHER had when ME first opened or joined the live connection ID, or one "" while it had none; nothing if ME
+    /// never did, or closed it since.
+    pub fn live_kept(&self, me: &str, id: &str, other: &str) -> Result<Vec<String>> {
+        let db = self.conn();
+        let mut st = db.prepare("SELECT key FROM live_kept WHERE me = ? AND id = ? AND other = ?")?;
+        let keys = st.query_map([norm(me), norm(id), norm(other)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
+    pub fn live_keep(&self, me: &str, id: &str, other: &str, keys: &[String]) -> Result<()> {
+        let (me, id, other, none) = (norm(me), norm(id), norm(other), [String::new()]);
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM live_kept WHERE me = ? AND id = ? AND other = ?", [&me, &id, &other])?;
+        for key in if keys.is_empty() { &none[..] } else { keys } {
+            tx.execute("INSERT OR IGNORE INTO live_kept (me, id, other, key) VALUES (?, ?, ?, ?)", [&me, &id, &other, key])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Whether there was anything to forget.
+    pub fn live_forget(&self, me: &str, id: &str) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM live_kept WHERE me = ? AND id = ?", [norm(me), norm(id)])? > 0)
     }
 
     /* Attachments */

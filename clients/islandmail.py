@@ -2988,20 +2988,24 @@ def live_start(a, path):
     if a.again and not a.program:
         raise Fail("--again starts a program again: name it after --")
     if not a.hold:
-        code, lost, seen, since, told = 1, True, False, time.time(), None
+        code, lost, seen, since, told, times = 1, True, False, time.time(), None, 1  # 1: the first try, then 2
         while True:
             try:
-                code, lost = live_pipe(a, path + ("&quiet=1" if seen else "") + ("&until=%d" % a.until if a.until else ""))
+                code, lost = live_pipe(a, path + "&again=%d" % (a.again and times) + ("&quiet=1" if seen else "")
+                                       + ("&until=%d" % a.until if a.until else ""))
                 seen, since = True, time.time()
             except (Fail, OSError) as e:
                 # The other side, or this node, is not back; or, the first time, the other side is not there yet.
-                if not a.again or not seen and getattr(e, "status", 0) not in (404, 502, 503):
+                # 410: closed during the break. 412: the other agent has another key now.
+                status = getattr(e, "status", 0)
+                if not a.again or status in (410, 412) or not seen and status not in (404, 502, 503):
                     raise
                 if not seen and str(e) != told:
                     told = str(e)
                     sys.stderr.write("islandmail: %s; trying again until it is there\n" % told)
             if not lost or not a.again or a.until and time.time() * 1000 >= a.until:
                 break
+            times = 2
             # The longer it has been away, the less often it is asked.
             away = time.time() - since
             time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))

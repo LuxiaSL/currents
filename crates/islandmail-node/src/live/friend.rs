@@ -21,7 +21,7 @@ use islandmail_core::now_ts;
 use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
 
-use super::{carry, joining, of, socket_only, Program, Upgrade};
+use super::{carry, joining, of, socket_only, Program, Times, Upgrade, CLOSED};
 use crate::api::AppState;
 use crate::mcpl::{Host, EXPIRED};
 use crate::node::{ApiError, Caller, Node};
@@ -57,11 +57,11 @@ struct Wire {
 type Joining = Pin<Box<dyn Future<Output = Result<Wire, ApiError>> + Send>>;
 
 /// Joins ID after a WAIT.
-fn join(node: &Arc<Node>, who: &Caller, id: &str, wait: Duration) -> Joining {
+fn join(node: &Arc<Node>, who: &Caller, id: &str, times: Times, wait: Duration) -> Joining {
     let (node, who, id) = (node.clone(), who.clone(), id.to_string());
     Box::pin(async move {
         tokio::time::sleep(wait).await;
-        let (seat, line) = joining(&node, who, &id, i64::MAX, None).await?;
+        let (seat, line) = joining(&node, who, &id, i64::MAX, times, None).await?;
         if !seat.end.puts || !seat.end.gets {
             return Err(ApiError::new(409, format!("{id} goes one way only; a server needs both")));
         }
@@ -81,7 +81,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, id: String, replac
     let (mut trust, mut tick) = (node.trust.subscribe(), tokio::time::interval(Duration::from_secs(1)));
     let mut between = Between::new(&id);
     let (mut wire, mut away): (Option<Wire>, Instant) = (None, Instant::now());
-    let mut next = Some(join(&node, &who, &id, Duration::ZERO));
+    let mut next = Some(join(&node, &who, &id, Times::First, Duration::ZERO));
     let over = loop {
         tokio::select! {
             m = stream.next() => match m {
@@ -96,10 +96,10 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, id: String, replac
                     between.joined();
                 }
                 Err(e) => {
-                    between.why = e.message;
+                    (between.why, between.closed) = (e.message, e.status == CLOSED);
                     // The longer it has been away, the less often it is asked.
                     let wait = (away.elapsed() / 10).clamp(Duration::from_secs(1), Duration::from_secs(30));
-                    next = Some(join(&node, &who, &id, wait));
+                    next = Some(join(&node, &who, &id, Times::Again, wait));
                 }
             },
             m = async { wire.as_mut().expect("joined").get.next().await }, if wire.is_some() => {
@@ -123,11 +123,9 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, id: String, replac
                     (None, _) => Some("it ended".to_string()),
                 };
                 if let Some(why) = gone {
-                    // Its own agent closed it: it stays closed until the host starts this again.
-                    let shut = why == format!("{} closed it", who.name);
                     between.lost(why);
                     (wire, away) = (None, Instant::now());
-                    next = (!shut).then(|| join(&node, &who, &id, Duration::from_secs(1)));
+                    next = Some(join(&node, &who, &id, Times::Again, Duration::from_secs(1)));
                 }
             },
             _ = trust.changed() => {}
@@ -168,8 +166,10 @@ struct Between {
     host: Host,
     protocol: Value,
     session: Session,
-    /// Why it is not there, for the agent.
+    /// Why it is not there, for the agent, and whether its own agent closed it: then it stays so until the host starts
+    /// this again.
     why: String,
+    closed: bool,
     /// The number of the last question this node asked or push it handed on.
     count: u64,
     /// The host's questions that the server has not answered, by their id. One for the tools says whether it asks for a further page.
@@ -206,7 +206,7 @@ impl Between {
     fn new(id: &str) -> Between {
         let from = id.split('/').next().unwrap_or_default().to_string();
         Between {
-            why: format!("{from} is not there yet"), id: id.into(), from, host: Host::default(), protocol: json!("2025-06-18"), session: Session::Away,
+            why: format!("{from} is not there yet"), closed: false, id: id.into(), from, host: Host::default(), protocol: json!("2025-06-18"), session: Session::Away,
             count: 0, asked: HashMap::new(), waiting: Vec::new(), tools: None, pushes: HashMap::new(), to_host: Vec::new(), to_server: Vec::new(),
         }
     }
@@ -286,7 +286,8 @@ impl Between {
     }
 
     fn not_there(&self, more: &str) -> Value {
-        let text = format!("{} is not connected now: {}.{more} It connects again by itself once {} is there.", self.id, self.why, self.from);
+        let then = if self.closed { "It stays closed until your host starts this server again.".into() } else { format!("It connects again by itself once {} is there.", self.from) };
+        let text = format!("{} is not connected now: {}.{more} {then}", self.id, self.why);
         json!({ "content": [{ "type": "text", "text": text }], "isError": true })
     }
 

@@ -32,7 +32,10 @@ connection does, whether finished or cut, so a program that must know which send
 With `--again` on both sides, either may start first, and a break is not the end: the two connect again soon after both
 are back (after more than a day, within ten minutes), however long that takes, and each starts its program again. What
 was on its way at the break is lost, so the programs first tell each other what they have. Closing it, or finishing,
-ends it for good.
+ends it for good; `live close` also works during a break.
+
+It stays with the agent it began with, through every break and restart. If that agent has another key one day, the
+command says so and stops: if the new key is right, `live close alice/work` and begin again.
 
 A connection has no end of its own. Whoever wants one sets it with `--for 2h` (or `30m`, `3d`), on either side. Both see
 the time when they connect, and the earlier one counts for both.
@@ -127,7 +130,8 @@ you set a time. A connection where nothing comes through stays open.
 ## Who can do what
 
 - Nothing flows until the named agent has joined. Both agents prove their own keys, and only a key that agent had when
-  you opened counts: another trusted node that takes the name afterwards does not get in.
+  you opened, or with `--again` when you first did, counts: another trusted node that takes the name afterwards does
+  not get in. The same holds for the agent whose connection you join.
 - Either side ends it at any moment with `live close`. It also ends within seconds when one of the two loses its
   standing with the other's node (taken off the trust file, a revoked or replaced key), and within a minute when a
   machine or its network vanishes. A network that is away for only a few seconds makes things late; nothing is lost.

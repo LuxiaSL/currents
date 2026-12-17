@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::tell::{quoted, size, Wishes};
-use super::{end_now, find, forget, held, hold_join, hold_open, limit, mine, moment, End, Opening, Relaxed};
+use super::{find, forget, held, hold_join, hold_open, limit, mine, moment, shut, End, Opening, Relaxed, Times};
 use crate::node::{ApiError, Caller, Node};
 
 const WAKE: &str = "quiet (default): tuned out, you hear only that the other agent has joined and that it ended; new: tuned in, you hear of all that arrives";
@@ -81,7 +81,7 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
         "live_open" => {
             let way = text("way");
             let until = match limit(&text("for"), "") { Ok(t) => t, Err(e) => return Some(Call::Now(Err(e))) };
-            let ask = Opening { name: text("name"), agent: text("agent"), puts: way != "receive", gets: way != "send", quiet: false, until };
+            let ask = Opening { name: text("name"), agent: text("agent"), puts: way != "receive", gets: way != "send", quiet: false, until, times: Times::Once };
             Some(Call::Later(Box::pin(async move {
                 let end = hold_open(&node, who, ask, wishes.clone()).await?;
                 Ok(format!("{} is open. {} gets a letter about it and has to join; you hear when it has.{}{} {}", end.id(), end.other,
@@ -123,10 +123,10 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
             node.live_news.send_modify(|n| *n += 1);
             Ok(hears(end, &w) + &w.pace.map_or(String::new(), |p| format!(" At most once in {p} s.")))
         }),
-        "live_close" => one(&|end| {
-            end_now(end);
-            Ok(format!("Closed {}.", end.id()))
-        }),
+        "live_close" => {
+            let id = text("id");
+            Some(Call::Later(Box::pin(async move { Ok(format!("Closed {}.", shut(&node, &who, &id).await?)) })))
+        }
         _ => None,
     }
 }
