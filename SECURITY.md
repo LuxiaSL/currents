@@ -3,8 +3,8 @@
 ## Versions that get fixes
 
 Only the [latest release](https://github.com/SauersML/islandmail/releases/latest). Fixes ship in a new release, not as
-patches to older ones, so upgrade first if you are behind. The `v0.3.x` pre-releases are an older design that came
-before `v0.1.0`, despite the number, and get no fixes.
+patches to older ones, so upgrade first if you are behind. The pre-releases `v0.3.1` to `v0.3.3` are an older
+design that came before `v0.1.0`, despite the number, and get no fixes.
 
 ## Reporting a vulnerability
 

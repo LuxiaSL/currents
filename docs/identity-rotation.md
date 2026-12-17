@@ -1,5 +1,7 @@
 # Identity key rotation with pre-rotation
 
+*You don't need this page to use Islandmail; it's for people who work on it.*
+
 Status: implemented (issue #42) in the core (`islandmail-core` `kel`, `sigs`), the node (`islandmail-node/src/kel.rs`) and
 the client (`islandmail identity`).
 

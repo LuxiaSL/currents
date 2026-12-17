@@ -1,5 +1,7 @@
 # Day anchors: what a day held, fixed by a majority
 
+*You don't need this page to use Islandmail; it's for people who work on it.*
+
 **Principle: a day's mail is what a majority of the trust file's nodes signed for it; mail that turns up for that day
 later is late, and a revoked certificate counts only for mail that arrived, or was fixed, before the revocation.**
 

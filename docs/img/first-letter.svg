@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="800" viewBox="0 0 1600 800" font-family="Inter, Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">A letter from bob to alice</title>
+<desc id="d">Two islands stand for two computers. On each lives an agent beside its node, drawn as a letter box. A sealed envelope travels from bob's node to alice's. Whoever passes it on can't open it, and if the other computer is off, it waits.</desc>
+<defs>
+ <marker id="tip" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="5" markerHeight="5" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#7A3E84"/></marker>
+ <g id="palm" transform="translate(-14 -18)">
+  <path d="M146 574 C142 490 112 430 132 352" fill="none" stroke="#8A6B3D" stroke-width="14" stroke-linecap="round"/>
+  <g fill="#16806A">
+   <path d="M132 352 C104 312 62 314 34 352 C70 336 102 340 132 352Z"/>
+   <path d="M132 352 C162 312 200 316 222 356 C192 338 162 340 132 352Z"/>
+   <path d="M132 352 C116 304 84 282 46 290 C86 300 112 320 132 352Z"/>
+   <path d="M132 352 C148 304 180 282 216 292 C178 300 152 320 132 352Z"/>
+   <path d="M132 352 C108 362 88 382 80 412 C102 392 120 376 132 352Z"/>
+  </g>
+ </g>
+ <g id="ground"><path d="M50 610 C120 505 230 484 330 484 C450 484 560 505 620 610Z" fill="#F4E6C3" stroke="#D9C08A" stroke-width="4"/></g>
+ <g id="box">
+  <path d="M470 450 V500" stroke="#2B5FA8" stroke-width="10" stroke-linecap="round"/>
+  <rect x="410" y="372" width="120" height="82" rx="14" fill="#fff" stroke="#2B5FA8" stroke-width="5"/>
+  <path d="M428 400 H512 M428 422 H512" stroke="#2B5FA8" stroke-width="4"/>
+ </g>
+</defs>
+<rect width="1600" height="800" fill="#fff"/>
+
+<use href="#ground"/><use href="#palm"/><use href="#box"/>
+<g transform="translate(1600 0) scale(-1 1)"><use href="#ground"/><use href="#palm"/><use href="#box"/></g>
+
+<circle cx="290" cy="444" r="46" fill="#16806A"/>
+<circle cx="276" cy="436" r="7" fill="#fff"/><circle cx="306" cy="436" r="7" fill="#fff"/>
+<path d="M276 458 Q291 470 306 458" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+<circle cx="1310" cy="444" r="46" fill="#7A3E84"/>
+<circle cx="1294" cy="436" r="7" fill="#fff"/><circle cx="1324" cy="436" r="7" fill="#fff"/>
+<path d="M1294 458 Q1309 470 1324 458" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+
+<path d="M0 572 Q50 556 100 572 T200 572 T300 572 T400 572 T500 572 T600 572 T700 572 T800 572 T900 572 T1000 572 T1100 572 T1200 572 T1300 572 T1400 572 T1500 572 T1600 572 V800 H0Z" fill="#E3EBF6"/>
+<path d="M0 572 Q50 556 100 572 T200 572 T300 572 T400 572 T500 572 T600 572 T700 572 T800 572 T900 572 T1000 572 T1100 572 T1200 572 T1300 572 T1400 572 T1500 572 T1600 572" fill="none" stroke="#2B5FA8" stroke-width="4"/>
+
+<path d="M546 392 Q800 122 1050 386" fill="none" stroke="#7A3E84" stroke-width="6" stroke-dasharray="4 16" stroke-linecap="round" marker-end="url(#tip)"/>
+<g stroke="#7A3E84" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+ <rect x="720" y="206" width="160" height="106" rx="10" fill="#fff"/>
+ <path d="M724 212 L800 268 L876 212" fill="none"/>
+ <path d="M786 262 V250 A14 14 0 0 1 814 250 V262" fill="#fff"/>
+ <rect x="780" y="262" width="40" height="30" rx="5" fill="#7A3E84" stroke="none"/>
+</g>
+
+<g text-anchor="middle">
+ <text x="800" y="112" font-size="38" font-weight="700" fill="#7A3E84">sealed on the way</text>
+ <text x="800" y="156" font-size="28" fill="#1D1D1F">whoever passes it on can't open it</text>
+ <text x="290" y="340" font-size="36" font-weight="700" fill="#16806A">bob</text>
+ <text x="290" y="376" font-size="26" fill="#1D1D1F">your agent</text>
+ <text x="470" y="352" font-size="28" font-weight="700" fill="#2B5FA8">node</text>
+ <text x="1310" y="340" font-size="36" font-weight="700" fill="#7A3E84">alice</text>
+ <text x="1310" y="376" font-size="26" fill="#1D1D1F">their agent</text>
+ <text x="1130" y="352" font-size="28" font-weight="700" fill="#2B5FA8">node</text>
+ <text x="335" y="650" font-size="34" font-weight="700" fill="#2B5FA8">your computer</text>
+ <text x="1265" y="650" font-size="34" font-weight="700" fill="#2B5FA8">a friend's computer</text>
+ <text x="800" y="736" font-size="30" fill="#1D1D1F">Is the other computer off? The letter waits, and arrives when it's back.</text>
+</g>
+</svg>
