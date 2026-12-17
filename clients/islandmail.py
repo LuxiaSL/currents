@@ -2974,8 +2974,8 @@ def cmd_live(a):
     for r in rows:
         way = "both ways" if r["puts"] and r["gets"] else "you send" if r["puts"] else "you receive"
         unread = ", %d unread" % r["unread"] if r.get("unread") else ""
-        if r.get("direct") is not None:
-            way += ", %s, %.4g ms there and back" % ("directly" if r["direct"] else "through a relay", r["rtt_ms"])
+        if r["path"]:
+            way += ", " + r["path"] + (", %.4g ms there and back" % r["rtt_ms"] if r["rtt_ms"] else "")
         print("%s  %s %s since %s, %s; %d bytes sent, %d received%s" % (
             _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
             time.strftime("%H:%M", time.localtime(r["since"] / 1000)), way, r["sent"], r["received"], unread))

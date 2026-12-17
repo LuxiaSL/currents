@@ -195,6 +195,36 @@ def main():
         gone = [wait_for(lambda: "no live connections" in f(), timeout=10)[0] for f in (al, bo)]
         check("then it is gone at both sides", all(gone), "%s %s" % (al(), bo()))
 
+        # Bob and carol are on the same node.
+        x = live("b", "bob", "open", "near", "--with", "carol")
+        says(x, "waiting for carol")
+        z = live("a", "alice", "join", "bob/near")
+        check("an agent elsewhere that was not named gets no answer", ended(z) == 1 and "no live connection" in str(z.said), str(z.said))
+        y = live("b", "carol", "join", "bob/near", "--", sys.executable, "-c",
+                 "import sys, shutil; shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)")
+        says(x, "connected with carol")
+        out = net.client("b", "--as", "carol", "live")[1]
+        check("two agents on one node are connected", "bob/near  with bob since " in out and "on this node" in out, out)
+        start = time.time()
+        threading.Thread(target=lambda: (x.stdin.write(data), x.stdin.close()), daemon=True).start()
+        out = x.stdout.read()
+        check("20 MB there and back unchanged on one node", out == data and ended(x) == 0 and ended(y) == 0,
+              "%d bytes, %.0f MB/s, %r %r" % (len(out), len(out) / 1e6 / (time.time() - start), x.said, y.said))
+        x = live("b", "bob", "open", "near", "--to", "carol")
+        says(x, "waiting for carol")
+        net.client("b", "--as", "carol", "live", "join", "bob/near", "--hold")
+        says(x, "connected with carol")
+        x.stdin.write(b"to a held end\n")
+        x.stdin.close()
+        out = net.client("b", "--as", "carol", "live", "read", "bob/near", "--wait", "10")[1]
+        check("also with a held end", "> to a held end" in out and ended(x) == 0, "%s %s" % (out, x.said))
+        x = live("b", "bob", "open", "near", "--with", "carol")
+        says(x, "waiting for carol")
+        y = live("b", "carol", "join", "bob/near")
+        says(x, "connected with carol")
+        net.client("b", "--as", "carol", "live", "close", "bob/near")
+        check("and either ends it at once", ended(x) == 1 and "carol ended it" in x.said, str(x.said))
+
         # An old connection that bob has not read to its end keeps its name at his node.
         news = lambda what: wait_for(lambda: what in bo(), timeout=10)[0]  # noqa: E731
         al("open", "plan", "--with", "bob", "--hold")

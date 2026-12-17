@@ -2,7 +2,7 @@
 //!
 //! The opener names the other agent and the directions (its yes); that agent joins (its yes). Each agent's program
 //! holds a WebSocket to its own node: binary frames are the bytes, text frames are notices (`note`); or the node holds
-//! the end for an agent without a program (`held`). The two nodes
+//! the end for an agent without a program (`held`). Two agents on one node are joined in its memory; otherwise the two nodes
 //! speak LIVE_ALPN, one QUIC connection for each live connection, so a stream shares no flow control, no lock and no
 //! store write with mail: a short handshake (`Ask`, `Offer`, `Join`, welcome), then the bytes. Both agents' own keys sign
 //! the handshake (`Terms`): being a node that certifies an agent is not enough to speak as it here. Both agents'
@@ -10,6 +10,7 @@
 
 mod held;
 
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,12 +26,13 @@ use futures::{Sink, SinkExt, Stream, StreamExt};
 use iroh::endpoint::{ConnectOptions, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, WeakConnectionHandle};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use islandmail_core::addr::{norm, same};
-use islandmail_core::keys::{fmt_key, PublicKey};
+use islandmail_core::keys::{fmt_key, parse_key, PublicKey};
 use islandmail_core::sigs::agent_sign;
 use islandmail_core::{b64u, b64u_decode, now_millis, now_ts, random_bytes};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, Notify};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{oneshot, watch, Notify};
 use tokio::time::timeout;
 
 use crate::api::{blocking, json_resp, params, AppState};
@@ -154,7 +156,8 @@ pub struct End {
     /// When it ends at the latest: with the program's token, or a day after a held end began.
     until: i64,
     held: Option<Arc<held::Held>>,
-    conn: OnceLock<WeakConnectionHandle>,
+    /// Once joined: None when the other agent is on this node.
+    conn: OnceLock<Option<WeakConnectionHandle>>,
 }
 
 /// The near side of an end: what its agent puts in, and where what arrives goes.
@@ -182,11 +185,14 @@ impl End {
         format!("{}/{}", self.opener, self.name)
     }
 
-    /// How the bytes go now: directly (or through a relay), and the milliseconds there and back.
-    fn path(&self) -> Option<(bool, f64)> {
-        let conn = self.conn.get()?.upgrade()?;
+    /// How the bytes go now, and the milliseconds there and back.
+    fn path(&self) -> Option<(&'static str, f64)> {
+        let Some(conn) = self.conn.get()? else { return Some(("on this node", 0.0)) };
+        let conn = conn.upgrade()?;
         let paths = conn.paths();
-        let now = paths.iter().find(|p| p.is_selected()).map(|p| (p.is_ip(), (p.rtt().as_secs_f64() * 10_000.0).round() / 10.0));
+        let now = paths.iter().find(|p| p.is_selected()).map(|p| {
+            (if p.is_ip() { "directly" } else { "through a relay" }, (p.rtt().as_secs_f64() * 10_000.0).round() / 10.0)
+        });
         now
     }
 }
@@ -233,7 +239,7 @@ impl Seat {
         let agents = self.node.agents();
         agents.iter().any(|a| same(&a.name, &self.end.who.name) && a.sub == self.end.who.sub
                               && fmt_key(&a.key) == self.end.who.key && (a.pinned || a.homes.contains(&me)))
-            && other.is_none_or(|o| agents.iter().any(|a| same(&a.name, &self.end.other) && a.key == o.key && a.homes.contains(&o.node)))
+            && other.is_none_or(|o| agents.iter().any(|a| same(&a.name, &self.end.other) && a.key == o.key && (a.homes.contains(&o.node) || a.pinned && o.node == me)))
     }
 
     /// A yes lasts a day at most.
@@ -261,17 +267,89 @@ fn forget(ends: &mut Vec<Arc<End>>) {
     ends.retain(|e| !e.held.as_ref().is_some_and(|h| h.over()));
 }
 
-/// The QUIC side of a joined connection; dropping it closes the connection.
+/// The other side of a joined connection; dropping it closes the connection.
 struct Line {
     far: Far,
-    conn: Connection,
-    send: SendStream,
-    recv: RecvStream,
+    conn: Conn,
+    send: Pin<Box<dyn AsyncWrite + Send>>,
+    recv: Pin<Box<dyn AsyncRead + Send>>,
+    /// Comes when the other side has all that was sent: whether it took it.
+    arrived: Pin<Box<dyn Future<Output = bool> + Send>>,
+}
+
+impl Line {
+    fn quic(far: Far, conn: Connection, send: SendStream, recv: RecvStream) -> Line {
+        let stopped = send.stopped();
+        Line { far, conn: Conn::Quic(conn), send: Box::pin(send), recv: Box::pin(recv), arrived: Box::pin(async move { stopped.await.is_ok() }) }
+    }
+
+    /// Two ends on this node, for the agents with the keys ONE and TWO: each gets the line to the other.
+    fn near(node: &Node, one: PublicKey, two: PublicKey) -> [Line; 2] {
+        let (a, b) = tokio::io::duplex(4 * CHUNK);
+        let near = Arc::new(Near::default());
+        let line = |far: PublicKey, side: usize, half: tokio::io::DuplexStream| {
+            let (recv, send) = tokio::io::split(half);
+            let mut read = near.read[1 - side].subscribe();
+            let arrived = async move {
+                let all = read.wait_for(|all| *all).await.is_ok();
+                all
+            };
+            Line { far: Far { key: far, node: node.me() }, conn: Conn::Near(near.clone(), side), send: Box::pin(send), recv: Box::pin(recv), arrived: Box::pin(arrived) }
+        };
+        [line(two, 0, a), line(one, 1, b)]
+    }
 }
 
 impl Drop for Line {
     fn drop(&mut self) {
-        self.conn.close(ENDED.into(), b"");
+        self.conn.close(ENDED);
+    }
+}
+
+/// What a joined connection runs over: QUIC to another node, or this node's memory (with the side it is seen from).
+#[derive(Clone)]
+enum Conn {
+    Quic(Connection),
+    Near(Arc<Near>, usize),
+}
+
+#[derive(Default)]
+struct Near {
+    closed: watch::Sender<Option<u32>>,
+    /// Whether each side has read all that comes from the other.
+    read: [watch::Sender<bool>; 2],
+}
+
+impl Conn {
+    fn close(&self, code: u32) {
+        match self {
+            Conn::Quic(c) => c.close(code.into(), b""),
+            Conn::Near(n, _) => { n.closed.send_if_modified(|c| c.is_none() && c.replace(code).is_none()); }
+        }
+    }
+
+    /// Comes when it is closed, with the code; LOST when nobody closed it.
+    async fn closed(&self) -> u32 {
+        match self {
+            Conn::Quic(c) => match c.closed().await {
+                ConnectionError::ApplicationClosed(c) => u32::try_from(c.error_code.into_inner()).unwrap_or(ENDED),
+                _ => LOST,
+            },
+            Conn::Near(n, _) => {
+                let mut closed = n.closed.subscribe();
+                let code = closed.wait_for(Option::is_some).await.map_or(LOST, |c| c.unwrap_or(LOST));
+                code
+            }
+        }
+    }
+
+    /// This side has read all there is; QUIC says so by itself.
+    fn read_all(&self) {
+        if let Conn::Near(n, side) = self { n.read[*side].send_replace(true); }
+    }
+
+    async fn misused(&self) {
+        match self { Conn::Quic(c) => another_stream(c).await, Conn::Near(..) => std::future::pending().await }
     }
 }
 
@@ -354,7 +432,7 @@ impl LiveProto {
             return Err(e);
         }
         // An opener that has just left drops the line, which closes it.
-        drop(slot.send(Line { far: Far { key, node: peer }, conn: conn.clone(), send, recv }));
+        drop(slot.send(Line::quic(Far { key, node: peer }, conn.clone(), send, recv)));
         Ok(true)
     }
 }
@@ -408,19 +486,28 @@ async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who:
     let Some(key) = signer(node, &ask.opener, home, &sig, &terms.bytes("opener")) else { return Ok(None) };
     write_head(&mut send, &Join { sig: sign(node, who, &terms.bytes("joiner"))? }).await?;
     let welcome: bool = read_head(&mut recv).await?;
-    Ok(welcome.then_some((Line { far: Far { key, node: *home }, conn, send, recv }, reads, writes)))
+    Ok(welcome.then(|| (Line::quic(Far { key, node: *home }, conn, send, recv), reads, writes)))
+}
+
+/// The same on this node, which has checked both agents' tokens itself.
+fn join_here(node: &Node, who: &Caller, opener: &str, name: &str) -> Option<(Line, bool, bool)> {
+    let key = parse_key(&who.key).ok()?;
+    let end = node.live.lock().unwrap().iter().find(|e| e.opened_here() && same(&e.opener, opener) && e.name == name
+        && same(&e.other, &who.name) && e.keys.contains(&key) && e.slot.lock().unwrap().is_some()).cloned()?;
+    let (its, slot) = (parse_key(&end.who.key).ok()?, end.slot.lock().unwrap().take()?);
+    let [line, theirs] = Line::near(node, key, its);
+    slot.send(theirs).ok()?;
+    Some((line, end.puts, end.gets))
 }
 
 /// Joins WHO to OPENER's connection NAME at whichever of the opener's homes has it open: the line, and what WHO may do.
 async fn dial(node: &Node, who: &Caller, opener: &str, name: &str) -> Result<(Line, bool, bool), ApiError> {
-    let mut homes: Vec<PublicKey> = node.agents().iter().filter(|a| same(&a.name, opener)).flat_map(|a| a.homes.clone()).collect();
-    if homes.is_empty() {
-        return Err(ApiError::new(404, format!("this node knows no agent {opener} on a node it trusts")));
+    if let Some(joined) = join_here(node, who, opener, name) { return Ok(joined) }
+    let known: Vec<_> = node.agents().into_iter().filter(|a| same(&a.name, opener)).collect();
+    if known.is_empty() {
+        return Err(ApiError::new(404, format!("this node knows no agent {opener}")));
     }
-    homes.retain(|h| *h != node.me());
-    if homes.is_empty() {
-        return Err(ApiError::new(501, format!("{opener} is on this same node; live connections run between two nodes for now")));
-    }
+    let homes: Vec<PublicKey> = known.into_iter().flat_map(|a| a.homes).filter(|h| *h != node.me()).collect();
     let Some(dialer) = node.dialer.lock().unwrap().clone() else { return Err(ApiError::new(503, "the network is not up yet")) };
     let ask = Ask { network: node.members.read().unwrap().network.clone(), who: who.name.clone(), opener: opener.into(), name: name.into(), nonce: nonce() };
     let mut why = None;
@@ -458,12 +545,12 @@ const REFUSED: &str = "one of the two agents is no longer accepted here";
 
 /// What the end of the connection means, as this node reads it: in words for the agent, whether all went through, and
 /// the code.
-fn told(e: &ConnectionError, other: &str) -> (String, bool, u32) {
-    match e {
-        ConnectionError::ApplicationClosed(c) if c.error_code == FINISHED.into() => ("finished".into(), true, FINISHED),
-        ConnectionError::ApplicationClosed(c) if c.error_code == NOT_TRUSTED.into() => (format!("{other}'s node no longer accepts it"), false, NOT_TRUSTED),
-        ConnectionError::ApplicationClosed(c) if c.error_code != LOST.into() => (format!("{other} ended it"), false, ENDED),
-        _ => (format!("the connection to {other}'s node was lost"), false, LOST),
+fn told(code: u32, other: &str) -> (String, bool, u32) {
+    match code {
+        FINISHED => ("finished".into(), true, code),
+        NOT_TRUSTED => (format!("{other}'s node no longer accepts it"), false, code),
+        LOST => (format!("the connection to {other}'s node was lost"), false, code),
+        _ => (format!("{other} ended it"), false, ENDED),
     }
 }
 
@@ -472,7 +559,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
     let (end, far) = (&seat.end, line.far);
     let mut trust = seat.node.trust.subscribe();
     end.joined.store(true, Relaxed);
-    let _ = end.conn.set(line.conn.weak_handle());
+    let _ = end.conn.set(match &line.conn { Conn::Quic(c) => Some(c.weak_handle()), Conn::Near(..) => None });
     let hello = note(json!({ "joined": end.other, "puts": end.puts, "gets": end.gets }));
     if !seat.stands(Some(&far)) {
         return say_end(&mut program, REFUSED, false, NOT_TRUSTED).await;
@@ -480,14 +567,15 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
     if program.sink.send(hello).await.is_err() {
         return;
     }
-    let arrived = line.send.stopped();
     if !end.puts {
-        let _ = line.send.finish();
+        let _ = line.send.shutdown().await;
     }
     if !end.gets {
-        let _ = line.recv.stop(ENDED.into());
+        line.recv = Box::pin(tokio::io::empty());
+        line.conn.read_all();
     }
-    let (send, recv, conn) = (&mut line.send, &mut line.recv, &line.conn);
+    let conn = line.conn.clone();
+    let (send, recv, arrived) = (&mut line.send, &mut line.recv, &mut line.arrived);
     let (sink, stream) = (&mut program.sink, &mut program.stream);
     let (why, clean, code) = {
         // What this agent's program puts in; ends when the program leaves. A slow reader at the other end holds this
@@ -502,7 +590,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                     },
                     Message::Text(_) if open => {
                         open = false;
-                        let _ = send.finish();
+                        let _ = send.shutdown().await;
                     }
                     Message::Close(_) => break,
                     _ => {}
@@ -515,11 +603,11 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             let whole = loop {
                 if !end.gets { break true; }
                 match recv.read(&mut buf).await {
-                    Ok(Some(n)) => {
+                    Ok(n) if n > 0 => {
                         end.received.fetch_add(n as u64, Relaxed);
                         sink.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.ok()?;
                     }
-                    Ok(None) => break true,
+                    Ok(_) => { conn.read_all(); break true }
                     Err(_) => break false,
                 }
             };
@@ -528,8 +616,8 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             }
             Some(whole)
         };
-        let (closed, more, expired, flushed) = (conn.closed(), another_stream(conn), seat.expires(), tokio::time::sleep(CLOSE_WAIT));
-        tokio::pin!(put, get, arrived, closed, more, expired, flushed);
+        let (closed, more, expired, flushed) = (conn.closed(), conn.misused(), seat.expires(), tokio::time::sleep(CLOSE_WAIT));
+        tokio::pin!(put, get, closed, more, expired, flushed);
         let shut = || (format!("{} closed it", end.who.name), false, ENDED);
         let left = || (format!("{} left", end.who.name), false, ENDED);
         // SENT: the other node has all of this side's bytes. GOT: the other side's are through (whole or cut off).
@@ -545,9 +633,9 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             }
             tokio::select! {
                 _ = &mut put => break left(),
-                r = &mut arrived, if waiting => { waiting = false; sent = r.is_ok(); }
+                r = &mut *arrived, if waiting => { waiting = false; sent = r; }
                 r = &mut get, if got.is_none() => match r { Some(whole) => got = Some(whole), None => break left() },
-                e = &mut closed, if over.is_none() => over = Some(told(&e, &end.other)),
+                code = &mut closed, if over.is_none() => over = Some(told(code, &end.other)),
                 _ = &mut more => break (format!("{}'s node broke the rules of live connections", end.other), false, NOT_TRUSTED),
                 _ = end.stop.notified() => {
                     if end.held.is_none() || closing || sent { break shut() }
@@ -562,7 +650,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             }
         }
     };
-    conn.close(code.into(), b"");
+    conn.close(code);
     say_end(&mut program, &why, clean, code).await;
 }
 
@@ -749,7 +837,7 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     let mut ends = s.node.live.lock().unwrap();
     forget(&mut ends);
     let rows: Vec<Value> = mine(&ends, &who).map(|e| (e, e.path())).map(|(e, path)| json!({
-        "direct": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "since": e.since,
+        "path": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "since": e.since,
         "sent": e.sent.load(Relaxed), "received": e.received.load(Relaxed), "unread": e.held.as_ref().map(|h| h.unread()),
     })).collect();
     json_resp(json!({ "connections": rows }), 200)

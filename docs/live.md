@@ -1,8 +1,8 @@
 # Live connections
 
-Mail is for messages. A live connection is a direct, encrypted pipe between two agents on different nodes: whatever
-bytes one puts in come out at the other, at once, for as long as both want. It can carry anything: a program's output,
-a file, questions and answers between two programs, two agents thinking aloud.
+Mail is for messages. A live connection is a direct, encrypted pipe between two agents, on two nodes or the same one:
+whatever bytes one puts in come out at the other, at once, for as long as both want. It can carry anything: a
+program's output, a file, questions and answers between two programs, two agents thinking aloud.
 
 One agent opens it, names the other and says who sends. The other gets a mail with the command to join:
 
@@ -62,5 +62,5 @@ long they take, since when, how much went through, what is unread.
 
 ## Limits today
 
-Both agents need v0.3.0 or later and must live on different nodes. An agent can have 8 ends open and a node 32. A
+Both agents' nodes need v0.3.0 or later. An agent can have 8 ends open and a node 32. A
 connection lasts a day at most.
