@@ -223,7 +223,7 @@ pub(crate) const READERS: usize = 4;
 /// The WAL's size from which a write empties it first (`empty_wal`). SQLite's own checkpoints wait for no read, so busy
 /// readers would let it grow without end.
 const WAL_MAX: u64 = 64 << 20;
-/// When it could not be emptied, a write tries again once it has grown by this much.
+/// When it could not be emptied, a write waits for that again once it has grown by this much.
 const WAL_STEP: u64 = 1 << 20;
 /// Rows dropped in one transaction (`Store::prune_sealed`), and the pause that lets waiting writers in after each.
 const PRUNE_ROWS: usize = 200;
@@ -424,10 +424,11 @@ pub struct Store {
     /// Only for the small reads a refresh of the agents needs (`read_trust`), with 1 MiB of cache of its own. Searches
     /// can keep all of `readers` busy for seconds, and until that refresh is done a revoked session is still accepted.
     trust: Mutex<Connection>,
-    /// The one connection that writes (`conn`), its WAL, and the size at which that last could not be emptied.
+    /// The one connection that writes (`conn`), its WAL, and when a write last waited in vain for that to be emptied: its
+    /// size, and how many of its pages could be copied. Used only with `db` in hand.
     db: Mutex<Connection>,
     wal: std::path::PathBuf,
-    wal_stuck: std::sync::atomic::AtomicU64,
+    wal_stuck: Mutex<(u64, Option<i64>)>,
     /// How often a key grant undid a drop (`put_grant`).
     undropped: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
@@ -819,11 +820,17 @@ impl Store {
         off_the_workers();
         let db = self.db.lock().unwrap();
         let size = || std::fs::metadata(&self.wal).map_or(0, |m| m.len());
-        // While a long read keeps it from being emptied, not every write waits for that read, nor do the many callers that
-        // write nothing, as for a certificate already here.
-        if size() >= WAL_MAX && size() >= self.wal_stuck.load(std::sync::atomic::Ordering::Relaxed) + WAL_STEP {
-            let _ = empty_wal(&db);
-            self.wal_stuck.store(size(), std::sync::atomic::Ordering::Relaxed);
+        let full = size();
+        if full >= WAL_MAX {
+            // Every call asks, which costs microseconds, so the first one after a long read empties it. Not every call waits,
+            // nor do the many that write nothing, as for a certificate already here.
+            let mut stuck = self.wal_stuck.lock().unwrap();
+            let wait = full >= stuck.0 + WAL_STEP;
+            match empty_wal(&db, wait, stuck.1).unwrap_or(None) {
+                None => *stuck = (0, None),
+                copied if wait => *stuck = (size(), copied),
+                _ => {}
+            }
         }
         db
     }
@@ -2317,25 +2324,28 @@ fn set_key(db: &Connection, keys: &StoreKeys) -> Result<()> {
 /// the disk needs and is not counted: once it is done, only reads that began before are waited for. It asks every
 /// millisecond, without SQLite's own waiting: that is for one read slot, which new reads, though they do no harm, can keep
 /// taking.
-fn empty_wal(db: &Connection) -> rusqlite::Result<()> {
+/// Returns how many pages were copied if it could not be emptied. `before` is that number from the last wait: when no more
+/// can be copied now, the same long read, such as a backup, is still in the way, and is not waited for again.
+fn empty_wal(db: &Connection, wait: bool, before: Option<i64>) -> rusqlite::Result<Option<i64>> {
     use std::time::{Duration, Instant};
     let patience = Duration::from_secs(5);
     let (mut until, mut copied) = (Instant::now() + patience, 0);
     db.busy_timeout(Duration::ZERO)?;
-    loop {
+    let left = loop {
         let asked = Instant::now();
         let answer = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(2)?)));
-        let Ok((true, pages)) = answer else { break };
+        let Ok((true, pages)) = answer else { break None };
         if pages > copied {
             copied = pages;
             until += asked.elapsed();
         }
-        if Instant::now() >= until {
-            break;
+        if !wait || before == Some(pages) || Instant::now() >= until {
+            break Some(pages);
         }
         std::thread::sleep(Duration::from_millis(1));
-    }
-    db.busy_timeout(patience)
+    };
+    db.busy_timeout(patience)?;
+    Ok(left)
 }
 
 /// The SQL functions queries use.
@@ -3196,11 +3206,11 @@ mod tests {
         let start = std::time::Instant::now();
         for _ in 0..3 { assert!(!s.use_token("a", "once", 0, 0)?); }
         for i in 0..3 { s.put_blob(&format!("small{i}"), b"x", 0)?; }
+        for i in 0..3 { s.put_blob(&format!("larger{i}"), &vec![7u8; 2 << 20], 0)?; }
         assert!(start.elapsed().as_secs() < 5, "waited {:?}", start.elapsed());
-        // Once the read is over and more was written, the next call empties it.
+        // Once the read is over, the next call empties it, though nothing more was written.
         reader.execute_batch("COMMIT")?;
         drop(reader);
-        s.put_blob("more", &vec![7u8; 1 << 20], 0)?;
         assert!(!s.use_token("a", "once", 0, 0)?);
         let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
         assert!(left < 1 << 20, "{} MiB left in the WAL", left >> 20);
