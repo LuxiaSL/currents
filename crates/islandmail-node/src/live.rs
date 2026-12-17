@@ -1049,8 +1049,9 @@ mod tests {
         now_millis() + TURNED.get()
     }
 
-    /// Turns the clock on by MS and lets everybody look at it.
+    /// Lets everybody finish what is going on, turns the clock on by MS and lets them look at it.
     async fn later(ms: i64) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
         TURNED.set(TURNED.get() + ms);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
