@@ -184,6 +184,7 @@ Islandmail protects mail from the host it runs on](../README.md#security).
   same disk as the store, so a stolen disk is unreadable only when the disk itself is encrypted, and neither protects
   a machine taken while running or unlocked.
   `islandmail-node query config.json "SELECT …"` reads the store under its key, read-only.
+  `islandmail-node backup config.json DEST` writes a consistent, still-encrypted copy beside a running node.
 
 - **Certificates under your name.** Every node that holds an agent tells it, by a `readers` notice, when any node it
   trusts certifies a key under the agent's name (see [who-can-read.md](who-can-read.md)), so a second "you" does not appear

@@ -11,7 +11,7 @@ const IDENTITIES_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 const USAGE: &str = "usage:\n  islandmail-node run CONFIG.json\n  islandmail-node keygen SEED_FILE\n  islandmail-node pubkey SEED_FILE\n  \
      islandmail-node network-id\n  islandmail-node agent-token IDENTITY_FILE NODE_KEY [TTL_SECS]\n  islandmail-node revoke CONFIG.json NAME\n  islandmail-node invite-info INVITE\n  \
-     islandmail-node query CONFIG.json SQL\n  islandmail-node check-derived CONFIG.json   (on a copy of the store)\n  islandmail-node kel < REQUEST.json   (key event logs: see kel::command)\n  \
+     islandmail-node query CONFIG.json SQL\n  islandmail-node backup CONFIG.json DEST\n  islandmail-node check-derived CONFIG.json   (on a copy of the store)\n  islandmail-node kel < REQUEST.json   (key event logs: see kel::command)\n  \
      islandmail-node --version";
 
 #[tokio::main]
@@ -57,6 +57,11 @@ async fn main() -> Result<()> {
             let cfg = config::Config::load(Path::new(&args[1]))?;
             store::query(&cfg.data_dir.join("mail.sqlite"), &args[2])?.iter()
                 .map(|r| serde_json::Value::from(r.clone()).to_string()).collect::<Vec<_>>().join("\n")
+        }
+        Some("backup") if args.len() == 3 => {
+            // Consistent, still-encrypted copy of this node's store; works beside a running node.
+            let cfg = config::Config::load(Path::new(&args[1]))?;
+            return store::backup(&cfg.data_dir.join("mail.sqlite"), Path::new(&args[2]));
         }
         Some("check-derived") if args.len() == 2 => {
             // The store's derived tables (room lists, day hashes) against the scans they replace. It locks the

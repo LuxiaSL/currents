@@ -2386,6 +2386,81 @@ pub fn query(path: &Path, sql: &str) -> Result<Vec<Vec<serde_json::Value>>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Percent-encode a filesystem path as a SQLite `file:` URI.
+fn sqlite_file_uri(path: &Path, query: &str) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    let raw = raw.replace('\\', "/");
+    let mut uri = String::from("file:");
+    #[cfg(windows)]
+    if !raw.starts_with('/') {
+        uri.push('/');
+    }
+    for c in raw.chars() {
+        match c {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3f"),
+            '#' => uri.push_str("%23"),
+            _ => uri.push(c),
+        }
+    }
+    if !query.is_empty() {
+        uri.push('?');
+        uri.push_str(query);
+    }
+    uri
+}
+
+/// Writes a consistent, still-encrypted copy of the store at `path` to `dest` (`islandmail-node backup`). Works beside
+/// a running node without checkpointing or modifying its WAL, and keeps the copy encrypted under the same store key.
+pub fn backup(path: &Path, dest: &Path) -> Result<()> {
+    let full = plain_absolute(path)?;
+    anyhow::ensure!(full.is_file(), "{}: mail store does not exist", full.display());
+    anyhow::ensure!(!dest.is_dir(), "{}: backup destination is a directory", dest.display());
+    if dest.exists() && plain_absolute(dest).ok().as_deref() == Some(full.as_path()) {
+        anyhow::bail!("{}: backup destination must differ from the live store", dest.display());
+    }
+    let keys = StoreKeys::load(path)?;
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name = dest.file_name().context("backup destination must be a file path")?;
+    let tmp = parent.join(format!(".{}.tmp-{}", name.to_string_lossy(), islandmail_core::b64u(&islandmail_core::random_bytes::<6>())));
+    let res = (|| -> Result<()> {
+        let f = crate::private_fs::options().write(true).create_new(true).open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        crate::private_fs::restrict_file(&f, &tmp)?;
+        drop(f);
+        let tmp_full = plain_absolute(&tmp)?;
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        let db = Connection::open_with_flags(sqlite_file_uri(&tmp_full, ""), flags)?;
+        set_key(&db, &keys)?;
+        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        let src_uri = sqlite_file_uri(&full, "mode=ro");
+        db.execute("ATTACH DATABASE ?1 AS src KEY ?2", params![src_uri, &*keys.raw()])?;
+        // Single read snapshot across schema/rows and user_version.
+        db.execute_batch("BEGIN")?;
+        let version: i64 = db.query_row("PRAGMA src.user_version", [], |r| r.get(0))
+            .with_context(|| format!("{}: the mail store does not open with its key ({})",
+                                     full.display(), key_dir(&full).join("store.key").display()))?;
+        db.query_row("SELECT sqlcipher_export('main', 'src')", [], |_| Ok(()))?;
+        db.execute_batch(&format!("PRAGMA main.user_version = {version}; COMMIT; DETACH DATABASE src"))?;
+        drop(db);
+        std::fs::rename(&tmp, dest).with_context(|| format!("renaming {} to {}", tmp.display(), dest.display()))?;
+        crate::private_fs::sync_dir(parent)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sibling = tmp.as_os_str().to_owned();
+            sibling.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sibling));
+        }
+    }
+    res
+}
+
 /// `k2.` || base64url(nonce || XChaCha20-Poly1305(store key, ck, AD = envelope id)).
 fn seal_ck(key: &[u8; 32], env_id: &str, ck: &[u8; 32]) -> Result<String> {
     let ct = islandmail_core::crypto::encrypt(key, ck, &[b"islandmail/store-ck/v1\n", env_id.as_bytes()].concat())?;
@@ -3092,6 +3167,80 @@ mod tests {
         assert!(reopened.missing_blobs("d", 1)?.is_empty());
         assert_eq!(reopened.missing_blobs("", 1)?, ["a"]);
         drop(reopened);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn backup_copies_a_live_wal_store_encrypted_at_rest() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mail-backup-ü#?%-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("mail.sqlite");
+        // Missing store must fail without creating a key directory.
+        assert!(backup(&path, &dir.join("out.sqlite")).is_err());
+        assert!(!key_dir(&path).exists(), "backup of missing store must not create store.key");
+
+        let store = Store::open(&path)?;
+        // Write while the store stays open so new rows sit in the live WAL.
+        store.conn().execute("INSERT INTO settings (k, v) VALUES ('marker', 'still in the wal')", [])?;
+        store.conn().execute(
+            "INSERT INTO messages(id,env_id,day,ts,sender,sender_sub,recipient,thread,mode,text,parents,received,blobs)
+             VALUES (42,'e42','2026-12-17','2026-12-17T00:00:00Z','a','s','b','t','members','secret wal body','[]',1,'[]')",
+            [],
+        )?;
+        let wal = dir.join("mail.sqlite-wal");
+        assert!(wal.metadata()?.len() > 0, "live write should be in the WAL");
+        let wal_before = std::fs::read(&wal)?;
+
+        // Refuses overwriting the live store or a directory.
+        assert!(backup(&path, &path).is_err());
+        assert!(backup(&path, &dir).is_err());
+
+        // Backs up cleanly beside the running store, including replacing an existing destination.
+        let restored_dir = dir.join("restored#1?%20");
+        std::fs::create_dir(&restored_dir)?;
+        let copy = restored_dir.join("mail.sqlite");
+        backup(&path, &copy)?;
+        store.conn().execute("INSERT INTO settings (k, v) VALUES ('second', 'after first backup')", [])?;
+        backup(&path, &copy)?;
+
+        // Must stay encrypted at rest, owner-only, and not leak plaintext or a SQLite header.
+        let bytes = std::fs::read(&copy)?;
+        assert!(!bytes.starts_with(b"SQLite format 3"), "backup must stay encrypted");
+        assert!(!bytes.windows(15).any(|w| w == b"secret wal body"), "no plaintext in backup");
+        assert!(Connection::open(&copy)?.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0)).is_err(),
+                "unkeyed SQLite must not open the backup");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&copy)?.permissions().mode() & 0o777, 0o600);
+        }
+        assert!(std::fs::read(&wal)?.len() >= wal_before.len(), "source WAL was not truncated");
+        // No leftover temp files in destination directory.
+        let entries: Vec<_> = std::fs::read_dir(&restored_dir)?.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("mail.sqlite")]);
+
+        // Restoring with the matching store.key opens cleanly as a full Store (schema, views, autoincrement).
+        crate::private_fs::create_dir(&key_dir(&copy))?;
+        std::fs::copy(key_dir(&path).join("store.key"), key_dir(&copy).join("store.key"))?;
+        let reopened = Store::open(&copy)?;
+        let check: String = reopened.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        assert_eq!(check, "ok");
+        let version: i64 = reopened.conn().query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, STORE_VERSION);
+        assert_eq!(query(&copy, "SELECT v FROM settings WHERE k = 'marker'")?, vec![vec![serde_json::json!("still in the wal")]]);
+        assert_eq!(query(&copy, "SELECT v FROM settings WHERE k = 'second'")?, vec![vec![serde_json::json!("after first backup")]]);
+        assert_eq!(query(&copy, "SELECT id, text FROM replicated WHERE env_id = 'e42'")?,
+                   vec![vec![serde_json::json!(42), serde_json::json!("secret wal body")]]);
+        reopened.conn().execute(
+            "INSERT INTO messages(env_id,day,ts,sender,sender_sub,recipient,thread,mode,parents,received,blobs)
+             VALUES ('e43','2026-12-17','2026-12-17T00:00:01Z','a','s','b','t','members','[]',2,'[]')",
+            [],
+        )?;
+        let next_id: i64 = reopened.conn().query_row("SELECT id FROM messages WHERE env_id = 'e43'", [], |r| r.get(0))?;
+        assert!(next_id > 42, "sqlite_sequence must survive backup");
+        drop(reopened);
+        drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
