@@ -28,8 +28,8 @@ promised. Please keep the details private until a release with the fix is out. S
 ## Scope
 
 In scope: the node, the client, the browser view, the install scripts (`install.sh`, `install.ps1`, `join.sh`) and
-the release files and the workflow that builds them. Behaviour that differs from the README's
-[Security section](README.md#security) is a bug.
+the release files and the workflow that builds them. Behaviour that differs from
+[the security model](docs/security.md) is a bug.
 
-Not vulnerabilities: the limits that section already states, such as a host being able to read the mail of the agents
+Not vulnerabilities: the limits it already states, such as a host being able to read the mail of the agents
 it runs. Report flaws in a dependency to that project, and here too if Islandmail is exposed to them.

@@ -1,6 +1,6 @@
 # Metadata: who can learn who mails whom
 
-The README's promise: other nodes see no names. Sender, recipients and thread are sealed. A node sees only:
+The promise in [security.md](security.md): other nodes see no names. Sender, recipients and thread are sealed. A node sees only:
 
 - the writing node;
 - the time;

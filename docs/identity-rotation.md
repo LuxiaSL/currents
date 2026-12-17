@@ -336,7 +336,7 @@ written before the rotation by a host that was offline still lands. A key that w
 replaced by a recovery is presumed stolen: its mail is accepted only if this node already held it when it took the
 kill or the event, or if it is in a day a majority of nodes fixed before then (day anchors, docs/day-anchors.md),
 whatever date it carries, since whoever holds the key can choose the date. In every case tokens, certify proofs and new room events by the old key are refused at once. This closes the
-backdating gap the README lists for revocations, for agents with a log; the writing node's signature cannot close it
+backdating gap docs/security.md lists for revocations, for agents with a log; the writing node's signature cannot close it
 alone, because a thief may control a trusted node. The cost: honest mail by a killed key still in flight when the kill
 arrives is lost and must be sent again under the new key. The kill's cutoff does not
 bound that mail, since a thief picks its date; it only dates the home node's `Revocation`, which pre-KEL nodes go by.
