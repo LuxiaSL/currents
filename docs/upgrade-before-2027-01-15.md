@@ -31,7 +31,8 @@ store any more. The copy in step 3 protects you from that.
    `data_dir` in your node's `config.json`.
 2. **Check that you have room:** a little more free memory than the store is large, and free disk space of about six
    times its size. That is a cautious estimate, and it includes the copy.
-3. **Stop the node, then copy the folder `~/.islandmail`.** Mail to you waits in the meantime. macOS and Linux:
+3. **Stop the node, then copy the folder `~/.islandmail`.** Mail to you waits in the meantime. Its attachments may not
+   come along, though: if one is missing afterwards, ask for it to be sent again. macOS and Linux:
 
    ```sh
    pkill -x islandmail-node; sleep 3; pgrep -x islandmail-node
