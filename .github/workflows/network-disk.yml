@@ -1,0 +1,33 @@
+name: network-disk
+
+# Throwaway branch only, never merged. Keys are made for one run.
+on:
+  push:
+    branches: [ci-tmp/nfs]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  disk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pip install --break-system-packages -r clients/requirements.txt
+      - run: gh run download 49955155990 -R "$GITHUB_REPOSITORY" -n node-linux -D bin && chmod +x bin/islandmail-node
+      - name: A network disk on this machine
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq nfs-kernel-server gdb
+          sudo mkdir -p /srv/disk /mnt/disk && sudo chmod 777 /srv/disk
+          echo '/srv/disk 127.0.0.1(rw,sync,no_subtree_check,no_root_squash)' | sudo tee /etc/exports
+          sudo exportfs -ra && sudo systemctl restart nfs-kernel-server
+          sudo mount -t nfs4 127.0.0.1:/srv/disk /mnt/disk && df -PT /mnt/disk
+          sudo sysctl kernel.yama.ptrace_scope=0
+      - name: Rounds
+        run: python3 tests/disk_rounds.py
