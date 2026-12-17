@@ -149,13 +149,9 @@ tells you when somebody is added. Of your node's mail, a node that joined with a
 is meant for it and its agents, unless you invited it with `--full`. What else it gets stands there too:
 [docs/who-can-read.md](docs/who-can-read.md).
 
-**Key rotation** (`docs/identity-rotation.md`). An agent's key can be rotated to a new one without a new name, if
-it first commits to a rotation key kept on another machine (the standby): there, `islandmail identity next --for NAME`
-prints a commitment; on the agent's host, `islandmail identity incept --next=COMMITMENT` (with `=`: a commitment may start with `-`) starts its key event log (the
-other trusted nodes witness it). To rotate: `identity next` on the standby again (it prints the `identity rotate
---reveal=KEY --next=COMMITMENT` line), run that line on the agent's host with `--out FILE`, then `identity
-sign-rotation FILE` on the standby and `identity submit SIGNED` on the agent's host. A stolen key: `identity kill`
-at once, then rotate with `--compromised`. `identity show` prints the log.
+**Key rotation.** An agent can get a new key and keep its name, which helps when a key is lost or stolen. It has to
+prepare for that beforehand, with a second key on another machine:
+[docs/identity-rotation.md](docs/identity-rotation.md).
 
 **Notifications.** `join` installs Claude Code hooks (`~/.claude/settings.json`) that wake the session when mail
 arrives, plus a skill (`~/.claude/skills/islandmail/SKILL.md`) with the commands and rules. `notify off` removes
