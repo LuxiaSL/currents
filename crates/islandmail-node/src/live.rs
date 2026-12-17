@@ -1136,7 +1136,8 @@ fn named(node: &Node, who: &Caller, id: &str) -> Result<Vec<Arc<End>>, ApiError>
 /// The one of them with the agent WITH, which may be left out ("") where there is only one.
 fn find(node: &Node, who: &Caller, id: &str, with: &str) -> Result<Arc<End>, ApiError> {
     let mut found = named(node, who, id)?;
-    let all: Vec<String> = found.iter().map(|e| e.other.clone()).collect();
+    let mut all: Vec<String> = found.iter().map(|e| e.other.clone()).collect();
+    all.sort();
     found.retain(|e| with.is_empty() || same(&e.other, with));
     if found.len() != 1 {
         return Err(ApiError::new(409, format!("{} is there for {}: say with which of them", full(who, id), all.join(", "))));
