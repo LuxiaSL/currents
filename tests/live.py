@@ -7,7 +7,7 @@ Hosts: "a" (alice), "b" (bob, carol), "m" (also trusted with the name bob). Chec
 joins; 20 MB arrive unchanged and in order; both ways through a program; an agent that was not named, and one that may
 only read, get nowhere, nor does another trusted node's agent that takes bob's name later; close, a killed program and a node taken off the trust file end it at both sides within
 seconds, and the end says whether everything went through; agents without a program write and read through their nodes, and agents in
-hosts (MCPL) hear of what arrives, at a measured pace;
+hosts (MCPL) hear who joined and what ended, and of what arrives only if they ask, at a measured pace;
 mail stays quick beside a stream at full speed.
 """
 import hashlib
@@ -301,9 +301,9 @@ def main():
         check("a join without a place at its own node is refused", "you already have alice/plan" in out, out)
         time.sleep(0.5)
         check("and does not use up the opener's connection", "waiting for bob" in al(), al())
-        bo("read", "alice/plan", "--wait", "5")
+        bo("close", "alice/plan")
         out = bo("join", "alice/plan", "--hold")
-        check("once the old one is read it joins", "connected with alice" in out, out)
+        check("once he lets go of the old one he joins", "connected with alice" in out, out)
         al("close", "plan")
         bo("close", "alice/plan")
 
@@ -331,6 +331,8 @@ def main():
             return Host(p)
         ha, hb = host("a", "alice"), host("b", "bob")
         desk = {"id": "alice/desk"}
+        about = {t["name"]: t["description"] for t in ha.ask("tools/list", {})["tools"]}
+        check("the tools say how to plug in a program", "islandmail --as alice live open NAME --to AGENT" in about["live_open"], about["live_open"])
         out = ha.call("live_open", name="desk", agent="bob")
         check("an agent in a host opens one", "alice/desk is open" in out, out)
         check("the other hears of it by mail", hb.told("live join alice/desk", kind="mail"))
@@ -338,9 +340,20 @@ def main():
         check("and can write at once", "bob has not joined yet" in out, out)
         out = hb.call("live_join", **desk)
         check("the other joins", "Connected with alice as alice/desk: both ways." in out, out)
-        e = hb.told("> before you came") or {"origin": {}, "tags": []}
+        e = ha.told("bob has joined")
+        check("the opener hears that it did", e and e["origin"]["event"] == "joined", str(e))
+        check("a connection is quiet: nobody is told what arrives", not hb.told("before you came", 4))
+        ha.call("live_wake", wake="new", **desk)
+        hb.call("live_write", text="ready?", soon=True, **desk)
+        check("an agent that asked for all hears of it", ha.told("> ready?"))
+        ha.call("live_write", text="yes", **desk)
+        check("and one that waits for an answer hears that", hb.told("> before you came\n> yes"))
+        ha.call("live_write", text="and so on", **desk)
+        check("but not what follows", not hb.told("and so on", 4))
+        out = hb.call("live_wake", wake="new", **desk)
+        e = hb.told("> and so on") or {"origin": {}, "tags": []}
         o = e["origin"]
-        check("what arrives is pushed whole, with who it is from", o.get("from") == "alice" and str(o.get("fromId")).startswith("agent:alice")
+        check("what arrives is pushed whole, with who it is from", "of all that arrives" in out and o.get("from") == "alice" and str(o.get("fromId")).startswith("agent:alice")
               and o.get("whole") is True and o.get("lines") == 1 and "islandmail:live" in e["tags"], str(e))
         out = hb.call("live_read", **desk)
         check("and counts as read", out == "Nothing new from alice.", out)
@@ -350,7 +363,7 @@ def main():
         check("the next push gathers what came and keeps its distance", e2 and e2["at"] - e["at"] > 1.9, "%s" % (e2 and e2["at"] - e["at"]))
         out = hb.call("live_wake", pace=60, **desk)
         ha.call("live_write", text="no hurry", **desk)
-        check("an agent chooses a slower pace", "at most every 60 s" in out and not hb.told("> no hurry", 4), out)
+        check("an agent chooses a slower pace", "At most once in 60 s" in out and not hb.told("> no hurry", 4), out)
         hb.call("live_write", text="and?", soon=True, **desk)
         check("its question arrives", ha.told("> and?"))
         ha.call("live_write", text="an answer", **desk)
@@ -380,12 +393,20 @@ def main():
         check("an agent can wait for a word", "of what contains \"fire\"" in out and not hb.told("> all calm", 4), out)
         ha.call("live_write", text="fire!", **desk)
         check("and hears of it", hb.told("> all calm\n> fire!"))
-        hb.call("live_wake", wake="end", wake_text="", **desk)
+        hb.call("live_wake", wake="quiet", **desk)
+        ha.call("live_wake", pace=600, **desk)  # so what comes last comes with the end
         ha.call("live_write", text="goodbye", **desk)
-        ha.call("live_close", **desk)
-        e = hb.told("ended at")
-        check("the end is always told, with what was still unread", e and "> goodbye" in e["text"] and "alice ended it" in e["text"]
+        wait_for(lambda: "8 bytes unread" in hb.call("live"), timeout=10)
+        hb.call("live_write", text="last words", **desk)
+        hb.call("live_close", **desk)
+        e = ha.told("ended at")
+        check("the end is told, with what it had not heard", e and "> last words" in e["text"] and "bob ended it" in e["text"]
               and e["origin"]["event"] == "end" and e["origin"]["reason"] == "ended" and e["origin"]["clean"] is False, str(e))
+        e = hb.told("ended at")
+        check("a quiet one hears only how much is left to read", e and "goodbye" not in e["text"] and "You have not read 8 bytes" in e["text"]
+              and e["origin"]["whole"] is False, str(e))
+        out = hb.call("live_read", **desk)
+        check("and can still read it", "> goodbye" in out and "alice/desk has ended" in out, out)
         gone = [wait_for(lambda: f("live") == "No live connections.", timeout=10)[0] for f in (ha.call, hb.call)]
         check("then nothing is left at either side", all(gone), "%s %s" % (ha.call("live"), hb.call("live")))
         out = hb.call("live_write", text="hello?", **desk)

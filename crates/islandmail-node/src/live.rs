@@ -755,15 +755,15 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, until: i64, held: O
         sent: 0.into(), received: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until, held, conn: OnceLock::new(),
     })?;
     let id = seat.end.id();
-    let can = match (puts, gets) {
-        (true, true) => format!("you can read what {me} sends, and what you send reaches {me}"),
-        (true, false) => format!("you can read what {me} sends; you cannot send"),
-        _ => format!("what you send reaches {me}; nothing comes back"),
+    let (can, plug) = match (puts, gets) {
+        (true, true) => (format!("you can read what {me} sends, and what you send reaches {me}"), "Add -- PROGRAM for one that reads what arrives and writes what is sent."),
+        (true, false) => (format!("you can read what {me} sends; you cannot send"), "What arrives comes out of it: add > FILE or | PROGRAM."),
+        _ => (format!("what you send reaches {me}; nothing comes back"), "What goes into it is sent: add < FILE, or put PROGRAM | before it."),
     };
     let mail = json!({ "to": other, "thread": "live", "text": format!(
-        "{me} opened a live connection to you, {id}: {can}. It starts only if you join it, with the tool live_join or this command:\n\n\
+        "{me} opened a live connection to you, {id}: {can}. It starts only if you join it. To plug in a program or a file:\n\n\
          islandmail live join {id}\n\n\
-         With --hold your node holds your end, and you use live read and live write. Opened {}.", now_ts()) });
+         {plug} To talk yourself, join with the tool live_join, or add --hold and use live read and live write. Opened {}.", now_ts()) });
     if !quiet {
         blocking(node, move |n| n.awaiting_kem(|n| n.post(&who, &mail)).map(|_| ())).await?;
     }
