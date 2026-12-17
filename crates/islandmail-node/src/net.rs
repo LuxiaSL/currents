@@ -50,6 +50,10 @@ const GET_BUDGET: usize = 32 << 20;
 /// cut off is not all for nothing.
 const HOLD_BYTES: usize = 64 << 20;
 const HOLD_TIME: Duration = Duration::from_secs(60);
+/// A `Compared` day is compared anew after this: a peer whose `relay_days` changed lists more, and no hash shows it.
+const COMPARED_FOR: Duration = Duration::from_secs(6 * 3600);
+/// Most ids kept in `Compared` for one peer, which names the days and the ids; a day counts as at least one.
+const COMPARED_IDS: usize = 100_000;
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Req {
@@ -689,6 +693,23 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
     }
 }
 
+/// What a session with a peer leaves for the next one.
+#[derive(Default)]
+struct Kept {
+    /// The last attachment it asked for.
+    blob: String,
+    compared: BTreeMap<String, Compared>,
+}
+
+/// A day that was compared id by id. It can differ for good: the peer holds mail this node refuses, or mail it does not
+/// list. While both hashes stay as they were, only the ids in `left`, which this node lacks, can still be wanted.
+struct Compared {
+    theirs: String,
+    mine: Option<String>,
+    left: Vec<String>,
+    at: std::time::Instant,
+}
+
 #[derive(Clone)]
 struct Ctx {
     endpoint: Endpoint,
@@ -743,7 +764,7 @@ impl Ctx {
     }
 
     /// Pulls everything `peer` has that we lack. Returns how many envelopes were new here.
-    async fn sync_with(&self, peer: EndpointId, blob_after: &mut String) -> Result<usize> {
+    async fn sync_with(&self, peer: EndpointId, kept: &mut Kept) -> Result<usize> {
         let node = &self.node;
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN))
             .await.context("connect timed out")??;
@@ -799,8 +820,8 @@ impl Ctx {
         }
         let theirs = call(&conn, &network, &Req::Days).await?.days;
         // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff: old
-        // mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good: mail
-        // dropped here, or granted but too old to be served.
+        // mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good
+        // (`Compared`).
         let (n2, peer_key) = (node.clone(), *peer.as_bytes());
         let mine = tokio::task::spawn_blocking(move || {
             n2.store.served_day_hashes(&crate::store::Served { cutoff_ms: 0, ..n2.served_for(&peer_key) })
@@ -817,6 +838,7 @@ impl Ctx {
                 self.prove_day(&conn, &network, day, theirs.get(day)).await?;
             }
         }
+        kept.compared.retain(|d, c| theirs.get(d) == Some(&c.theirs) && mine.get(d) == c.mine.as_ref() && c.at.elapsed() < COMPARED_FOR);
         let mut added = 0;
         let source = format!("sync from {}", peer.fmt_short());
         // Agents read mail in the order it was stored, and ids, the order it is fetched in, are random.
@@ -830,24 +852,31 @@ impl Ctx {
         // (`Node::charge`), its newest mail is what waits.
         let fetched: Result<()> = async {
             for day in differ.into_iter().rev() {
-                let mut after = String::new();
+                let (mut after, mut left) = (String::new(), Vec::new());
+                let mut known = kept.compared.get(&day).map(|c| c.left.clone());
+                let compared = known.is_none();
                 loop {
-                    let page = call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids;
+                    let page = match known.take() {
+                        Some(left) => left,
+                        None => call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids,
+                    };
                     anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
                     for id in &page {
                         anyhow::ensure!(islandmail_core::envelope::is_id(id) && id > &after, "invalid peer id page");
                         after.clone_from(id);
                     }
                     let (n, ids) = (node.clone(), page.clone());
-                    let missing = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-                        let mut missing = Vec::new();
+                    let (lacking, missing) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Vec<String>)> {
+                        let mut lacking = Vec::new();
                         for id in ids {
-                            if !n.store.has(&id)? && !n.refused_now(&id) {
-                                missing.push(id);
+                            if !n.store.has(&id)? {
+                                lacking.push(id);
                             }
                         }
-                        Ok(missing)
+                        let missing = lacking.iter().filter(|id| !n.refused_now(id)).cloned().collect();
+                        Ok((lacking, missing))
                     }).await??;
+                    left.extend(lacking);
                     let mut rest = missing.as_slice();
                     while !rest.is_empty() {
                         let resp = call(&conn, &network, &Req::Get { ids: rest.to_vec() }).await?;
@@ -870,6 +899,12 @@ impl Ctx {
                         break;
                     }
                 }
+                // With more left than one page, too much is still to come for the day to be settled.
+                let kept_ids: usize = kept.compared.values().map(|c| c.left.len().max(1)).sum();
+                if compared && left.len() < IDS_PER_GET && kept_ids + left.len().max(1) <= COMPARED_IDS {
+                    let (theirs, mine) = (theirs[&day].clone(), mine.get(&day).cloned());
+                    kept.compared.insert(day, Compared { theirs, mine, left, at: std::time::Instant::now() });
+                }
             }
             Ok(())
         }.await;
@@ -886,6 +921,7 @@ impl Ctx {
             node.receipt_acks.lock().unwrap().insert(key, ack);
         }
         // Attachments: blobs our envelopes name that we lack. The id is the hash, so any peer can supply a copy.
+        let blob_after = &mut kept.blob;
         loop {
             let pending = block_in_place(|| node.store.missing_blobs(blob_after, IDS_PER_GET))?;
             let last_page = pending.len() < IDS_PER_GET;
@@ -1239,15 +1275,15 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
     tasks.push(tokio::spawn(async move {
         // One session per peer at a time, each on its own: an unreachable or slow peer (a large attachment over a thin
         // link) never delays the others. The JoinSet ends every session when this task stops.
-        let mut blob_cursors = BTreeMap::<EndpointId, String>::new();
+        let mut left = BTreeMap::<EndpointId, Kept>::new();
         let mut running = tokio::task::JoinSet::new();
         let mut busy = std::collections::BTreeSet::<EndpointId>::new();
         let failing = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<EndpointId>::new()));
         loop {
             while let Some(done) = running.try_join_next() {
-                if let Ok((peer, after)) = done {
+                if let Ok((peer, kept)) = done {
                     busy.remove(&peer);
-                    blob_cursors.insert(peer, after);
+                    left.insert(peer, kept);
                 }
             }
             c.refresh_relays().await;
@@ -1255,13 +1291,13 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
             for &peer in &peers {
                 if !busy.insert(peer) { continue; }
                 let c = c.clone();
-                let mut after = blob_cursors.remove(&peer).unwrap_or_default();
+                let mut kept = left.remove(&peer).unwrap_or_default();
                 let failing = failing.clone();
                 running.spawn(async move {
                     // A scoped node gets mail only through sync (no gossip), so a failing sync with one is logged at
                     // info: its first failure, and when it works again (the failures in between stay at debug).
                     let scoped = c.node.members.read().unwrap().is_scoped(peer.as_bytes());
-                    let res = tokio::time::timeout(SESSION_TIMEOUT, c.sync_with(peer, &mut after)).await;
+                    let res = tokio::time::timeout(SESSION_TIMEOUT, c.sync_with(peer, &mut kept)).await;
                     let first = match &res {
                         Ok(Ok(_)) => {
                             if failing.lock().unwrap().remove(&peer) && scoped {
@@ -1279,7 +1315,7 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
                         Err(_) if first => tracing::info!("periodic sync with {} timed out (scoped node; later failures at debug)", peer.fmt_short()),
                         Err(_) => tracing::debug!("periodic sync with {} timed out", peer.fmt_short()),
                     }
-                    (peer, after)
+                    (peer, kept)
                 });
             }
             let _ = c.sender.join_peers(peers).await;
@@ -1970,6 +2006,89 @@ mod tests {
         for (router, _) in peers {
             router.shutdown().await?;
         }
+        Ok(())
+    }
+
+    /// A day that stays different is compared id by id once, not at every sync: here a peer holds mail this node refuses.
+    /// New mail of that day still comes with the next sync, and the refused mail once this node would take it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_day_that_stays_different_is_compared_once() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        /// Holds `mail`, all of one day, and tells what it is asked.
+        #[derive(Debug)]
+        struct Peer { mail: Arc<std::sync::Mutex<Vec<Envelope>>>, asked: mpsc::UnboundedSender<Req> }
+        impl ProtocolHandler for Peer {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let mail = self.mail.lock().unwrap().clone();
+                    let resp = match &req {
+                        Req::Days => Resp { days: [(mail[0].day().to_string(), format!("{}:its own", mail.len()))].into(), ..Default::default() },
+                        Req::Ids { after, .. } => {
+                            let mut ids: Vec<String> = mail.into_iter().map(|e| e.id).filter(|id| id > after).collect();
+                            ids.sort();
+                            Resp { ids, ..Default::default() }
+                        }
+                        Req::Get { ids } => Resp { taken: Some(ids.len()), envelopes: mail.iter().filter(|e| ids.contains(&e.id))
+                            .map(|e| serde_json::to_string(e).unwrap()).collect(), ..Default::default() },
+                        _ => Resp::default(),
+                    };
+                    let _ = self.asked.send(req);
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        /// How often three whole syncs from now on ask for a day's ids, and for mail.
+        async fn three_syncs(asked: &mut mpsc::UnboundedReceiver<Req>) -> Result<(usize, usize)> {
+            while asked.try_recv().is_ok() {}
+            let (mut begun, mut ids, mut mail) = (0, 0, 0);
+            while begun < 4 {
+                match tokio::time::timeout(Duration::from_secs(40), asked.recv()).await?.context("the peer stopped")? {
+                    Req::Certs => begun += 1,
+                    Req::Ids { .. } if begun > 0 => ids += 1,
+                    Req::Get { .. } if begun > 0 => mail += 1,
+                    _ => {}
+                }
+            }
+            Ok((ids, mail))
+        }
+        let (me, other, olga, pat) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let mut list = on_loopback(&[&me, &other], "olga");
+        list.nodes[1].names.push("pat".into());
+        let addr = list.nodes[1].addrs[0].clone();
+        let now = islandmail_core::now_millis();
+        let day = 86_400_000;
+        let at = |ms: i64| islandmail_core::ts_from_millis(ms);
+        let cert = |name: &str, key: &Seed| islandmail_core::Cert::issue(&other, None, name, &key.public(), &at(now - 10 * day));
+        let mut nodes = stopped(&[list.clone(), list], &[me, other.clone()], &[cert("pat", &pat)])?;
+        let writer = nodes.pop().unwrap().0;
+        let node = nodes[0].0.clone();
+        let noon = (now / day - 1) * day + day / 2;
+        let refused = envelope_dated(&writer, &olga, "olga", "from an agent not known yet", None, at(noon));
+        let new = envelope_dated(&writer, &pat, "pat", "written later that day", None, at(noon + 1000));
+        let mail = Arc::new(std::sync::Mutex::new(vec![refused.clone()]));
+        let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let router = Router::builder(peer).accept(SYNC_ALPN, Peer { mail: mail.clone(), asked: tx }).spawn();
+        let nodes = running(nodes).await?;
+
+        until("the mail was refused", || node.refused_now(&refused.id)).await;
+        assert_eq!(three_syncs(&mut asked).await?, (0, 0), "ids and mail asked for while nothing changed");
+        mail.lock().unwrap().push(new.clone());
+        until("new mail of that day came", || node.store.has(&new.id).unwrap()).await;
+        assert!(!node.store.has(&refused.id)?);
+        node.take_cert(&cert("olga", &olga))?;
+        until("the refused mail came", || node.store.has(&refused.id).unwrap()).await;
+        three_syncs(&mut asked).await?; // the first of them compares the day as it is now
+        assert_eq!(three_syncs(&mut asked).await?, (0, 0), "everything is here, and the hashes still differ");
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        router.shutdown().await?;
         Ok(())
     }
 
