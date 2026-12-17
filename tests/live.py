@@ -514,7 +514,8 @@ def main():
         y = live("b", "bob", "join", "alice/forbob")
         check("and the real one still joins", says(y, "connected with alice")[0], str(y.said))
         net.nodes["b"].stop()
-        check("a node that stops has not finished", ended(x, 11) == 1 and "the connection to bob's node was lost" in x.said, str(x.said))
+        unsaid = 55 if os.name == "nt" else 11  # Windows ends a node without asking it to stop, so it cannot say so
+        check("a node that stops has not finished", ended(x, unsaid) == 1 and "the connection to bob's node was lost" in x.said, str(x.said))
         # Both with --again: bob's node stops and comes back.
         net.nodes["b"].start()
         wait_for(lambda: known("b", "bob", "alice"), timeout=30)
@@ -526,7 +527,7 @@ def main():
         mails = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("live join alice/again")
         net.nodes["b"].stop()
         net.nodes["b"].start()
-        back, t = wait_for(lambda: x.said.count("> hello") == 2 and y.said.count("> hello") == 2, timeout=60)
+        back, t = wait_for(lambda: x.said.count("> hello") == 2 and y.said.count("> hello") == 2, timeout=unsaid + 20)
         check("after a break both connect again and their programs start again", back, "%.1fs %r %r" % (t, x.said, y.said))
         again = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("live join alice/again")
         check("without another mail", mails == again == 1, "%d, %d" % (mails, again))
@@ -537,7 +538,7 @@ def main():
         y = live("b", "bob", "join", "alice/turned", "--again", "--", sys.executable, "-c", "import sys; sys.stdin.read()")
         says(x, "connected with bob"), says(y, "connected with alice")
         net.nodes["b"].stop()
-        ended(x)
+        ended(x, unsaid)
         net.nodes["b"].start()
         x = live("a", "alice", "open", "turned", "--from", "bob")
         check("it does not come back with other directions than agreed", ended(y, 60) == 1 and "other directions" in str(y.said), str(y.said))

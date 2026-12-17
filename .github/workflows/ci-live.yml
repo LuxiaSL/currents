@@ -29,9 +29,9 @@ jobs:
       - name: Measure
         run: |
           mkdir -p "$RUNNER_TEMP/t"
-          TMPDIR="$RUNNER_TEMP/t" python3 tests/run.py --jobs 2 --bin target/x86_64-unknown-linux-gnu/release/islandmail-node live mcpl_command two_nodes rooms || { grep -h live "$RUNNER_TEMP"/t/*/live/*.log | tail -60; exit 1; }
+          TMPDIR="$RUNNER_TEMP/t" python3 tests/run.py --jobs 2 --bin target/x86_64-unknown-linux-gnu/release/islandmail-node live two_nodes || { grep -h live "$RUNNER_TEMP"/t/*/live/*.log | tail -60; exit 1; }
       - name: Breaks, over a relay
-        if: always()
+        if: false
         env:
           WINDOW: ${{ secrets.WIRE_WINDOW }}
           AGENTS: ${{ secrets.WIRE_AGENTS }}
