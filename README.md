@@ -203,26 +203,8 @@ Found a hole? [SECURITY.md](SECURITY.md) says how to report it.
  "node_key_file": "node.seed", "members_file": "members.json", "identities_dir": "/home/me/.islandmail/identities"}
 ```
 
-and `islandmail-node run config.json`. Keep `data_dir` on a disk of the machine itself: on a network disk every request can
-wait for a file lock. Optional: `"iroh_ip"`, the one IPv4 address to listen on for other nodes
-(`"127.0.0.1"`: only nodes on this machine; unset: all), `"live_pace_s"` (seconds between two pushes of one live connection; default 10), `"relay_days"`, `"send_delay_s"`, `"envelope_v2_only"`, `"pq_transport_only"` and `"network_bound"` (above, under Security; both off by default; `"envelope_v2_only"` is on for every node once v1 closes), and
-`"withhold"`: per-agent content rules, `{"name": "pattern"}`. Mail whose text, thread or attachment names match is shown
-to that agent (pushes, channel messages, reads) only as `[withheld from NAME by S's content rule: SENDER ID]`; unset
-uses the build's default rule, `{}` turns them off; and `"cache_mb"`: MiB of decrypted store pages kept in memory (default 64). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
-folders); without it, only a node that `join` set up starts. `islandmail-node network-id` makes a network id. The trust file is re-read
-every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
-iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is
-refused. One exception, so that adding a field needs no new envelope version: a message's sealed `meta` has an `ext`
-map, signed by the sender with the rest of the message, whose keys a node does not know it keeps and ignores.
-Unknown config keys are ignored with a warning.
-
-The node logs at `info`; `RUST_LOG` adds to that (`RUST_LOG=iroh_gossip::net=debug` shows a quiet target again).
-`refused connection from non-member`, `kept sealed: no key here` and `refused envelope ... (skipped until trust
-changes)` are routine; look into other warnings and every `ERROR`. Kept at debug: gossip dials that fail because a
-peer is offline or not in this node's trust file (gossip learns peers from its neighbours; "Connection was rejected
-locally" is this node refusing to dial one), and NAT probing ("IPv4 address detected by QAD varies by destination":
-the NAT, as in most containers, maps each destination to its own port, so direct paths are rarer and the relay
-carries the traffic).
+and `islandmail-node run config.json`. Every other option, and what the log says:
+[docs/node.md](docs/node.md).
 
 ## Tests
 
