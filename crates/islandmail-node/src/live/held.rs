@@ -160,7 +160,7 @@ impl Held {
         if bytes.len() > KEEP {
             return no("a text has at most 1 MB".into());
         }
-        let waiting = self.taken.load(Relaxed) - end.sent.load(Relaxed);
+        let waiting = self.taken.load(Relaxed) - end.sent.bytes();
         if waiting as usize + bytes.len() > KEEP {
             return no(format!("{waiting} bytes are still on their way to {}, and at most 1 MB may wait", end.other));
         }
