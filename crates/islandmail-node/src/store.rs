@@ -423,6 +423,8 @@ pub struct Store {
     db: Mutex<Connection>,
     wal: std::path::PathBuf,
     wal_stuck: std::sync::atomic::AtomicU64,
+    /// How often a key grant undid a drop (`put_grant`).
+    undropped: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -760,7 +762,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -2063,14 +2065,20 @@ impl Store {
         let mut db = self.conn();
         let tx = db.transaction()?;
         // A grant for an envelope dropped after relay_days: forget the drop, so the next sync fetches it again.
-        tx.execute("DELETE FROM pruned WHERE env_id = ?", [env_id])?;
+        let undropped = tx.execute("DELETE FROM pruned WHERE env_id = ?", [env_id])?;
         let mut n = 0;
         for k in keys {
             n += tx.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, ?, ?)",
                             params![env_id, k, ck, grant_env, thread])?;
         }
         tx.commit()?;
+        self.undropped.fetch_add(undropped as u64, std::sync::atomic::Ordering::Release);
         Ok(n > 0)
+    }
+
+    /// Rises when mail dropped here is wanted again. A scoped peer's day hashes do not show it: they leave dropped mail out.
+    pub fn undropped(&self) -> u64 {
+        self.undropped.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Grants held for an envelope: (content key, room it was granted in, grantee keys).

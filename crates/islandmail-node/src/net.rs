@@ -702,10 +702,12 @@ struct Kept {
 }
 
 /// A day that was compared id by id. It can differ for good: the peer holds mail this node refuses, or mail it does not
-/// list. While both hashes stay as they were, only the ids in `left`, which this node lacks, can still be wanted.
+/// list. While both hashes and `Store::undropped` stay as they were, only the ids in `left`, which this node lacks, can
+/// still be wanted.
 struct Compared {
     theirs: String,
     mine: Option<String>,
+    undropped: u64,
     left: Vec<String>,
     at: std::time::Instant,
 }
@@ -822,7 +824,7 @@ impl Ctx {
         // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff: old
         // mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good
         // (`Compared`).
-        let (n2, peer_key) = (node.clone(), *peer.as_bytes());
+        let (n2, peer_key, undropped) = (node.clone(), *peer.as_bytes(), node.store.undropped());
         let mine = tokio::task::spawn_blocking(move || {
             n2.store.served_day_hashes(&crate::store::Served { cutoff_ms: 0, ..n2.served_for(&peer_key) })
         }).await??;
@@ -838,7 +840,8 @@ impl Ctx {
                 self.prove_day(&conn, &network, day, theirs.get(day)).await?;
             }
         }
-        kept.compared.retain(|d, c| theirs.get(d) == Some(&c.theirs) && mine.get(d) == c.mine.as_ref() && c.at.elapsed() < COMPARED_FOR);
+        kept.compared.retain(|d, c| theirs.get(d) == Some(&c.theirs) && mine.get(d) == c.mine.as_ref()
+                                    && c.undropped == undropped && c.at.elapsed() < COMPARED_FOR);
         let mut added = 0;
         let source = format!("sync from {}", peer.fmt_short());
         // Agents read mail in the order it was stored, and ids, the order it is fetched in, are random.
@@ -901,7 +904,7 @@ impl Ctx {
                 let kept_ids: usize = kept.compared.values().map(|c| c.left.len().max(1)).sum();
                 if known.is_none() && kept_ids + left.len().max(1) <= COMPARED_IDS {
                     let (theirs, mine) = (theirs[&day].clone(), mine.get(&day).cloned());
-                    kept.compared.insert(day, Compared { theirs, mine, left, at: std::time::Instant::now() });
+                    kept.compared.insert(day, Compared { theirs, mine, undropped, left, at: std::time::Instant::now() });
                 }
             }
             Ok(())
@@ -1856,7 +1859,8 @@ mod tests {
     }
 
     /// An invited (scoped) node holds only part of the mail here. Its ids for a day are fetched when that part differs,
-    /// not at every sync because of the rest. That holds for old mail too, which relay_days keeps us from serving.
+    /// not at every sync because of the rest. That holds for old mail too, which relay_days keeps us from serving. Mail
+    /// dropped here comes again with the next sync after a key grant names it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_scoped_peers_ids_are_fetched_once() -> Result<()> {
         use crate::node::tests::envelope_dated;
@@ -1900,8 +1904,10 @@ mod tests {
         for ms in [old, recent] {
             na.ingest(post(&na, &dana, "dana", &certs[0], ms))?.context("dana's mail at a")?;
         }
-        let (c_old, c_recent) = (post(&nc, &cara, "cara", &certs[1], old), post(&nc, &cara, "cara", &certs[1], recent));
+        let [c_old, c_dropped, c_recent] = [old, now - 5 * day, recent].map(|ms| post(&nc, &cara, "cara", &certs[1], ms));
         nc.ingest(c_old.clone())?.context("old mail at c")?;
+        nc.ingest(c_dropped.clone())?.context("mail at c that a dropped")?;
+        na.store.conn().execute("INSERT INTO pruned (env_id, day) VALUES (?1, ?2)", [c_dropped.id.as_str(), c_dropped.day()])?;
         nc.ingest(c_recent.clone())?.context("recent mail at c")?;
         na.ingest(c_old.clone())?.context("old mail at a")?;
         na.store.conn().execute("UPDATE messages SET received = ?1 WHERE env_id = ?2", rusqlite::params![old, c_old.id])?;
@@ -1921,7 +1927,9 @@ mod tests {
             }
         }
         assert!(na.store.has(&c_recent.id)?, "a has c's recent mail");
-        assert_eq!(syncs[..3], [vec![c_recent.day().to_string()], vec![], vec![]], "days whose ids each sync asked for");
+        assert_eq!(syncs[..3], [vec![c_recent.day().to_string(), c_dropped.day().to_string()], vec![], vec![]], "days whose ids each sync asked for");
+        na.store.put_grant(&c_dropped.id, &["k".into()], "ck", "g", "t")?;
+        until("the dropped mail came", || na.store.has(&c_dropped.id).unwrap()).await;
         for (_, net) in nodes {
             net.shutdown().await?;
         }
