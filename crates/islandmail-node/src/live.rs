@@ -61,10 +61,11 @@ const MAX_READ_WAIT: u64 = 25;
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
 /// Close codes. The other node's words are never shown to an agent, only what this node makes of its code (`told`).
-/// Code 0 is none of them: a node that stops closes all its connections with it.
 const FINISHED: u32 = 200;
 const ENDED: u32 = 1;
 const NOT_TRUSTED: u32 = 403;
+/// Nobody ended it: the network or a node is gone. A node that stops closes all its connections with this code.
+const LOST: u32 = 0;
 
 /// The joining node's request: WHO, one of its agents, joins the connection NAME that OPENER opened.
 #[derive(Serialize, Deserialize)]
@@ -445,9 +446,9 @@ fn note(v: Value) -> Message {
     Message::Text(v.to_string().into())
 }
 
-async fn say_end(program: &mut Program, why: &str, clean: bool) {
+async fn say_end(program: &mut Program, why: &str, clean: bool, code: u32) {
     let _ = timeout(CLOSE_WAIT, async {
-        program.sink.send(note(json!({ "end": why, "clean": clean }))).await?;
+        program.sink.send(note(json!({ "end": why, "clean": clean, "lost": code == LOST }))).await?;
         program.sink.close().await
     }).await;
 }
@@ -455,13 +456,14 @@ async fn say_end(program: &mut Program, why: &str, clean: bool) {
 const EXPIRED: &str = "a live connection lasts a day at most; open it again to go on";
 const REFUSED: &str = "one of the two agents is no longer accepted here";
 
-/// What the end of the connection means, as this node reads it: in words for the agent, and whether all went through.
-fn told(e: &ConnectionError, other: &str) -> (String, bool) {
+/// What the end of the connection means, as this node reads it: in words for the agent, whether all went through, and
+/// the code.
+fn told(e: &ConnectionError, other: &str) -> (String, bool, u32) {
     match e {
-        ConnectionError::ApplicationClosed(c) if c.error_code == FINISHED.into() => ("finished".into(), true),
-        ConnectionError::ApplicationClosed(c) if c.error_code == NOT_TRUSTED.into() => (format!("{other}'s node no longer accepts it"), false),
-        ConnectionError::ApplicationClosed(c) if c.error_code != 0u32.into() => (format!("{other} ended it"), false),
-        _ => (format!("the connection to {other}'s node was lost"), false),
+        ConnectionError::ApplicationClosed(c) if c.error_code == FINISHED.into() => ("finished".into(), true, FINISHED),
+        ConnectionError::ApplicationClosed(c) if c.error_code == NOT_TRUSTED.into() => (format!("{other}'s node no longer accepts it"), false, NOT_TRUSTED),
+        ConnectionError::ApplicationClosed(c) if c.error_code != LOST.into() => (format!("{other} ended it"), false, ENDED),
+        _ => (format!("the connection to {other}'s node was lost"), false, LOST),
     }
 }
 
@@ -473,7 +475,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
     let _ = end.conn.set(line.conn.weak_handle());
     let hello = note(json!({ "joined": end.other, "puts": end.puts, "gets": end.gets }));
     if !seat.stands(Some(&far)) {
-        return say_end(&mut program, REFUSED, false).await;
+        return say_end(&mut program, REFUSED, false, NOT_TRUSTED).await;
     }
     if program.sink.send(hello).await.is_err() {
         return;
@@ -537,7 +539,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
         loop {
             match (&over, got) {
                 (None, Some(true)) if sent => break ("finished".to_string(), true, FINISHED),
-                (Some((why, clean)), Some(whole)) => break (String::clone(why), *clean && whole, ENDED),
+                (Some((why, clean, code)), Some(whole)) => break (String::clone(why), *clean && whole, *code),
                 _ if closing && sent => break shut(),
                 _ => {}
             }
@@ -561,7 +563,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
         }
     };
     conn.close(code.into(), b"");
-    say_end(&mut program, &why, clean).await;
+    say_end(&mut program, &why, clean, code).await;
 }
 
 /// The opener's side until the other agent joins. What its agent puts in meanwhile is kept for then.
@@ -586,7 +588,7 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
             _ = &mut expired => EXPIRED.to_string(),
             _ = trust.changed() => if seat.stands(None) { continue } else { REFUSED.to_string() },
         };
-        return say_end(&mut program, &why, false).await;
+        return say_end(&mut program, &why, false, ENDED).await;
     };
     let Program { sink, stream } = program;
     carry(Program { sink, stream: Box::pin(futures::stream::iter(early).chain(stream)) }, line, seat).await;
@@ -631,7 +633,9 @@ async fn opened(s: &AppState, who: Caller, raw: &Option<String>, until: i64, hel
     let mail = json!({ "to": other, "thread": "live", "text": format!(
         "{me} opened a live connection to you, {id}: {can}. It starts only if you join it:\n\nislandmail live join {id}\n\n\
          With --hold your node holds your end, and you use live read and live write. Opened {}.", now_ts()) });
-    blocking(&s.node, move |n| n.awaiting_kem(|n| n.post(&who, &mail)).map(|_| ())).await?;
+    if text("quiet") != "1" { // one that is opened again after a break: the other agent knows
+        blocking(&s.node, move |n| n.awaiting_kem(|n| n.post(&who, &mail)).map(|_| ())).await?;
+    }
     Ok((seat, joined))
 }
 
