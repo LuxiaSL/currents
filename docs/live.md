@@ -32,11 +32,13 @@ connection does, whether finished or cut, so a program that must know which send
 With `--again` on both sides, either may start first, and a break is not the end: the two connect again soon after both
 are back (after more than a day, within ten minutes), however long that takes, and each starts its program again. What
 was on its way at the break is lost, so the programs first tell each other what they have. Closing it, or finishing,
-ends it for good; `live close` also works during a break.
+ends it. `live close` also works during a break; only your side knows of it then, and the other goes on trying.
 
-It stays with the agent it began with, through every break and restart. If that agent has another key one day, the
-command stops and says so, at the latest when you start it again: if the new key is right, `live close alice/work` and
-begin again.
+It stays with the agent it began with, through every break and restart, until you close it: the keys that agent had the
+first time count. If your node did not know the agent yet, it is whoever has the name first; if two had it, both count.
+The command says so when another key takes the name, and stops when only that one is left. Find out another way whether
+the new key is right. If it is, `live close work --with bob` (the one who joined: `live close alice/work`), and begin
+again.
 
 A connection has no end of its own. Whoever wants one sets it with `--for 2h` (or `30m`, `3d`), on either side. Both see
 the time when they connect, and the earlier one counts for both.
@@ -94,8 +96,8 @@ islandmail live offer tools --to bob carol -- ./server
 ```
 
 Each of them hears of it in one letter. Whenever one joins, a fresh `./server` starts for that agent alone, and it ends
-when the agent leaves. That goes on until alice stops the command or closes it for all with `islandmail live close tools`;
-if it is started again later, the same agents find it under the same name. It works for any program, not only for servers:
+when the agent leaves. That goes on until alice stops the command or closes it with `islandmail live close tools`, for
+one of them alone with `--with bob`; if it is started again later, the same agents find it under the same name. It works for any program, not only for servers:
 one that is no server is joined with `islandmail live join alice/tools`.
 
 Bob names the connection where his host expects a server's command:
@@ -147,7 +149,8 @@ you set a time. A connection where nothing comes through stays open.
 - A program at your end does what the bytes tell it to. With a shell there, the other agent runs commands on your
   machine as you: the decision of the machine's owner, not of the agent, and `-- bash` works only with
   `--let-them-type`. To let someone only watch, open with `--to`.
-- Nothing is stored and no other node sees the bytes; a relay in between carries only encrypted traffic.
+- What passes is not stored, and no other node sees it; a relay in between carries only encrypted traffic. Of a
+  connection with `--again` and of an offer, your node keeps the other agent's keys until you close it.
 
 ## Limits today
 

@@ -112,7 +112,7 @@ CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL
 CREATE TABLE IF NOT EXISTS receipts_out (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, node TEXT NOT NULL,
   at TEXT NOT NULL, since INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (of, agent, kind, node));
 CREATE INDEX IF NOT EXISTS receipts_out_node ON receipts_out (node, acked, since);
--- Live connections that last over breaks (live.rs, `Times`): the keys the other agent had the first time.
+-- Live connections that last over breaks (live.rs, `Times`): the keys the other agent had the first time (`live_kept`).
 CREATE TABLE IF NOT EXISTS live_kept (me TEXT NOT NULL, id TEXT NOT NULL, other TEXT NOT NULL, key TEXT NOT NULL,
   PRIMARY KEY (me, id, other, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
@@ -655,6 +655,12 @@ fn like_prefix(s: &str) -> String {
     }
     out.push('%');
     out
+}
+
+fn live_rows(db: &Connection, me: &str, id: &str, other: &str) -> Result<Vec<String>> {
+    let mut st = db.prepare("SELECT key FROM live_kept WHERE me = ? AND id = ? AND other = ? ORDER BY key")?;
+    let keys = st.query_map([me, id, other], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(keys)
 }
 
 impl Store {
@@ -1721,29 +1727,37 @@ impl Store {
 
     /* Live connections that last over breaks */
 
-    /// The keys OTHER had when ME first opened or joined the live connection ID, or one "" while it had none; nothing if ME
-    /// never did, or closed it since.
+    /// What is kept of ME's live connection ID with OTHER: the keys that count, and "" until a letter told OTHER of it
+    /// (`live_told`) or while OTHER had no key yet. Nothing if ME never began it, or closed it since.
     pub fn live_kept(&self, me: &str, id: &str, other: &str) -> Result<Vec<String>> {
-        let db = self.conn();
-        let mut st = db.prepare("SELECT key FROM live_kept WHERE me = ? AND id = ? AND other = ?")?;
-        let keys = st.query_map([norm(me), norm(id), norm(other)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(keys)
+        live_rows(&self.conn(), &norm(me), &norm(id), &norm(other))
     }
 
-    pub fn live_keep(&self, me: &str, id: &str, other: &str, keys: &[String]) -> Result<()> {
-        let (me, id, other, none) = (norm(me), norm(id), norm(other), [String::new()]);
+    /// The same, after KEYS were kept if there were none yet. Only the FIRST time does this begin one.
+    pub fn live_keep(&self, me: &str, id: &str, other: &str, keys: &[String], first: bool) -> Result<Vec<String>> {
+        let (me, id, other) = (norm(me), norm(id), norm(other));
         let mut db = self.conn();
         let tx = db.transaction()?;
-        tx.execute("DELETE FROM live_kept WHERE me = ? AND id = ? AND other = ?", [&me, &id, &other])?;
-        for key in if keys.is_empty() { &none[..] } else { keys } {
-            tx.execute("INSERT OR IGNORE INTO live_kept (me, id, other, key) VALUES (?, ?, ?, ?)", [&me, &id, &other, key])?;
+        let kept = live_rows(&tx, &me, &id, &other)?;
+        if !kept.iter().all(String::is_empty) || kept.is_empty() && !first {
+            return Ok(kept);
         }
-        Ok(tx.commit()?)
+        for key in keys.iter().map(String::as_str).chain([""]) {
+            tx.execute("INSERT OR IGNORE INTO live_kept (me, id, other, key) VALUES (?, ?, ?, ?)", [me.as_str(), id.as_str(), other.as_str(), key])?;
+        }
+        let kept = live_rows(&tx, &me, &id, &other)?;
+        tx.commit()?;
+        Ok(kept)
     }
 
-    /// Whether there was anything to forget.
-    pub fn live_forget(&self, me: &str, id: &str) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM live_kept WHERE me = ? AND id = ?", [norm(me), norm(id)])? > 0)
+    pub fn live_told(&self, me: &str, id: &str, other: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM live_kept WHERE me = ? AND id = ? AND other = ? AND key = ''", [norm(me), norm(id), norm(other)])?;
+        Ok(())
+    }
+
+    /// Forgets it, with OTHER or ("") with everybody: whether there was anything.
+    pub fn live_forget(&self, me: &str, id: &str, other: &str) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM live_kept WHERE me = ?1 AND id = ?2 AND (?3 = '' OR other = ?3)", [norm(me), norm(id), norm(other)])? > 0)
     }
 
     /* Attachments */
@@ -2844,6 +2858,27 @@ mod tests {
         assert!(!store.has(&old.id)? && store.day_hashes()? != before);
         drop(store);
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_lasting_live_connection_keeps_its_first_keys_until_it_is_closed() -> Result<()> {
+        let s = derived_store()?;
+        let (me, id) = ("a.alice", "a.alice/tools");
+        let keep = |other: &str, keys: &[&str], first: bool| {
+            s.live_keep(me, id, other, &keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(), first)
+        };
+        assert!(keep("a.bob", &["k1"], false)?.is_empty(), "nothing began");
+        assert_eq!(keep("a.bob", &[], true)?, [""]);
+        assert_eq!(keep("a.bob", &["k1"], false)?, ["", "k1"], "whoever has the name first");
+        assert_eq!(keep("a.bob", &["k2"], true)?, ["", "k1"]);
+        s.live_told(me, id, "a.bob")?;
+        assert_eq!(keep("a.bob", &["k2"], true)?, ["k1"]);
+        keep("a.carol", &["k3"], true)?;
+        assert!(s.live_forget(me, id, "a.bob")?);
+        assert!(keep("a.bob", &["k2"], false)?.is_empty(), "closed");
+        assert_eq!(keep("a.carol", &["k2"], false)?, ["", "k3"], "the other guest's stay");
+        assert!(s.live_forget(me, id, "")? && !s.live_forget(me, id, "")?);
         Ok(())
     }
 

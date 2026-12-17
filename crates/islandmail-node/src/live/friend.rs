@@ -21,7 +21,7 @@ use islandmail_core::now_ts;
 use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
 
-use super::{carry, joining, of, socket_only, valid_name, Program, Times, Upgrade, CLOSED};
+use super::{carry, joining, of, socket_only, valid_name, Program, Times, Upgrade, CLOSED, OTHER_KEY};
 use crate::api::AppState;
 use crate::mcpl::{Host, EXPIRED};
 use crate::node::{ApiError, Caller, Node};
@@ -96,7 +96,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, id: String, replac
                     between.joined();
                 }
                 Err(e) => {
-                    (between.why, between.closed) = (e.message, e.status == CLOSED);
+                    (between.why, between.status) = (e.message, e.status);
                     // The longer it has been away, the less often it is asked.
                     let wait = (away.elapsed() / 10).clamp(Duration::from_secs(1), Duration::from_secs(30));
                     next = Some(join(&node, &who, &id, Times::Again, wait));
@@ -166,10 +166,9 @@ struct Between {
     host: Host,
     protocol: Value,
     session: Session,
-    /// Why it is not there, for the agent, and whether its own agent closed it: then it stays so until the host starts
-    /// this again.
+    /// Why it is not there, for the agent, and the status of the last try.
     why: String,
-    closed: bool,
+    status: u16,
     /// The number of the last question this node asked or push it handed on.
     count: u64,
     /// The host's questions that the server has not answered, by their id. One for the tools says whether it asks for a further page.
@@ -206,7 +205,7 @@ impl Between {
     fn new(id: &str) -> Between {
         let from = id.split('/').next().unwrap_or_default().to_string();
         Between {
-            why: format!("{from} is not there yet"), closed: false, id: id.into(), from, host: Host::default(), protocol: json!("2025-06-18"), session: Session::Away,
+            why: format!("{from} is not there yet"), status: 0, id: id.into(), from, host: Host::default(), protocol: json!("2025-06-18"), session: Session::Away,
             count: 0, asked: HashMap::new(), waiting: Vec::new(), tools: None, pushes: HashMap::new(), to_host: Vec::new(), to_server: Vec::new(),
         }
     }
@@ -237,6 +236,7 @@ impl Between {
     fn joined(&mut self) {
         let params = json!({ "protocolVersion": self.protocol, "clientInfo": { "name": "islandmail", "version": VERSION },
                              "capabilities": { "experimental": { "mcpl": { "version": "0.5", "pushEvents": true, "featureSets": true } } } });
+        self.status = 0;
         self.greet("initialize", params, false);
     }
 
@@ -286,7 +286,11 @@ impl Between {
     }
 
     fn not_there(&self, more: &str) -> Value {
-        let then = if self.closed { "It stays closed until your host starts this server again.".into() } else { format!("It connects again by itself once {} is there.", self.from) };
+        let then = match self.status {
+            CLOSED => "It stays closed until your host starts this server again.".to_string(),
+            OTHER_KEY => format!("By itself it connects only with the {} it began with.", self.from),
+            _ => format!("It connects again by itself once {} is there.", self.from),
+        };
         let text = format!("{} is not connected now: {}.{more} {then}", self.id, self.why);
         json!({ "content": [{ "type": "text", "text": text }], "isError": true })
     }
@@ -573,5 +577,9 @@ mod tests {
         assert_eq!(b.to_server[0]["method"], "initialize");
         greeted(&mut b);
         assert_eq!(b.to_host.last().unwrap()["method"], "notifications/tools/list_changed");
+        b.lost("it ended".into());
+        b.status = OTHER_KEY;
+        b.from_host(&json!({ "id": 4, "method": "tools/call", "params": { "name": "look" } }));
+        assert!(b.to_host.last().unwrap().to_string().contains("only with the alice it began with"), "{:?}", b.to_host);
     }
 }

@@ -21,6 +21,7 @@ pub fn list(me: &str) -> Vec<Value> {
         json!({ "name": name, "description": about, "inputSchema": { "type": "object", "properties": properties, "required": required } })
     };
     let id = json!({ "type": "string", "description": "OPENER/NAME, e.g. alice/plan" });
+    let with = json!({ "type": "string", "description": "The other agent, where programs of yours serve several under this name" });
     let lasts = json!({ "type": "string", "description": FOR });
     let (wake, wake_text) = (json!({ "type": "string", "enum": ["quiet", "new"], "description": WAKE }), json!({ "type": "string", "description": WAKE_TEXT }));
     vec![
@@ -48,11 +49,11 @@ pub fn list(me: &str) -> Vec<Value> {
             json!({ "id": id, "latest": { "type": "boolean", "description": "Only the end of it; the rest counts as read" },
                     "before": { "type": "integer", "description": "Page back: what came before this position" },
                     "sent": { "type": "boolean", "description": "Where a program of yours holds the end: what it sends, instead of what arrives" },
-                    "with": { "type": "string", "description": "The other agent, where programs of yours serve several under this name" } }), json!(["id"])),
+                    "with": with }), json!(["id"])),
         tool("live_wake", "Tune in to a live connection or out again, whenever you like: the stream itself goes on the same. Tuning in begins with the latest of what you have not read.",
             json!({ "id": id, "wake": wake, "wake_text": wake_text,
                     "pace": { "type": "integer", "description": "At most once in this many seconds; 0: the usual pace, which slows down in a long exchange" } }), json!(["id"])),
-        tool("live_close", "End a live connection, after what you wrote is delivered; or let go of one that has ended.", json!({ "id": id }), json!(["id"])),
+        tool("live_close", "End a live connection, after what you wrote is delivered; or let go of one that has ended.", json!({ "id": id, "with": with }), json!(["id"])),
     ]
 }
 
@@ -125,8 +126,8 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
             Ok(hears(end, &w) + &w.pace.map_or(String::new(), |p| format!(" At most once in {p} s.")))
         }),
         "live_close" => {
-            let id = text("id");
-            Some(Call::Later(Box::pin(async move { Ok(format!("Closed {}.", shut(&node, &who, &id).await?)) })))
+            let (id, with) = (text("id"), text("with"));
+            Some(Call::Later(Box::pin(async move { Ok(format!("Closed {}.", shut(&node, &who, &id, &with).await?)) })))
         }
         _ => None,
     }

@@ -485,6 +485,10 @@ def main():
             lambda: sum("bob: alice/tool is open" in s for s in list(x.said)) == 3, timeout=20)[0], "%s %s" % (y.said, x.said))
         mails = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("islandmail mcpl alice/tool")
         check("one letter tells of it", mails == 1, str(mails))
+        out = net.client("a", "live", "close", "tool", "--with", "bob")[1]
+        gone, y = says(x, "bob: you closed")[0], live("b", "bob", "join", "alice/tool")
+        check("closed for one of them, it goes on for the other", gone and ended(y) == 1 and says_back(z)[0] == "carol" and x.poll() is None,
+              "%s %s %s" % (out, x.said, y.said))
         out = net.client("a", "live", "close", "tool")[1]
         check("alice closes it for all", ended(x, 40) == 0 and ended(z) == 1, "%s %s %s" % (out, x.said, z.said))
         z = live("b", "carol", "join", "alice/tool")

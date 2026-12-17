@@ -35,7 +35,7 @@ use islandmail_core::keys::{fmt_key, parse_key, PublicKey};
 use islandmail_core::sigs::agent_sign;
 #[cfg(not(test))]
 use islandmail_core::now_millis as clock;
-use islandmail_core::{b64u, b64u_decode, now_ts, random_bytes, ts_from_millis};
+use islandmail_core::{b64u, b64u_decode, now_ts, random_bytes, ts_from_millis, Agent};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -197,6 +197,8 @@ pub struct End {
     /// The keys that count for the other agent: those it had when this end was made or, over breaks, the first time
     /// (`counting`). A key certified for its name later does not.
     keys: Vec<PublicKey>,
+    /// Whether it goes on after a break (`Times`).
+    lasts: bool,
     puts: bool,
     gets: bool,
     since: i64,
@@ -376,6 +378,16 @@ impl Seat {
         agents.iter().any(|a| same(&a.name, &self.end.who.name) && a.sub == self.end.who.sub
                               && fmt_key(&a.key) == self.end.who.key && (a.pinned || a.homes.contains(&me)))
             && other.is_none_or(|o| agents.iter().any(|a| same(&a.name, &self.end.other) && a.key == o.key && (a.homes.contains(&o.node) || a.pinned && o.node == me)))
+    }
+
+    fn doubt(&self) -> Result<Option<String>, String> {
+        let e = &self.end;
+        doubt(&self.node, &e.who, &e.id(), &e.other, &e.keys, e.lasts)
+    }
+
+    /// Why it ends when the two no longer stand.
+    fn refused(&self) -> String {
+        self.doubt().err().unwrap_or_else(|| REFUSED.to_string())
     }
 }
 
@@ -715,7 +727,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
     let _ = end.conn.set(match &line.conn { Conn::Quic(c) => Some(c.weak_handle()), Conn::Near(..) => None });
     let hello = note(json!({ "joined": end.other, "puts": end.puts, "gets": end.gets, "until": end.until() }));
     if !seat.stands(Some(&far)) {
-        return say_end(&mut program, REFUSED, NOT_TRUSTED).await;
+        return say_end(&mut program, &seat.refused(), NOT_TRUSTED).await;
     }
     if program.sink.send(hello).await.is_err() {
         return;
@@ -802,7 +814,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                 _ = &mut flushed, if closing => break shut(),
                 _ = &mut expired => break (TIME_UP.to_string(), OVERDUE),
                 _ = trust.changed() => if !seat.stands(Some(&far)) {
-                    break (REFUSED.to_string(), NOT_TRUSTED);
+                    break (seat.refused(), NOT_TRUSTED);
                 },
             }
         }
@@ -819,7 +831,8 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
     }
     let (expired, alone) = (at(seat.end.until.load(Relaxed)), at(seat.end.since + UNJOINED_MS));
     tokio::pin!(expired, alone);
-    let (mut early, mut bytes) = (Vec::new(), 0);
+    let (mut early, mut bytes, mut told) = (Vec::new(), 0, None);
+    trust.mark_changed(); // the first look is at once
     let line = loop {
         let (why, code) = tokio::select! {
             l = &mut joined => match l { Ok(l) => break l, Err(_) => ("the join was cut short".to_string(), ENDED) },
@@ -832,7 +845,17 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
             _ = seat.end.stop.notified() => (format!("{} closed it before {} joined", seat.end.who.name, seat.end.other), ENDED),
             _ = &mut expired => (TIME_UP.to_string(), OVERDUE),
             _ = &mut alone => (format!("{} did not join within a day", seat.end.other), UNJOINED),
-            _ = trust.changed() => if seat.stands(None) { continue } else { (REFUSED.to_string(), NOT_TRUSTED) },
+            _ = trust.changed() => match seat.doubt() {
+                _ if !seat.stands(None) => (REFUSED.to_string(), NOT_TRUSTED),
+                Err(why) => (why, NOT_TRUSTED), // who may join has no key any more
+                Ok(news) => {
+                    if let Some(text) = news.as_ref().filter(|_| news != told) {
+                        if program.sink.send(note(json!({ "news": text }))).await.is_err() { return }
+                    }
+                    told = news;
+                    continue
+                }
+            },
         };
         return say_end(&mut program, &why, code).await;
     };
@@ -890,34 +913,57 @@ impl Times {
 }
 
 /// The answers after which a program does not try again: this side closed it, or the other agent has another key.
-pub const CLOSED: u16 = 410;
+const CLOSED: u16 = 410;
 const OTHER_KEY: u16 = 412;
 
-/// The keys that count for OTHER in WHO's connection ID, and whether they are from an earlier time.
+/// The keys that count for OTHER in WHO's connection ID, and whether no letter told it of the connection yet.
 async fn counting(node: &Arc<Node>, who: &Caller, id: &str, other: &str, times: Times) -> Result<(Vec<PublicKey>, bool), ApiError> {
     let now: Vec<PublicKey> = node.agents().into_iter().filter(|a| same(&a.name, other)).map(|a| a.key).collect();
-    let (me, id, name, has) = (who.name.clone(), id.to_string(), other.to_string(), now.clone());
-    let keys = if times == Times::Once { (now.clone(), false) } else {
-        blocking(node, move |n| {
-            let kept = n.store.live_kept(&me, &id, &name)?;
-            if kept.is_empty() && times == Times::Again {
-                return Err(ApiError::new(CLOSED, format!("you closed {id}")));
-            }
-            let kept = kept.iter().filter(|k| !k.is_empty()).map(|k| parse_key(k)).collect::<Result<Vec<_>>>()?;
-            if kept.is_empty() {
-                n.store.live_keep(&me, &id, &name, &has.iter().map(fmt_key).collect::<Vec<_>>())?;
-                return Ok((has, false));
-            }
-            if !has.is_empty() && !has.iter().any(|k| kept.contains(k)) {
-                return Err(ApiError::new(OTHER_KEY, format!("{name} has another key than when {id} began; if that is right, `live close {id}` and begin again")));
-            }
-            Ok((kept, true))
-        }).await?
+    let (keys, owed) = if times == Times::Once { (now.clone(), true) } else {
+        let (me, of, name, has) = (who.name.clone(), id.to_string(), other.to_string(), now.iter().map(fmt_key).collect::<Vec<_>>());
+        let kept = blocking(node, move |n| Ok(n.store.live_keep(&me, &of, &name, &has, times == Times::First)?)).await?;
+        if kept.is_empty() { return Err(closed(id)) }
+        (kept.iter().filter(|k| !k.is_empty()).map(|k| parse_key(k)).collect::<Result<Vec<_>>>()?, kept.iter().any(|k| k.is_empty()))
     };
     if now.is_empty() {
         return Err(ApiError::new(404, format!("this node knows no agent {other}")));
     }
-    Ok(keys)
+    if let Err(why) = doubt(node, who, id, other, &keys, times != Times::Once) { return Err(ApiError::new(OTHER_KEY, why)) }
+    Ok((keys, owed))
+}
+
+fn closed(id: &str) -> ApiError {
+    ApiError::new(CLOSED, format!("you closed {id}, or this node was updated since it began; begin it again if you still want it"))
+}
+
+/// Whether it is still kept, now that its end is in the list: a `live close` just before that found no end to stop.
+async fn still_kept(node: &Arc<Node>, who: &Caller, id: &str, other: &str, times: Times) -> Result<(), ApiError> {
+    if times == Times::Once { return Ok(()) }
+    let (me, of, name) = (who.name.clone(), id.to_string(), other.to_string());
+    let kept = blocking(node, move |n| Ok(n.store.live_kept(&me, &of, &name)?)).await?;
+    if kept.is_empty() { Err(closed(id)) } else { Ok(()) }
+}
+
+/// What WHO has to know of the name OTHER in its connection ID, where KEYS count: that more than one key has it, or (Err)
+/// that only others than these have it now. LASTS: it goes on after a break, until it is closed.
+fn doubt(node: &Node, who: &Caller, id: &str, other: &str, keys: &[PublicKey], lasts: bool) -> Result<Option<String>, String> {
+    let (counted, new): (Vec<Agent>, Vec<Agent>) = node.agents().into_iter().filter(|a| same(&a.name, other)).partition(|a| keys.contains(&a.key));
+    let list = node.members.read().unwrap().clone();
+    let by = |agents: &[Agent]| {
+        let mut homes: Vec<String> = agents.iter().flat_map(|a| &a.homes).map(|h| list.node_by_key(h).map_or_else(|| fmt_key(h), |n| n.name.clone())).collect();
+        homes.sort();
+        homes.dedup();
+        if homes.is_empty() { "this node's trust file".to_string() } else { homes.join(", ") }
+    };
+    let with = if id.split('/').next().is_some_and(|opener| same(opener, &who.name)) { format!(" --with {other}") } else { String::new() };
+    let again = if lasts { format!("`islandmail live close {id}{with}`, then begin again") } else { "begin again".to_string() };
+    let ask = format!("Ask your owner, or {other} another way,");
+    match (counted.len(), new.len()) {
+        (0, 0) | (1, 0) => Ok(None),
+        (n, 0) => Ok(Some(format!("{n} agents have the name {other}, vouched for by {}: in {id} each of them counts", by(&counted)))),
+        (0, _) => Err(format!("{other} has another key than when {id} began, vouched for by {}. {ask} whether that is right; if it is, {again}", by(&new))),
+        _ => Ok(Some(format!("another key has the name {other} too, vouched for by {}. In {id} only the one it began with counts. {ask} which is right; if it is the new one, {again}", by(&new)))),
+    }
 }
 
 /// What an agent opens: NAME to AGENT, which hears of it by mail unless QUIET (it is opened again after a break).
@@ -953,14 +999,15 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
     if same(&other, &who.name) {
         return Err(ApiError::new(400, "a live connection needs another agent"));
     }
-    let (keys, before) = counting(node, &who, &format!("{}/{name}", norm(&who.name)), &other, times).await?;
+    let (keys, owed) = counting(node, &who, &format!("{}/{name}", norm(&who.name)), &other, times).await?;
     let (slot, joined) = oneshot::channel();
     let (me, holds) = (who.name.clone(), held.is_some());
     let seat = Seat::take(node, End {
-        who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, puts, gets, since: clock(), joined: false.into(),
+        who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, lasts: times != Times::Once, puts, gets, since: clock(), joined: false.into(),
         sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: until.into(), held, conn: OnceLock::new(),
     }, holds)?;
     let id = seat.end.id();
+    still_kept(node, &who, &id, &other, times).await?;
     let (can, plug) = match (puts, gets) {
         (true, true) => (format!("you can read what {me} sends, and what you send reaches {me}"), "Add -- PROGRAM for one that reads what arrives and writes what is sent."),
         (true, false) => (format!("you can read what {me} sends; you cannot send"), "What arrives comes out of it: add > FILE or | PROGRAM."),
@@ -977,8 +1024,13 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
          {plug} To talk yourself, join with the tool live_join, or add --hold and use live read and live write. Opened {}.", seat.end.ends_at(), now_ts())
     };
     let mail = json!({ "to": other, "thread": "live", "text": text });
-    if !quiet && !(offer && before) {
-        blocking(node, move |n| n.awaiting_kem(|n| n.post(&who, &mail)).map(|_| ())).await?;
+    let tell = if offer { owed } else { !quiet }; // of an offer it hears once, however often that is started
+    if tell {
+        blocking(node, move |n| {
+            n.awaiting_kem(|n| n.post(&who, &mail))?;
+            if offer { n.store.live_told(&who.name, &id, &other)? }
+            Ok(())
+        }).await?;
     }
     Ok((seat, joined))
 }
@@ -990,14 +1042,18 @@ async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, times: Tim
     let (keys, _) = counting(node, &who, &format!("{opener}/{name}"), &opener, times).await?;
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
-        who: who.clone(), other: opener.clone(), keys, opener: opener.clone(), name: name.clone(), puts, gets, since: clock(),
+        who: who.clone(), other: opener.clone(), keys, lasts: times != Times::Once, opener: opener.clone(), name: name.clone(), puts, gets, since: clock(),
         joined: joined.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until: until.into(), held,
         conn: OnceLock::new(),
     };
     // Its place here comes first: a join this node could not keep would use up the opener's connection.
     let mut seat = Seat::take(node, end(false, vec![], false, false, None), held.is_some())?;
+    still_kept(node, &who, &seat.end.id(), &opener, times).await?;
     let (line, reads, writes) = tokio::select! {
-        joined = dial(node, &who, &opener, &name, &keys, until) => joined?,
+        joined = dial(node, &who, &opener, &name, &keys, until) => joined.map_err(|e| match doubt(node, &who, &seat.end.id(), &opener, &keys, times != Times::Once) {
+            Ok(Some(news)) => ApiError { message: format!("{}. {news}", e.message), ..e },
+            _ => e,
+        })?,
         _ = stop.notified() => return Err(ApiError::new(CLOSED, "you closed it before it was joined")),
     };
     seat.becomes(end(true, vec![line.far.key], writes, reads, held));
@@ -1141,18 +1197,22 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     json_resp(json!({ "connections": rows }), 200)
 }
 
-/// Ends WHO's connection ID now and for good: what was kept of it goes too, also during a break, when there is no end here.
-async fn shut(node: &Arc<Node>, who: &Caller, id: &str) -> Result<String, ApiError> {
-    let (id, me) = (full(who, id), who.name.clone());
-    let kept = blocking(node, { let id = id.clone(); move |n| Ok(n.store.live_forget(&me, &id)?) }).await?;
-    match named(node, who, &id) {
-        Ok(ends) => for end in ends {
-            if let Some(h) = &end.held { h.close(&end) }
-            end.stop.notify_one();
-        },
-        Err(e) => if !kept { return Err(e) }
+/// Ends WHO's connection ID now, with the agent WITH or ("") with everybody. What was kept of it goes too, also during a
+/// break, when there is no end here.
+async fn shut(node: &Arc<Node>, who: &Caller, id: &str, with: &str) -> Result<String, ApiError> {
+    let id = full(who, id);
+    let (me, of, other) = (who.name.clone(), id.clone(), with.to_string());
+    let kept = blocking(node, move |n| Ok(n.store.live_forget(&me, &of, &other)?)).await?;
+    let ends: Vec<_> = named(node, who, &id).unwrap_or_default().into_iter().filter(|e| with.is_empty() || same(&e.other, with)).collect();
+    let what = if with.is_empty() { id } else { format!("{id} with {with}") };
+    if ends.is_empty() && !kept {
+        return Err(ApiError::new(404, format!("you have no live connection {what}")));
     }
-    Ok(id)
+    for end in ends {
+        if let Some(h) = &end.held { h.close(&end) }
+        end.stop.notify_one();
+    }
+    Ok(what)
 }
 
 /// When the next announcement to WHO, an agent whose host is connected (mcpl.rs), is due.
@@ -1182,9 +1242,11 @@ impl End {
     }
 }
 
-/// POST /api/live/close?of=OPENER/NAME (or the NAME of one the caller opened): ends it now.
+/// POST /api/live/close?of=OPENER/NAME (or the NAME of one the caller opened): ends it now; &with=AGENT: an offer for that
+/// agent alone.
 pub async fn close(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
-    Ok(json_resp(json!({ "closed": shut(&s.node, &who, &of(&raw)).await? }), 200))
+    let p = params(&raw);
+    Ok(json_resp(json!({ "closed": shut(&s.node, &who, &of(&raw), p.get("with").map_or("", |v| v.trim())).await? }), 200))
 }
 
 #[cfg(test)]
@@ -1316,7 +1378,7 @@ mod tests {
         let (slot, _joined) = oneshot::channel();
         let seat = Seat::take(&node, End {
             who: Caller { key: "none".into(), name: "alice".into(), sub: "agent:alice".into(), exp_ms: i64::MAX }, opener: "alice".into(),
-            name: "x".into(), other: "bob".into(), keys: vec![Seed::generate().public()], puts: true, gets: true, since: 0,
+            name: "x".into(), other: "bob".into(), keys: vec![Seed::generate().public()], lasts: false, puts: true, gets: true, since: 0,
             joined: false.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX.into(), held: None,
             conn: OnceLock::new(),
         }, false).ok().context("a place")?;

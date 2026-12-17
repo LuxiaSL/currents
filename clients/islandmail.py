@@ -2974,10 +2974,10 @@ SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "powershell", "pwsh
 
 
 def cmd_live_offer(a):
-    # Every agent named has a connection NAME of its own, and a PROGRAM of its own whenever it joins, until one of the two
-    # is closed: `live close NAME`, or this.
+    # Every agent named has a connection NAME of its own, and a PROGRAM of its own whenever it joins, until `live close
+    # NAME`, for one of them with --with, or until this is stopped.
     live_program(a)
-    a.offer = threading.Event()  # set when it is over
+    a.offer, closed = True, []
 
     def serve(guest):
         b = argparse.Namespace(**vars(a))
@@ -2987,19 +2987,17 @@ def cmd_live_offer(a):
         except (Fail, OSError) as e:
             sys.stderr.write("%s%s\n" % (b.tag, e))
             if getattr(e, "status", 0) == 410:
-                a.offer.set()
+                closed.append(guest)
 
     guests = [threading.Thread(target=serve, args=(g.lstrip("@"),), daemon=True) for g in a.guests]
     try:
         for g in guests:
             g.start()
-        while any(g.is_alive() for g in guests) and not a.offer.wait(1):
-            pass
-        for g in guests:
-            g.join(25)
+        while any(g.is_alive() for g in guests):
+            time.sleep(1)
     except KeyboardInterrupt:
         os._exit(130)  # their programs see the end of their input
-    os._exit(0 if a.offer.is_set() else 1)
+    os._exit(0 if len(closed) == len(guests) else 1)
 
 
 def live_program(a):
@@ -3032,12 +3030,13 @@ def live_start(a, path):
 def live_rounds(a, path):
     # One connection; with --again another after each break, and in an offer after whatever ended the last. Returns the
     # exit code.
-    code, why, seen, since, told, times = 1, "lost", False, time.time(), None, 1  # 1: the first try, then 2
+    code, why, seen, since, told, times = 1, "lost", False, time.time(), set(), 1  # 1: the first try, then 2
     while True:
         try:
             code, why = live_pipe(a, path + "&again=%d" % (a.again and times) + ("&quiet=1" if seen else "")
                                   + ("&until=%d" % a.until if a.until else ""))
             seen, since = True, time.time()
+            told.clear()
         except (Fail, OSError) as e:
             # The other side, or this node, is not back; or, the first time, the other side is not there yet.
             # 410: closed during the break. 412: the other agent has another key now.
@@ -3045,9 +3044,9 @@ def live_rounds(a, path):
             if not a.again or status in (410, 412) or not seen and status not in (404, 502, 503):
                 raise
             why = "lost"
-            if not seen and str(e) != told:
-                told = str(e)
-                sys.stderr.write("%s%s; trying again until it is there\n" % (a.tag or "islandmail: ", told))
+            if str(e) not in told:
+                told.add(str(e))
+                sys.stderr.write("%s%s; trying again until it is there\n" % (a.tag or "islandmail: ", _one_line(e)))
         # After a break the other side may stay away for longer than an open connection waits.
         broken = why == "lost" or why == "not_joined" and hasattr(a, "ways")
         if a.offer:
@@ -3057,8 +3056,7 @@ def live_rounds(a, path):
         times = 2
         # The longer it has been away, the less often it is asked.
         away = time.time() - since
-        if (a.offer.wait if a.offer else time.sleep)(min(max(1, away / 10), 30 if away < 86400 else 600)):
-            return code
+        time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))
 
 
 def _live_time(ms):
@@ -3153,7 +3151,9 @@ def live_pipe(a, path):
                 continue
             m = json.loads(data)
             a.until = m.get("until") or a.until
-            if "open" in m:
+            if "news" in m:
+                say(_one_line(m["news"]))
+            elif "open" in m:
                 say("%s is open; waiting for %s to join%s" % (_one_line(m["open"]), _one_line(m["to"]), _live_ends(m)))
             elif "joined" in m:
                 ways = m["puts"], m["gets"]
@@ -3226,7 +3226,7 @@ def cmd_live(a):
 
 
 def cmd_live_close(a):
-    r = api(load_identity(a.as_), "POST", "/api/live/close?" + urllib.parse.urlencode({"of": a.id.lstrip("@")}))
+    r = api(load_identity(a.as_), "POST", "/api/live/close?" + urllib.parse.urlencode({"of": a.id.lstrip("@"), "with": a.with_.lstrip("@")}))
     print("closed %s" % _one_line(r["closed"]))
 
 
@@ -4075,7 +4075,8 @@ def main():
     p.add_argument("--sent", action="store_true", help="where your program holds the end: what it sends, instead of what arrives")
     p.add_argument("--with", dest="with_", default="", metavar="AGENT", help="with whom, where your programs serve several under this name")
     p.add_argument("--json", action="store_true")
-    command(lsub, "close", cmd_live_close, "id", help="end one of yours now, or an offer for all: OPENER/NAME, or the NAME you opened")
+    p = command(lsub, "close", cmd_live_close, "id", help="end one of yours now, or an offer for all: OPENER/NAME, or the NAME you opened")
+    p.add_argument("--with", dest="with_", default="", metavar="AGENT", help="an offer only for this agent")
     room = sub.add_parser("room", help="rooms: new, add, leave, remove, vouch, send, read, watch, info")
     rsub = room.add_subparsers(dest="room_cmd", required=True)
     p = command(rsub, "new", cmd_room_new, "name", help="a group chat: private room YOU/NAME with @members, in one line")
