@@ -217,11 +217,23 @@ async fn run(path: &Path) -> Result<()> {
     let cap = api::max_connections(open_files);
     let hosts = api::allowed_hosts(listen);
     tracing::info!("API: at most {cap} connections at once ({open_files} open files allowed); Host {}", hosts.join(", "));
-    api::serve(listener, api::guarded(api::router(state), hosts), cap, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
-    net.shutdown().await
+    api::serve(listener, api::guarded(api::router(state), hosts), cap, asked_to_stop()).await;
+    // The other nodes hear it at once, so that live connections wait for this one instead of for its silence. Whatever
+    // is still at work cannot hold this up: the store is whole at any moment.
+    let _ = tokio::time::timeout(STOP_WAIT, net.shutdown()).await;
+    std::process::exit(0)
+}
+
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ctrl-C, or what a service manager sends.
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// A config listen address ("localhost:PORT" or a socket address), which must be loopback.
