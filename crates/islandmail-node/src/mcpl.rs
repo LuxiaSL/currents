@@ -23,7 +23,7 @@ use crate::store::{Query, Row};
 /// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
 /// to `get` the message for all of it (`format_message`).
 const PUSH_TEXT: usize = 4_000;
-const EXPIRED: &str = "session expired or membership changed";
+pub const EXPIRED: &str = "session expired or membership changed";
 const MAX_WS_FRAME: usize = 1_000_000;
 const MAX_RPCS_PER_FRAME: usize = 20;
 const MAX_SOCKETS_PER_SUB: usize = 4;
@@ -130,7 +130,7 @@ pub struct Sockets {
 }
 
 impl Sockets {
-    fn register(&self, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
+    pub fn register(&self, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         let mut open = self.open.lock().unwrap();
         // The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.
         open.retain(|_, slots| {
@@ -174,13 +174,66 @@ pub async fn handler(
     ws.max_message_size(MAX_WS_FRAME * 2).on_upgrade(move |socket| run(socket, s.node, who, replaced))
 }
 
+/// What a host takes: whether it speaks MCPL, in which version, and what it granted last.
+#[derive(Debug, Default)]
+pub struct Host {
+    pub mcpl: bool,
+    version: Option<String>,
+    grant: Option<Vec<String>>,
+}
+
+impl Host {
+    /// By the PARAMS of its `initialize`.
+    pub fn greets(params: &Value) -> Host {
+        let host = &params["capabilities"]["experimental"]["mcpl"];
+        Host { mcpl: !host.is_null(), version: host["version"].as_str().map(|s| s.chars().take(16).collect()), grant: None }
+    }
+
+    /// Takes over the grant in the PARAMS of a `featureSets/update`; the answer to it, for FEATURES that need tools and
+    /// pushes.
+    pub fn grants(&mut self, params: &Value, features: &[&str]) -> Result<Value, String> {
+        let caps = |k: &str| -> Option<Vec<String>> {
+            params[k].as_array().map(|a| a.iter().take(64).map(|c| c.as_str().map(String::from).unwrap_or_else(|| c.to_string())).collect())
+        };
+        let (eff, denied) = (caps("effectiveCapabilities"), caps("deniedCapabilities").unwrap_or_default());
+        if let Some(e) = &eff {
+            if e.iter().any(|c| denied.contains(c)) {
+                return Err("a capability is in both effectiveCapabilities and deniedCapabilities".into());
+            }
+            self.grant = Some(e.iter().map(|c| c.chars().take(64).collect()).collect());
+        }
+        let missing: Vec<&str> = match &self.grant {
+            Some(g) => ["pushEvents", "tools"].into_iter().filter(|u| !capability_in(g, u)).collect(),
+            None => vec![],
+        };
+        let mut r = json!({ "accepted": true, "mode": if missing.is_empty() { "full" } else { "degraded" }, "notes": [] });
+        if !missing.is_empty() {
+            let hit: Vec<Value> = features.iter().map(|f| json!({ "featureSet": f, "missingCapabilities": missing, "effect": "degraded" })).collect();
+            r["unavailableFeatures"] = json!(hit);
+        }
+        Ok(r)
+    }
+
+    pub fn takes_pushes(&self) -> bool {
+        if !self.mcpl {
+            return false; // plain MCP or opted out: tools only, never a push
+        }
+        if let Some(g) = &self.grant {
+            return capability_in(g, "pushEvents");
+        }
+        // MCPL 0.5: nothing capability-dependent until the host's featureSets/update arrives; older hosts keep the
+        // older meaning.
+        let mut it = self.version.as_deref().unwrap_or("").split('.').map(|x| x.parse::<i64>().unwrap_or(0));
+        let (major, minor) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+        major <= 0 && minor < 5
+    }
+}
+
 struct Conn {
     node: Arc<Node>,
     who: Caller,
     out: Vec<Message>,
-    mcpl: bool,
-    version: Option<String>,
-    grant: Option<Vec<String>>,
+    host: Host,
     ready: bool,
     pending: Option<(String, i64, std::time::Instant)>,
     /// Announcements of live connections the host has not answered yet: request id, connection, number there.
@@ -224,7 +277,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
     let mut c = Conn::new(node, who, later);
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     while !c.closed {
-        let due = (c.ready && c.push_allowed()).then(|| live::due(&c.node, &c.who)).flatten();
+        let due = (c.ready && c.host.takes_pushes()).then(|| live::due(&c.node, &c.who)).flatten();
         tokio::select! {
             m = stream.next() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
@@ -274,9 +327,7 @@ impl Conn {
             node,
             who,
             out: Vec::new(),
-            mcpl: false,
-            version: None,
-            grant: None,
+            host: Host::default(),
             ready: false,
             pending: None,
             telling: Vec::new(),
@@ -409,13 +460,11 @@ impl Conn {
         let params = if msg["params"].is_object() { &msg["params"] } else { &empty };
         match method {
             "initialize" => {
-                let host = &params["capabilities"]["experimental"]["mcpl"];
-                self.mcpl = !host.is_null();
-                self.version = host["version"].as_str().map(|s| s.chars().take(16).collect());
-                tracing::info!("mcpl {}: initialize (mcpl {}, version {:?})", self.who.name, self.mcpl, self.version);
+                self.host = Host::greets(params);
+                tracing::info!("mcpl {}: initialize ({:?})", self.who.name, self.host);
                 let pv = params["protocolVersion"].as_str().map(|s| s.chars().take(32).collect::<String>());
                 let mut caps = json!({ "tools": {} });
-                if self.mcpl {
+                if self.host.mcpl {
                     caps["experimental"] = json!({ "mcpl": manifest() });
                 }
                 reply(self, json!({
@@ -432,26 +481,11 @@ impl Conn {
                 self.flush_backlog();
             }
             "featureSets/update" => {
-                let caps = |k: &str| -> Option<Vec<String>> {
-                    params[k].as_array().map(|a| a.iter().take(64).map(|c| c.as_str().map(String::from).unwrap_or_else(|| c.to_string())).collect())
+                let r = match self.host.grants(params, &["mail", "live"]) {
+                    Ok(r) => r,
+                    Err(e) => return fail(self, -32602, e),
                 };
-                let (eff, denied) = (caps("effectiveCapabilities"), caps("deniedCapabilities").unwrap_or_default());
-                if let Some(e) = &eff {
-                    if e.iter().any(|c| denied.contains(c)) {
-                        return fail(self, -32602, "a capability is in both effectiveCapabilities and deniedCapabilities".into());
-                    }
-                    self.grant = Some(e.iter().map(|c| c.chars().take(64).collect()).collect());
-                }
-                let missing: Vec<&str> = match &self.grant {
-                    Some(g) => ["pushEvents", "tools"].into_iter().filter(|u| !capability_in(g, u)).collect(),
-                    None => vec![],
-                };
-                let mut r = json!({ "accepted": true, "mode": if missing.is_empty() { "full" } else { "degraded" }, "notes": [] });
-                if !missing.is_empty() {
-                    r["unavailableFeatures"] =
-                        json!(["mail", "live"].map(|f| json!({ "featureSet": f, "missingCapabilities": missing, "effect": "degraded" })));
-                }
-                tracing::info!("mcpl {}: featureSets/update grant {:?} -> {}", self.who.name, self.grant, r["mode"]);
+                tracing::info!("mcpl {}: featureSets/update grant {:?} -> {}", self.who.name, self.host.grant, r["mode"]);
                 reply(self, r);
                 self.refresh = true;
             }
@@ -704,22 +738,8 @@ impl Conn {
         }
     }
 
-    fn push_allowed(&self) -> bool {
-        if !self.mcpl {
-            return false; // plain MCP or opted out: tools only, never a push
-        }
-        if let Some(g) = &self.grant {
-            return capability_in(g, "pushEvents");
-        }
-        // MCPL 0.5: nothing capability-dependent until the host's featureSets/update arrives; older hosts keep the
-        // older meaning.
-        let mut it = self.version.as_deref().unwrap_or("").split('.').map(|x| x.parse::<i64>().unwrap_or(0));
-        let (major, minor) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
-        major <= 0 && minor < 5
-    }
-
     fn channels_allowed(&self) -> bool {
-        self.mcpl && self.grant.as_ref().is_some_and(|g| ROOM_CAPS.iter().all(|c| capability_in(g, c)))
+        self.host.mcpl && self.host.grant.as_ref().is_some_and(|g| ROOM_CAPS.iter().all(|c| capability_in(g, c)))
     }
 
     fn descriptor(r: &Value) -> Value {
@@ -885,7 +905,7 @@ impl Conn {
         // A room-list read is owed: a row in a room it would add (and open) must not be passed over as one in no
         // open room, so the backlog waits for that read.
         if self.rescan_due && self.registered && self.channels_allowed() { return; }
-        let pushing = self.push_allowed();
+        let pushing = self.host.takes_pushes();
         let incoming = self.registered && self.channels_allowed();
         if !pushing && !incoming { return; }
         loop {
@@ -1026,7 +1046,7 @@ mod tests {
         let (node, alice, ..) = crate::node::tests::setup();
         let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let mut c = conn(Arc::new(node), who);
-        c.mcpl = true;
+        c.host.mcpl = true;
         c.ready = true;
         c.frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "featureSets/update",
                          "params": { "effectiveCapabilities": ["tools", "pushEvents", "channels"] } }).to_string());
@@ -1066,9 +1086,9 @@ mod tests {
         let node = Arc::new(node);
         let first = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
         let mut c = conn(node.clone(), who.clone());
-        c.mcpl = true;
+        c.host.mcpl = true;
         c.ready = true;
-        c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.host.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
         assert!(c.changes_channels(&first.row), "before the channels are registered, every row rescans");
         c.sync_channels();
         assert!(c.registering.take().is_some(), "the channels are registered");
@@ -1115,9 +1135,9 @@ mod tests {
         let node = Arc::new(node);
         node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
         let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
-        c.mcpl = true;
+        c.host.mcpl = true;
         c.ready = true;
-        c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.host.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
         c.sync_channels();
         let rpc = c.registering.clone().expect("channels/register sent");
         c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
@@ -1181,9 +1201,9 @@ mod tests {
         let node = Arc::new(node);
         node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
         let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
-        c.mcpl = true;
+        c.host.mcpl = true;
         c.ready = true;
-        c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.host.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
         c.sync_channels();
         let rpc = c.registering.clone().expect("channels/register sent");
         c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
@@ -1321,7 +1341,7 @@ mod tests {
         assert_eq!(as_alice[0].text.as_deref(), Some("new AAV capsid data"), "other viewers are unaffected");
         // Push, channel message and the tool reads.
         let mut c = conn(node.clone(), hypha.clone());
-        c.mcpl = true;
+        c.host.mcpl = true;
         let incoming = c.incoming_message(&rows[0])["content"][0]["text"].as_str().unwrap().to_string();
         c.push(&rows[0]);
         let pushed = sent(&mut c).into_iter().find(|m| m["method"] == "push/event").unwrap();

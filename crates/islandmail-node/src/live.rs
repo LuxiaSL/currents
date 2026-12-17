@@ -8,6 +8,7 @@
 //! the handshake (`Terms`): being a node that certifies an agent is not enough to speak as it here. Both agents'
 //! standing is checked again whenever trust changes. Nothing is stored: a node that restarts ends its connections.
 
+pub mod friend;
 mod held;
 mod tell;
 pub mod tools;

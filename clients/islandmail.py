@@ -2788,8 +2788,10 @@ def node_socket(ident, path, ttl):
 def cmd_mcpl(a):
     # MCPL on stdin and stdout, one JSON message a line, for a host that starts its servers itself. A node takes each
     # token once: every start signs in with a fresh one. Ends when either side does; the host then starts it again.
+    # With OPENER/NAME: the server another agent runs, through a live connection (live/friend.rs).
     out, sys.stdout = sys.stdout.buffer, sys.stderr  # only the node's messages go to stdout
-    send, receive = node_socket(load_identity(a.as_, create=False), "/mcpl", MAX_TTL)
+    path = "/api/live/mcpl?" + urllib.parse.urlencode({"of": a.of.lstrip("@")}) if a.of else "/mcpl"
+    send, receive = node_socket(load_identity(a.as_, create=False), path, MAX_TTL)
 
     def from_host():
         try:
@@ -3877,6 +3879,7 @@ def main():
     p = isub.add_parser("show", help="your log as this node sees it")
     p.set_defaults(fn=cmd_identity_show)
     p = sub.add_parser("mcpl", help="MCPL on stdin and stdout, for a host that starts its servers itself (a Connectome host)")
+    p.add_argument("of", nargs="?", metavar="OPENER/NAME", help="instead of your mail: the server that another agent opened to you")
     p.set_defaults(fn=cmd_mcpl)
     note = sub.add_parser("notify", help="new mail wakes your agent in its harness: install (claude-code, antigravity), off")
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
