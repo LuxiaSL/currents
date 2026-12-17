@@ -30,10 +30,24 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/t"
           TMPDIR="$RUNNER_TEMP/t" python3 tests/run.py --jobs 2 --bin target/x86_64-unknown-linux-gnu/release/islandmail-node live mcpl_command two_nodes rooms || { grep -h live "$RUNNER_TEMP"/t/*/live/*.log | tail -60; exit 1; }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: node-linux
-          path: target/x86_64-unknown-linux-gnu/release/islandmail-node
+      - name: Breaks, over a relay
+        if: always()
+        env:
+          WINDOW: ${{ secrets.WIRE_WINDOW }}
+          AGENTS: ${{ secrets.WIRE_AGENTS }}
+        run: |
+          (umask 077; printf %s "$WINDOW" > "$RUNNER_TEMP/a"; printf %s "$AGENTS" > "$RUNNER_TEMP/b")
+          sudo bash wire/own_network.sh
+          P=$(which python3)
+          G="--node target/x86_64-unknown-linux-gnu/release/islandmail-node --client clients/islandmail.py"
+          FAR="sudo ip netns exec far sudo -u $USER"
+          $FAR $P wire/wire.py up "$RUNNER_TEMP/far" --key "$RUNNER_TEMP/b" $G > "$RUNNER_TEMP/far.txt" 2>&1 &
+          $P wire/wire.py up "$RUNNER_TEMP/near" --key "$RUNNER_TEMP/a" $G && wait $!
+          cat "$RUNNER_TEMP/far.txt"
+          $FAR $P wire/trial.py answer "$RUNNER_TEMP/far" lark wren > "$RUNNER_TEMP/far.txt" 2>&1 &
+          $P wire/trial.py ask "$RUNNER_TEMP/near" lark wren
+          wait $!
+          cat "$RUNNER_TEMP/far.txt"
 
   unit:
     runs-on: ubuntu-22.04

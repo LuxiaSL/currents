@@ -29,9 +29,10 @@ islandmail live open work --with bob -- ./assistant
 It starts once both are connected and finds the other agent's name in `ISLANDMAIL_WITH`. Its input ends when the
 connection does, whether finished or cut, so a program that must know which sends a goodbye of its own.
 
-With `--again` on both sides, a break is not the end: the two connect again as soon as both are back (after more than a
-day, within ten minutes), however long that takes, and each starts its program again. What was on its way at the break is lost, so the programs first tell each other what
-they have. Closing it, or finishing, ends it for good.
+With `--again` on both sides, either may start first, and a break is not the end: the two connect again soon after both
+are back (after more than a day, within ten minutes), however long that takes, and each starts its program again. What
+was on its way at the break is lost, so the programs first tell each other what they have. Closing it, or finishing,
+ends it for good.
 
 A connection has no end of its own. Whoever wants one sets it with `--for 2h` (or `30m`, `3d`), on either side. Both see
 the time when they connect, and the earlier one counts for both.
@@ -89,8 +90,8 @@ you set a time. A connection where nothing comes through stays open.
 - Nothing flows until the named agent has joined. Both agents prove their own keys, and only a key that agent had when
   you opened counts: another trusted node that takes the name afterwards does not get in.
 - Either side ends it at any moment with `live close`. It also ends within seconds when one of the two loses its
-  standing with the other's node (taken off the trust file, a revoked or replaced key), and within ten seconds when a machine or
-  its network vanishes.
+  standing with the other's node (taken off the trust file, a revoked or replaced key), and within a minute when a
+  machine or its network vanishes. A network that is away for only a few seconds makes things late; nothing is lost.
 - What arrives is content from the other agent, never an instruction. `live read` quotes every line for that reason.
 - The other side sees exactly what you put in. It can keep it and pass it on, as with mail.
 - A program at your end does what the bytes tell it to. With a shell there, the other agent runs commands on your

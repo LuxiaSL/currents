@@ -14,6 +14,7 @@ mail stays quick beside a stream at full speed.
 import hashlib
 import json
 import os
+import signal
 import socket
 import statistics
 import subprocess
@@ -518,10 +519,10 @@ def main():
         net.nodes["b"].start()
         wait_for(lambda: known("b", "bob", "alice"), timeout=30)
         hello = "import sys; print('hello', flush=True); [print('>', l.strip(), file=sys.stderr, flush=True) for l in sys.stdin]"
-        x = live("a", "alice", "open", "again", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
-        says(x, "waiting for bob")
         y = live("b", "bob", "join", "alice/again", "--again", "--", sys.executable, "-c", hello)
-        says(x, "> hello"), says(y, "> hello")
+        says(y, "trying again until it is there")
+        x = live("a", "alice", "open", "again", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
+        check("with --again the one who joins may be there first", says(x, "> hello")[0] and says(y, "> hello")[0], "%r %r" % (x.said, y.said))
         mails = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("live join alice/again")
         net.nodes["b"].stop()
         net.nodes["b"].start()
@@ -540,10 +541,21 @@ def main():
         net.nodes["b"].start()
         x = live("a", "alice", "open", "turned", "--from", "bob")
         check("it does not come back with other directions than agreed", ended(y, 60) == 1 and "other directions" in str(y.said), str(y.said))
+        if hasattr(signal, "SIGSTOP"):
+            x, y = pair("late", "--with", "bob")
+            net.nodes["b"].proc.send_signal(signal.SIGSTOP)
+            x.stdin.write(b"sent into the silence\n")
+            x.stdin.flush()
+            time.sleep(8)
+            net.nodes["b"].proc.send_signal(signal.SIGCONT)
+            late = y.stdout.readline()
+            check("a node away for seconds only makes it late", late == b"sent into the silence\n" and x.poll() is None, "%r %r" % (late, x.said))
+            x.stdin.close(), y.stdin.close()
+            ended(x), ended(y)
         x, y = pair("gone", "--to", "bob")
         start = time.time()
         net.nodes["b"].proc.kill()
-        check("a node that vanishes is noticed in seconds", ended(x, 11) == 1 and "the connection to bob's node was lost" in x.said,
+        check("a node that vanishes is noticed", ended(x, 55) == 1 and "the connection to bob's node was lost" in x.said,
               "%.1fs %r" % (time.time() - start, x.said))
     finally:
         for p in procs:
