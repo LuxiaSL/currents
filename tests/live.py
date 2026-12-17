@@ -4,7 +4,7 @@
   python3 tests/live.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 
 Hosts: "a" (alice), "b" (bob, carol), "m" (also trusted with the name bob). Checks: the other agent hears of an open connection by mail and it starts only once it
-joins; 20 MB arrive unchanged and in order; both ways through a program; an agent that was not named, and one that may
+joins; 20 MB arrive unchanged and in order; both ways through a program; an offered one serves two agents at once, each apart; an agent that was not named, and one that may
 only read, get nowhere, nor does another trusted node's agent that takes bob's name later; close, a killed program and a node taken off the trust file end it at both sides within
 seconds, and the end says whether everything went through; agents without a program write and read through their nodes, and agents in
 hosts (MCPL) hear who joined and what ended, and of what arrives only while they are tuned in, at a measured pace; a
@@ -459,6 +459,36 @@ def main():
         check("and a write says so", "you have no live connection alice/desk" in out, out)
         for h in (ha, hb):
             h.p.stdin.close()
+
+        # Offered to two at once: each has a program of its own, again and again, until alice closes it.
+        count = ("import os, sys\nfor n, l in enumerate(iter(sys.stdin.readline, ''), 1):\n"
+                 "    print(os.environ['ISLANDMAIL_WITH'], n, flush=True)")
+        x = live("a", "alice", "offer", "tool", "--to", "bob", "carol", "--", sys.executable, "-c", count)
+        check("an offer waits for each of them", says(x, "bob: alice/tool is open")[0] and says(x, "carol: alice/tool is open")[0], str(x.said))
+
+        def says_back(p):
+            p.stdin.write(b"x\n")
+            p.stdin.flush()
+            return p.stdout.readline().decode().split()
+        y, z = (live("b", who, "join", "alice/tool") for who in ("bob", "carol"))
+        got = [says_back(p) for p in (y, y, z)]
+        check("each has a program of its own", got == [["bob", "1"], ["bob", "2"], ["carol", "1"]], "%s %s" % (got, x.said))
+        both, one = net.client("a", "live", "read", "tool")[1], net.client("a", "live", "read", "tool", "--with", "bob", "--sent")[1]
+        check("a look at one of them names whom", "bob, carol" in both and "> bob 2" in one, "%s\n%s" % (both, one))
+        y.kill()
+        again, _ = wait_for(lambda: sum("bob: alice/tool is open" in s for s in list(x.said)) == 2, timeout=20)
+        y = live("b", "bob", "join", "alice/tool")
+        got = [says_back(p) for p in (y, z)]
+        check("who comes back gets a fresh one, and the other's goes on", again and got == [["bob", "1"], ["carol", "2"]], "%s %s" % (got, x.said))
+        y.stdin.close()
+        check("a visit that finished is not the end either", ended(y) == 0 and wait_for(
+            lambda: sum("bob: alice/tool is open" in s for s in list(x.said)) == 3, timeout=20)[0], "%s %s" % (y.said, x.said))
+        mails = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("islandmail mcpl alice/tool")
+        check("one letter tells of it", mails == 1, str(mails))
+        out = net.client("a", "live", "close", "tool")[1]
+        check("alice closes it for all", ended(x, 40) == 0 and ended(z) == 1, "%s %s %s" % (out, x.said, z.said))
+        z = live("b", "carol", "join", "alice/tool")
+        check("then nobody gets in", ended(z) == 1 and "no live connection" in str(z.said), str(z.said))
 
         # Three ways to end it early.
         x, y = pair("closed", "--with", "bob")

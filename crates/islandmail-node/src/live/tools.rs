@@ -47,7 +47,8 @@ pub fn list(me: &str) -> Vec<Value> {
                 Where a program of yours holds the end: a look at the last of what passes, which takes nothing from the program.",
             json!({ "id": id, "latest": { "type": "boolean", "description": "Only the end of it; the rest counts as read" },
                     "before": { "type": "integer", "description": "Page back: what came before this position" },
-                    "sent": { "type": "boolean", "description": "Where a program of yours holds the end: what it sends, instead of what arrives" } }), json!(["id"])),
+                    "sent": { "type": "boolean", "description": "Where a program of yours holds the end: what it sends, instead of what arrives" },
+                    "with": { "type": "string", "description": "The other agent, where programs of yours serve several under this name" } }), json!(["id"])),
         tool("live_wake", "Tune in to a live connection or out again, whenever you like: the stream itself goes on the same. Tuning in begins with the latest of what you have not read.",
             json!({ "id": id, "wake": wake, "wake_text": wake_text,
                     "pace": { "type": "integer", "description": "At most once in this many seconds; 0: the usual pace, which slows down in a long exchange" } }), json!(["id"])),
@@ -75,13 +76,13 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
     };
     let wishes = Wishes { hear: hear(None), pace: None };
     let (node, who) = (node.clone(), who.clone());
-    let one = |act: &dyn Fn(&End) -> Answer| Some(Call::Now(find(&node, &who, &text("id")).and_then(|e| act(&e))));
+    let one = |act: &dyn Fn(&End) -> Answer| Some(Call::Now(find(&node, &who, &text("id"), &text("with")).and_then(|e| act(&e))));
     match name {
         "live" => Some(Call::Now(Ok(connections(&node, &who)))),
         "live_open" => {
             let way = text("way");
             let until = match limit(&text("for"), "") { Ok(t) => t, Err(e) => return Some(Call::Now(Err(e))) };
-            let ask = Opening { name: text("name"), agent: text("agent"), puts: way != "receive", gets: way != "send", quiet: false, until, times: Times::Once };
+            let ask = Opening { name: text("name"), agent: text("agent"), puts: way != "receive", gets: way != "send", quiet: false, offer: false, until, times: Times::Once };
             Some(Call::Later(Box::pin(async move {
                 let end = hold_open(&node, who, ask, wishes.clone()).await?;
                 Ok(format!("{} is open. {} gets a letter about it and has to join; you hear when it has.{}{} {}", end.id(), end.other,

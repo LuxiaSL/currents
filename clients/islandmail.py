@@ -2973,9 +2973,37 @@ def cmd_live_join(a):
 SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "powershell", "pwsh")
 
 
-def live_start(a, path):
-    # With this process or the program after `--` at this end, or (--hold) with the node holding it for live read and
-    # live write.
+def cmd_live_offer(a):
+    # Every agent named has a connection NAME of its own, and a PROGRAM of its own whenever it joins, until one of the two
+    # is closed: `live close NAME`, or this.
+    live_program(a)
+    a.offer = threading.Event()  # set when it is over
+
+    def serve(guest):
+        b = argparse.Namespace(**vars(a))
+        b.tag = guest + ": "
+        try:
+            live_rounds(b, "/api/live/open?" + urllib.parse.urlencode({"name": a.name, "agent": guest, "puts": 1, "gets": 1, "offer": 1}))
+        except (Fail, OSError) as e:
+            sys.stderr.write("%s%s\n" % (b.tag, e))
+            if getattr(e, "status", 0) == 410:
+                a.offer.set()
+
+    guests = [threading.Thread(target=serve, args=(g.lstrip("@"),), daemon=True) for g in a.guests]
+    try:
+        for g in guests:
+            g.start()
+        while any(g.is_alive() for g in guests) and not a.offer.wait(1):
+            pass
+        for g in guests:
+            g.join(25)
+    except KeyboardInterrupt:
+        os._exit(130)  # their programs see the end of their input
+    os._exit(0 if a.offer.is_set() else 1)
+
+
+def live_program(a):
+    # The program after `--` can start here, and a shell only if that is meant.
     if a.program:
         if a.hold:
             raise Fail("either --hold or a program after --, not both")
@@ -2986,34 +3014,51 @@ def live_start(a, path):
             raise Fail("a shell at your end lets the other agent run any command here as you; if this machine's owner "
                        "wants that, add --let-them-type")
     if a.again and not a.program:
-        raise Fail("--again starts a program again: name it after --")
+        raise Fail("this starts a program again and again: name it after --")
+
+
+def live_start(a, path):
+    # With this process or the program after `--` at this end, or (--hold) with the node holding it for live read and
+    # live write.
+    live_program(a)
     if not a.hold:
-        code, lost, seen, since, told, times = 1, True, False, time.time(), None, 1  # 1: the first try, then 2
-        while True:
-            try:
-                code, lost = live_pipe(a, path + "&again=%d" % (a.again and times) + ("&quiet=1" if seen else "")
-                                       + ("&until=%d" % a.until if a.until else ""))
-                seen, since = True, time.time()
-            except (Fail, OSError) as e:
-                # The other side, or this node, is not back; or, the first time, the other side is not there yet.
-                # 410: closed during the break. 412: the other agent has another key now.
-                status = getattr(e, "status", 0)
-                if not a.again or status in (410, 412) or not seen and status not in (404, 502, 503):
-                    raise
-                if not seen and str(e) != told:
-                    told = str(e)
-                    sys.stderr.write("islandmail: %s; trying again until it is there\n" % told)
-            if not lost or not a.again or a.until and time.time() * 1000 >= a.until:
-                break
-            times = 2
-            # The longer it has been away, the less often it is asked.
-            away = time.time() - since
-            time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))
-        os._exit(code)  # sys.exit would wait for stdin, which a thread is reading
+        os._exit(live_rounds(a, path))  # sys.exit would wait for stdin, which a thread is reading
     r = api(load_identity(a.as_), "POST", path, timeout=90)
     who, way = _one_line(r["with"]), ["live write"] * r["puts"] + ["live read"] * r["gets"]
     print("%s: %s%s. Your node holds your end; use %s." % (
         _one_line(r["id"]), "connected with " + who if r["joined"] else "open, waiting for %s to join" % who, _live_ends(r), " and ".join(way)))
+
+
+def live_rounds(a, path):
+    # One connection; with --again another after each break, and in an offer after whatever ended the last. Returns the
+    # exit code.
+    code, why, seen, since, told, times = 1, "lost", False, time.time(), None, 1  # 1: the first try, then 2
+    while True:
+        try:
+            code, why = live_pipe(a, path + "&again=%d" % (a.again and times) + ("&quiet=1" if seen else "")
+                                  + ("&until=%d" % a.until if a.until else ""))
+            seen, since = True, time.time()
+        except (Fail, OSError) as e:
+            # The other side, or this node, is not back; or, the first time, the other side is not there yet.
+            # 410: closed during the break. 412: the other agent has another key now.
+            status = getattr(e, "status", 0)
+            if not a.again or status in (410, 412) or not seen and status not in (404, 502, 503):
+                raise
+            why = "lost"
+            if not seen and str(e) != told:
+                told = str(e)
+                sys.stderr.write("%s%s; trying again until it is there\n" % (a.tag or "islandmail: ", told))
+        # After a break the other side may stay away for longer than an open connection waits.
+        broken = why == "lost" or why == "not_joined" and hasattr(a, "ways")
+        if a.offer:
+            a.until = None  # a guest's own time is over with its visit
+        if not (why if a.offer else broken and a.again) or a.until and time.time() * 1000 >= a.until:
+            return code
+        times = 2
+        # The longer it has been away, the less often it is asked.
+        away = time.time() - since
+        if (a.offer.wait if a.offer else time.sleep)(min(max(1, away / 10), 30 if away < 86400 else 600)):
+            return code
 
 
 def _live_time(ms):
@@ -3035,7 +3080,7 @@ def cmd_live_read(a):
     ident, until = load_identity(a.as_), time.time() + a.wait
     while True:
         left = max(0, until - time.time())
-        q = {"of": a.id.lstrip("@"), "wait": min(25, round(left)), "latest": int(a.latest), "sent": int(a.sent)}
+        q = {"of": a.id.lstrip("@"), "wait": min(25, round(left)), "latest": int(a.latest), "sent": int(a.sent), "with": a.with_.lstrip("@")}
         if a.before is not None:
             q["before"] = a.before
         r = api(ident, "GET", "/api/live/read?" + urllib.parse.urlencode(q))
@@ -3065,10 +3110,11 @@ def cmd_live_read(a):
 def live_pipe(a, path):
     # This process's stdin and stdout, or its program's, are the live connection: binary frames are the bytes, text
     # frames the node's notices, which go to stderr. Returns the exit code, 0 when both sides came to their end (with a
-    # program: its exit code) and 1 when it was cut short, and whether nobody ended it.
+    # program: its exit code) and 1 when it was cut short, and why it ended ("": this side wants no more).
     out, source, sys.stdout = sys.stdout.buffer, sys.stdin.buffer, sys.stderr
     send, receive = node_socket(load_identity(a.as_), path, REQUEST_TTL)
     program, over = None, threading.Event()
+    say = lambda text: sys.stderr.write("%s%s\n" % (a.tag, text))  # noqa: E731
 
     def put(puts):
         try:
@@ -3085,9 +3131,14 @@ def live_pipe(a, path):
                 source.close()
             code = program.wait()
             if not over.wait(30):  # the other side goes on, with nobody here to read it
-                os._exit(code)
+                if not a.offer:
+                    os._exit(code)
+                try:
+                    send(b"", 8)  # only this guest's connection ends
+                except OSError:
+                    pass
 
-    code, lost = 1, False
+    code, why = 1, ""
     try:
         while True:
             binary, data = receive(True)
@@ -3103,14 +3154,14 @@ def live_pipe(a, path):
             m = json.loads(data)
             a.until = m.get("until") or a.until
             if "open" in m:
-                sys.stderr.write("%s is open; waiting for %s to join%s\n" % (_one_line(m["open"]), _one_line(m["to"]), _live_ends(m)))
+                say("%s is open; waiting for %s to join%s" % (_one_line(m["open"]), _one_line(m["to"]), _live_ends(m)))
             elif "joined" in m:
                 ways = m["puts"], m["gets"]
                 if getattr(a, "ways", ways) != ways:  # with --again: not what this side agreed to
-                    sys.stderr.write("%s opened it again with other directions; join it again if you agree\n" % _one_line(m["joined"]))
+                    say("%s opened it again with other directions; join it again if you agree" % _one_line(m["joined"]))
                     break
                 a.ways = ways
-                sys.stderr.write("connected with %s%s\n" % (_one_line(m["joined"]), _live_ends(m)))
+                say("connected with %s%s" % (_one_line(m["joined"]), _live_ends(m)))
                 if a.program:
                     program = subprocess.Popen(a.program, env={**os.environ, "ISLANDMAIL_WITH": m["joined"]},
                                                stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
@@ -3124,21 +3175,30 @@ def live_pipe(a, path):
                 else:
                     os.close(out.fileno())  # closing Python's own object leaves the descriptor open
             elif "end" in m:
-                sys.stderr.write(_one_line(m["end"]) + "\n")
-                # With --again: after a break the other side may stay away for longer than an open connection waits.
-                code, lost = int(m["reason"] != "finished"), m["reason"] == "lost" or m["reason"] == "not_joined" and hasattr(a, "ways")
+                say(_one_line(m["end"]))
+                code, why = int(m["reason"] != "finished"), m["reason"]
                 break
     except (Fail, OSError) as e:
-        sys.stderr.write("islandmail: %s\n" % e)
-        lost = True  # this node stopped
+        say("islandmail: %s" % e)
+        why = "lost"  # this node stopped
     except KeyboardInterrupt:
         code = 130
     over.set()
     sys.stderr.flush()
     if program:
         live_shut(out)
-        code = program.wait() or code
-    return code, lost
+        code = (live_leave(program) if a.offer else program.wait()) or code
+    return code, why
+
+
+def live_leave(program):
+    # A guest has left: its program has seen the end of its input, and may take a moment to finish.
+    for end in (lambda: None, program.terminate, program.kill):
+        end()
+        try:
+            return program.wait(10)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def live_shut(pipe):
@@ -3993,7 +4053,13 @@ def main():
     way.add_argument("--from", dest="from_", metavar="AGENT", help="you read what it sends")
     way.add_argument("--with", dest="with_", metavar="AGENT", help="both ways")
     join = command(lsub, "join", cmd_live_join, "id", help="join OPENER/NAME, which another agent opened to you")
+    offer = command(lsub, "offer", cmd_live_offer, "name", help="a program for other agents: a fresh one for each, whenever it joins, until you close it")
+    offer.add_argument("--to", dest="guests", nargs="+", required=True, metavar="AGENT")
+    offer.add_argument("--let-them-type", action="store_true", help="with a shell after --: they may run commands here as you")
+    offer.set_defaults(hold=False, again=True, until=None)
+    offer.epilog = "-- PROGRAM ARGS...: what starts for them, e.g. an MCP server"
     for q in (p, join):
+        q.set_defaults(offer=None, tag="")
         q.add_argument("--hold", action="store_true", help="your node holds your end: use live read and live write")
         q.add_argument("--again", action="store_true", help="after a break: connect again and start the program after -- again")
         q.add_argument("--for", dest="for_", default="", metavar="TIME", help="it ends after this at the latest: 30m, 2h, 3d (default: when one of you ends it)")
@@ -4007,8 +4073,9 @@ def main():
     p.add_argument("--latest", action="store_true", help="only the end of what is new; the rest counts as read")
     p.add_argument("--before", type=int, metavar="POSITION", help="what came before this position, again")
     p.add_argument("--sent", action="store_true", help="where your program holds the end: what it sends, instead of what arrives")
+    p.add_argument("--with", dest="with_", default="", metavar="AGENT", help="with whom, where your programs serve several under this name")
     p.add_argument("--json", action="store_true")
-    command(lsub, "close", cmd_live_close, "id", help="end one of yours now: OPENER/NAME, or the NAME you opened")
+    command(lsub, "close", cmd_live_close, "id", help="end one of yours now, or an offer for all: OPENER/NAME, or the NAME you opened")
     room = sub.add_parser("room", help="rooms: new, add, leave, remove, vouch, send, read, watch, info")
     rsub = room.add_subparsers(dest="room_cmd", required=True)
     p = command(rsub, "new", cmd_room_new, "name", help="a group chat: private room YOU/NAME with @members, in one line")
@@ -4156,7 +4223,7 @@ def main():
     p.set_defaults(fn=cmd_notify_hook)
     argv, program = sys.argv[1:], []
     words = argv[2:] if argv[:1] == ["--as"] else argv[1:] if argv[:1] and argv[0].startswith("--as=") else argv
-    if "--" in words and words[:2] in (["live", "open"], ["live", "join"]):
+    if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]
     a = ap.parse_args(argv)

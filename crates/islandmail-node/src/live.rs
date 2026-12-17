@@ -344,7 +344,9 @@ impl Seat {
         let end = Arc::new(end);
         let mut ends = node.live.lock().unwrap();
         forget(&mut ends);
-        if let Some(e) = ends.iter().find(|e| e.who.sub == end.who.sub && same(&e.who.name, &end.who.name) && e.id() == end.id()) {
+        // Programs may serve several agents under one name (`live offer`); what the node holds is read by its name alone.
+        if let Some(e) = ends.iter().find(|e| e.who.sub == end.who.sub && same(&e.who.name, &end.who.name) && e.id() == end.id()
+                                              && (same(&e.other, &end.other) || held || e.held.is_some())) {
             let unread = e.held.as_ref().map_or(0, |h| h.unread());
             return Err(ApiError::new(409, format!("you already have {} ({unread} bytes unread); read and close it first, or take another name", end.id())));
         }
@@ -891,11 +893,11 @@ impl Times {
 pub const CLOSED: u16 = 410;
 const OTHER_KEY: u16 = 412;
 
-/// The keys that count for OTHER in WHO's connection ID.
-async fn counting(node: &Arc<Node>, who: &Caller, id: &str, other: &str, times: Times) -> Result<Vec<PublicKey>, ApiError> {
+/// The keys that count for OTHER in WHO's connection ID, and whether they are from an earlier time.
+async fn counting(node: &Arc<Node>, who: &Caller, id: &str, other: &str, times: Times) -> Result<(Vec<PublicKey>, bool), ApiError> {
     let now: Vec<PublicKey> = node.agents().into_iter().filter(|a| same(&a.name, other)).map(|a| a.key).collect();
     let (me, id, name, has) = (who.name.clone(), id.to_string(), other.to_string(), now.clone());
-    let keys = if times == Times::Once { now.clone() } else {
+    let keys = if times == Times::Once { (now.clone(), false) } else {
         blocking(node, move |n| {
             let kept = n.store.live_kept(&me, &id, &name)?;
             if kept.is_empty() && times == Times::Again {
@@ -904,12 +906,12 @@ async fn counting(node: &Arc<Node>, who: &Caller, id: &str, other: &str, times: 
             let kept = kept.iter().filter(|k| !k.is_empty()).map(|k| parse_key(k)).collect::<Result<Vec<_>>>()?;
             if kept.is_empty() {
                 n.store.live_keep(&me, &id, &name, &has.iter().map(fmt_key).collect::<Vec<_>>())?;
-                return Ok(has);
+                return Ok((has, false));
             }
             if !has.is_empty() && !has.iter().any(|k| kept.contains(k)) {
                 return Err(ApiError::new(OTHER_KEY, format!("{name} has another key than when {id} began; if that is right, `live close {id}` and begin again")));
             }
-            Ok(kept)
+            Ok((kept, true))
         }).await?
     };
     if now.is_empty() {
@@ -925,6 +927,8 @@ struct Opening {
     puts: bool,
     gets: bool,
     quiet: bool,
+    /// A program starts for the other agent whenever it joins (`live offer`).
+    offer: bool,
     until: i64,
     times: Times,
 }
@@ -933,14 +937,14 @@ impl Opening {
     fn asked(raw: &Option<String>) -> Result<Opening, ApiError> {
         let p = params(raw);
         let text = |k: &str| p.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
-        Ok(Opening { name: text("name"), agent: text("agent"), puts: text("puts") == "1", gets: text("gets") == "1", quiet: text("quiet") == "1",
+        Ok(Opening { name: text("name"), agent: text("agent"), puts: text("puts") == "1", gets: text("gets") == "1", quiet: text("quiet") == "1", offer: text("offer") == "1",
                      until: limit_in(raw)?, times: Times::asked(raw) })
     }
 }
 
 /// The caller's new end of a connection it opens to one agent.
 async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<held::Held>>) -> Result<(Seat, oneshot::Receiver<Line>), ApiError> {
-    let Opening { name, agent, puts, gets, quiet, until, times } = ask;
+    let Opening { name, agent, puts, gets, quiet, offer, until, times } = ask;
     let name = valid_name(&name)?;
     if !puts && !gets {
         return Err(ApiError::new(400, "say who may do what: puts=1 (you send), gets=1 (you receive), or both"));
@@ -949,7 +953,7 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
     if same(&other, &who.name) {
         return Err(ApiError::new(400, "a live connection needs another agent"));
     }
-    let keys = counting(node, &who, &format!("{}/{name}", norm(&who.name)), &other, times).await?;
+    let (keys, before) = counting(node, &who, &format!("{}/{name}", norm(&who.name)), &other, times).await?;
     let (slot, joined) = oneshot::channel();
     let (me, holds) = (who.name.clone(), held.is_some());
     let seat = Seat::take(node, End {
@@ -962,11 +966,18 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
         (true, false) => (format!("you can read what {me} sends; you cannot send"), "What arrives comes out of it: add > FILE or | PROGRAM."),
         _ => (format!("what you send reaches {me}; nothing comes back"), "What goes into it is sent: add < FILE, or put PROGRAM | before it."),
     };
-    let mail = json!({ "to": other, "thread": "live", "text": format!(
+    let text = if offer { format!(
+        "{me} offers you a program, {id}. It starts for you alone whenever you join, reads what you send and answers you, and ends when you leave. \
+         If it is an MCP server, give your host this command for it:\n\n\
+         islandmail mcpl {id}\n\n\
+         For any other program: islandmail live join {id}. It stays there until {me} closes it. Offered {}.", now_ts())
+    } else { format!(
         "{me} opened a live connection to you, {id}: {can}. It starts only if you join it.{} To plug in a program or a file:\n\n\
          islandmail live join {id}\n\n\
-         {plug} To talk yourself, join with the tool live_join, or add --hold and use live read and live write. Opened {}.", seat.end.ends_at(), now_ts()) });
-    if !quiet {
+         {plug} To talk yourself, join with the tool live_join, or add --hold and use live read and live write. Opened {}.", seat.end.ends_at(), now_ts())
+    };
+    let mail = json!({ "to": other, "thread": "live", "text": text });
+    if !quiet && !(offer && before) {
         blocking(node, move |n| n.awaiting_kem(|n| n.post(&who, &mail)).map(|_| ())).await?;
     }
     Ok((seat, joined))
@@ -976,7 +987,7 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
 async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, times: Times, held: Option<Arc<held::Held>>) -> Result<(Seat, Line), ApiError> {
     let (opener, name) = id.trim().split_once('/').ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
     let (opener, name) = (norm(opener), valid_name(name)?);
-    let keys = counting(node, &who, &format!("{opener}/{name}"), &opener, times).await?;
+    let (keys, _) = counting(node, &who, &format!("{opener}/{name}"), &opener, times).await?;
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
         who: who.clone(), other: opener.clone(), keys, opener: opener.clone(), name: name.clone(), puts, gets, since: clock(),
@@ -1057,12 +1068,24 @@ fn full(who: &Caller, id: &str) -> String {
     if id.contains('/') { norm(id) } else { format!("{}/{}", norm(&who.name), norm(id)) }
 }
 
-fn find(node: &Node, who: &Caller, id: &str) -> Result<Arc<End>, ApiError> {
+/// Those of WHO under ID: one, or in an offer one for each guest.
+fn named(node: &Node, who: &Caller, id: &str) -> Result<Vec<Arc<End>>, ApiError> {
     let id = full(who, id);
     let mut ends = node.live.lock().unwrap();
     forget(&mut ends);
-    let found = mine(&ends, who).find(|e| e.id() == id).cloned();
-    found.ok_or_else(|| ApiError::new(404, format!("you have no live connection {id}")))
+    let found: Vec<_> = mine(&ends, who).filter(|e| e.id() == id).cloned().collect();
+    if found.is_empty() { Err(ApiError::new(404, format!("you have no live connection {id}"))) } else { Ok(found) }
+}
+
+/// The one of them with the agent WITH, which may be left out ("") where there is only one.
+fn find(node: &Node, who: &Caller, id: &str, with: &str) -> Result<Arc<End>, ApiError> {
+    let mut found = named(node, who, id)?;
+    let all: Vec<String> = found.iter().map(|e| e.other.clone()).collect();
+    found.retain(|e| with.is_empty() || same(&e.other, with));
+    if found.len() != 1 {
+        return Err(ApiError::new(409, format!("{} is there for {}: say with which of them", full(who, id), all.join(", "))));
+    }
+    Ok(found.remove(0))
 }
 
 fn held(end: &End) -> Result<&held::Held, ApiError> {
@@ -1072,15 +1095,15 @@ fn held(end: &End) -> Result<&held::Held, ApiError> {
 /// POST /api/live/write?of=ID&end=1, the text as the body: puts it in, all of it or nothing (end=1: the last of it).
 pub async fn write(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, body: String) -> Result<Response, ApiError> {
     let p = params(&raw);
-    let end = find(&s.node, &who, p.get("of").map_or("", |v| v.trim()))?;
+    let end = find(&s.node, &who, p.get("of").map_or("", |v| v.trim()), "")?;
     Ok(json_resp(held(&end)?.write(&end, &body, p.get("end").is_some_and(|v| v == "1"))?, 200))
 }
 
 /// GET /api/live/read?of=ID&wait=SECONDS&latest=1&before=POSITION: what is new since the last read (`Held::read`). Where
-/// a program holds the end (&sent=1): a look at the last of it (`End::look`).
+/// a program holds the end (&sent=1): a look at the last of it (`End::look`); &with=AGENT where there are several.
 pub async fn read(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
-    let end = find(&s.node, &who, p.get("of").map_or("", |v| v.trim()))?;
+    let end = find(&s.node, &who, p.get("of").map_or("", |v| v.trim()), p.get("with").map_or("", |v| v.trim()))?;
     let yes = |k: &str| p.get(k).is_some_and(|v| v == "1");
     let Some(held) = &end.held else { return Ok(json_resp(end.look(yes("sent")), 200)) };
     let number = |k: &str| p.get(k).and_then(|v| v.trim().parse::<u64>().ok());
@@ -1122,11 +1145,11 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
 async fn shut(node: &Arc<Node>, who: &Caller, id: &str) -> Result<String, ApiError> {
     let (id, me) = (full(who, id), who.name.clone());
     let kept = blocking(node, { let id = id.clone(); move |n| Ok(n.store.live_forget(&me, &id)?) }).await?;
-    match find(node, who, &id) {
-        Ok(end) => {
+    match named(node, who, &id) {
+        Ok(ends) => for end in ends {
             if let Some(h) = &end.held { h.close(&end) }
             end.stop.notify_one();
-        }
+        },
         Err(e) => if !kept { return Err(e) }
     }
     Ok(id)
@@ -1207,7 +1230,7 @@ mod tests {
         let who = |name: &str, key: &Seed| Caller { key: fmt_key(&key.public()), name: format!("a.{name}"), sub: format!("agent:{name}@t"), exp_ms: 0 };
         let (alice, bob) = (who("alice", &alice), who("bob", &bob));
         let open = |name: &str, lasts: &str| {
-            let ask = Opening { name: name.into(), agent: "a.bob".into(), puts: true, gets: true, quiet: true, until: limit(lasts, "").ok().unwrap(), times: Times::Once };
+            let ask = Opening { name: name.into(), agent: "a.bob".into(), puts: true, gets: true, quiet: true, offer: false, until: limit(lasts, "").ok().unwrap(), times: Times::Once };
             hold_open(&node, alice.clone(), ask, Wishes::default())
         };
         let join = |id: String, lasts: &'static str| {

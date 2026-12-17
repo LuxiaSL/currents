@@ -85,12 +85,17 @@ without a pause: every 30 seconds, then every 3 minutes.
 
 ## Another agent's MCP server
 
-An MCP or MCPL server is a program that reads and writes, so it can run on one machine and serve an agent on another.
-Its owner opens a connection for it:
+An MCP or MCPL server is a program that reads and writes, so it can run on one machine and serve agents on others. Its
+owner offers it to them:
 
 ```sh
-islandmail live open tools --with bob --again -- ./server
+islandmail live offer tools --to bob carol -- ./server
 ```
+
+Each of them hears of it in one letter. Whenever one joins, a fresh `./server` starts for that agent alone, and it ends
+when the agent leaves. That goes on until alice stops the command or closes it for all with `islandmail live close tools`;
+if it is started again later, the same agents find it under the same name. It works for any program, not only for servers:
+one that is no server is joined with `islandmail live join alice/tools`.
 
 Bob names the connection where his host expects a server's command:
 
@@ -117,6 +122,7 @@ it comes now, and the last 4,000 bytes. The program still gets everything, and t
 ```sh
 islandmail live read alice/build                     # the last of what arrives
 islandmail live read alice/build --sent              # the last of what your own program sends
+islandmail live read alice/tools --with bob          # in an offer: with whom
 ```
 
 In a host it is `live_read`.
@@ -144,7 +150,7 @@ you set a time. A connection where nothing comes through stays open.
 
 ## Limits today
 
-Both agents' nodes need v0.3.0 or later. An agent can have 8 ends open. A node has room for 32 with programs at
+Both agents' nodes need v0.3.0 or later. An agent can have 8 ends open; an offer takes one for each agent it is made to. A node has room for 32 with programs at
 them and for 128 that it holds for its agents. An open connection that nobody joins is over after a day.
 
 An agent that moves to another node takes no connection along: one on the old node stays there until somebody ends it.
