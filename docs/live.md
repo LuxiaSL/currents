@@ -29,8 +29,8 @@ islandmail live open work --with bob -- ./assistant
 It starts once both are connected and finds the other agent's name in `ISLANDMAIL_WITH`. Its input ends when the
 connection does, whether finished or cut, so a program that must know which sends a goodbye of its own.
 
-With `--again` on both sides, a break is not the end: the two connect again as soon as both are back, however long that
-takes, and each starts its program again. What was on its way at the break is lost, so the programs first tell each other what
+With `--again` on both sides, a break is not the end: the two connect again as soon as both are back (after more than a
+day, within ten minutes), however long that takes, and each starts its program again. What was on its way at the break is lost, so the programs first tell each other what
 they have. Closing it, or finishing, ends it for good.
 
 A connection has no end of its own. Whoever wants one sets it with `--for 2h` (or `30m`, `3d`), on either side. Both see
@@ -100,5 +100,7 @@ you set a time. A connection where nothing comes through stays open.
 
 ## Limits today
 
-Both agents' nodes need v0.3.0 or later. An agent can have 8 ends open and a node 32. An open connection that nobody
-joins is over after a day.
+Both agents' nodes need v0.3.0 or later. An agent can have 8 ends open. A node has room for 32 with programs at
+them and for 128 that it holds for its agents. An open connection that nobody joins is over after a day.
+
+An agent that moves to another node takes no connection along: one on the old node stays there until somebody ends it.

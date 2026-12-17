@@ -2838,14 +2838,15 @@ def live_start(a, path):
         raise Fail("--again starts a program again: name it after --")
     if not a.hold:
         code, lost = live_pipe(a, path)
-        wait = 1
+        wait, since = 1, time.time()
         while lost and a.again and not (a.until and time.time() * 1000 >= a.until):
             time.sleep(wait)
             try:
                 code, lost = live_pipe(a, path + "&quiet=1" + ("&until=%d" % a.until if a.until else ""))
-                wait = 1
+                wait, since = 1, time.time()
             except (Fail, OSError):
-                wait = min(2 * wait, 30)  # the other side, or this node, is not back yet
+                # The other side, or this node, is not back yet; after a day without it, it is asked less often.
+                wait = min(2 * wait, 30 if time.time() - since < 86400 else 600)
         os._exit(code)  # sys.exit would wait for stdin, which a thread is reading
     r = api(load_identity(a.as_), "POST", path, timeout=90)
     who, way = _one_line(r["with"]), ["live write"] * r["puts"] + ["live read"] * r["gets"]
