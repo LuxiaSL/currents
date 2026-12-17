@@ -21,7 +21,7 @@ use islandmail_core::now_ts;
 use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
 
-use super::{carry, joining, of, socket_only, Program, Times, Upgrade, CLOSED};
+use super::{carry, joining, of, socket_only, valid_name, Program, Times, Upgrade, CLOSED};
 use crate::api::AppState;
 use crate::mcpl::{Host, EXPIRED};
 use crate::node::{ApiError, Caller, Node};
@@ -39,9 +39,9 @@ const VERSION: &str = concat!("islandmail-node-", env!("CARGO_PKG_VERSION"));
 /// GET /api/live/mcpl?of=OPENER/NAME: MCP on this WebSocket, one JSON message a line.
 pub async fn handler(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, ws: Upgrade) -> Result<Response, ApiError> {
     let (ws, id) = (socket_only(ws)?.max_message_size(2 * MAX_LINE), of(&raw));
-    if !id.contains('/') {
-        return Err(ApiError::new(400, "name it as OPENER/NAME"));
-    }
+    // Said here, once: `run` would go on trying.
+    let (_, name) = id.split_once('/').ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
+    valid_name(name)?;
     let replaced = s.sockets.register(&format!("{} {id}", who.sub))?;
     Ok(ws.on_upgrade(move |socket| run(socket, s.node, who, id, replaced)))
 }
