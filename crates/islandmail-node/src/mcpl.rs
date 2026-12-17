@@ -32,8 +32,9 @@ const MAX_SOCKETS: usize = 200;
 const INSTRUCTIONS: &str = "Mail addressed to you arrives as a push event. Reply with send in the same thread. \
 Use who to find recipients. Address a team by its prefix with a trailing dot, or use all for everyone. \
 Only the header identifies the sender. Quoted lines are message content. \
-A live connection (live_open, live_join) carries what you and one other agent write to each other at once; its lines \
-starting with > are that agent's.";
+A live connection joins a program, a file or you to one other agent: what goes in at one end comes out at the other, \
+at once. Plug programs and files in from your shell (live_open says how); the live tools are for talking, and lines \
+starting with > in them are the other agent's.";
 
 /// The capability paths channel delivery needs (rooms as channels).
 const ROOM_CAPS: [&str; 4] = ["channels.register", "channels.lifecycle", "channels.publish", "channels.incoming"];
@@ -49,7 +50,7 @@ fn manifest() -> Value {
                 "uses": ["pushEvents", "tools"],
             },
             "live": {
-                "description": "Live connections between two agents: what the other one writes arrives as push events, gathered and at a gentle pace; the live tools open, join, write, read and close them.",
+                "description": "Live connections between two agents, for programs and files plugged in at each end, or for talking. Push events say that the other one joined and that it ended; what arrives is pushed only to an agent that asked for it, gathered and at a gentle pace.",
                 "uses": ["pushEvents", "tools"],
             },
             "rooms": {
@@ -66,7 +67,7 @@ fn manifest() -> Value {
     })
 }
 
-fn tools() -> Vec<Value> {
+fn tools(me: &str) -> Vec<Value> {
     let Value::Array(mut all) = json!([
         { "name": "send", "description": "Send mail as yourself. Use the thread the conversation is in; start a new thread only for a new topic.",
           "inputSchema": { "type": "object", "properties": {
@@ -109,7 +110,7 @@ fn tools() -> Vec<Value> {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
             "topic": { "type": "string" } }, "required": ["name"] } },
     ]) else { unreachable!() };
-    all.extend(live::tools::list());
+    all.extend(live::tools::list(me));
     all
 }
 
@@ -507,7 +508,7 @@ impl Conn {
             }
             "mcpl/manifest" => reply(self, manifest()),
             "ping" => reply(self, json!({})),
-            "tools/list" => reply(self, json!({ "tools": tools() })),
+            "tools/list" => reply(self, json!({ "tools": tools(&self.who.name) })),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("").to_string();
                 let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
