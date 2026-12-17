@@ -1124,8 +1124,9 @@ mod tests {
 
     /// A short frame with the mask 0: a text (1), a close (8) or a ping (9).
     fn raw_frame(kind: u8, text: &str) -> Vec<u8> {
-        assert!(text.len() < 126);
-        [&[0x80 | kind, 0x80 | text.len() as u8, 0, 0, 0, 0][..], text.as_bytes()].concat()
+        let len = text.len() as u16;
+        let size = if len < 126 { vec![0x80 | len as u8] } else { [&[0x80 | 126][..], &len.to_be_bytes()[..]].concat() };
+        [&[0x80 | kind][..], &size[..], &[0; 4][..], text.as_bytes()].concat()
     }
 
     /// A step that waits for the store (here every connection to read with is taken) holds up no pong. What the host sent
@@ -1167,7 +1168,7 @@ mod tests {
         let busy: Vec<_> = block_in_place(|| (0..crate::store::READERS).map(|_| node.store.read()).collect());
         host.write_all(&[raw_frame(1, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox","arguments":{}}}"#),
             raw_frame(1, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#),
-            raw_frame(1, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send","arguments":{"to":"all","mode":"members","text":"x"}}}"#),
+            raw_frame(1, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send","arguments":{"to":"all","thread":"t","mode":"members","text":"x"}}}"#),
             raw_frame(9, ""), raw_frame(8, "")].concat()).await.unwrap();
         // The pong: all of it was read while the first step waits, so its answer finds the connection closed.
         let read = tokio::time::timeout(Duration::from_secs(20), host.read_exact(&mut [0; 2])).await;
