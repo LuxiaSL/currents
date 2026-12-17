@@ -9,11 +9,12 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use futures::stream::SplitStream;
 use futures::{SinkExt, StreamExt};
 use islandmail_core::{now_millis, now_ts};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio::task::block_in_place;
+use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::task::{block_in_place, JoinSet};
 
 use crate::api::{bearer, blocking, AppState};
 use crate::live;
@@ -267,9 +268,36 @@ const REGISTER_WAIT: Duration = Duration::from_secs(300);
 /// The same once the host has refused: time for one that is stopping to close the connection, its rooms' messages unread.
 const REFUSED_WAIT: Duration = Duration::from_secs(30);
 
+/// Bytes of frames read ahead of the step that runs, each counted with `FRAME` more: at least one of the largest fits.
+const READ_AHEAD: usize = MAX_WS_FRAME * 2 + FRAME;
+const FRAME: usize = 256;
+
+/// Reads a socket on its own task, so that pings are answered while a step runs: a pong goes out with the next read, and a
+/// step can wait for the store for longer than a host waits for a pong. The frames come out in order; with READ_AHEAD of
+/// them waiting, the socket is read no further.
+fn read_ahead(mut stream: SplitStream<WebSocket>) -> (mpsc::UnboundedReceiver<(Message, OwnedSemaphorePermit)>, JoinSet<()>) {
+    let (put, frames) = mpsc::unbounded_channel();
+    let mut reading = JoinSet::new();
+    reading.spawn(async move {
+        let room = Arc::new(Semaphore::new(READ_AHEAD));
+        while let Some(Ok(m)) = stream.next().await {
+            let size = match &m {
+                Message::Text(t) => t.len(),
+                Message::Binary(b) => b.len(),
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            let Ok(taken) = room.clone().acquire_many_owned((size + FRAME).min(READ_AHEAD) as u32).await else { break };
+            if put.send((m, taken)).is_err() { break }
+        }
+    });
+    (frames, reading)
+}
+
 /// Every step of a connection may use the store, so each runs in `block_in_place`.
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
-    let (mut sink, mut stream) = socket.split();
+    let (mut sink, stream) = socket.split();
+    let (mut frames, _reading) = read_ahead(stream);
     let mut events = node.events.subscribe();
     let mut trust = node.trust.subscribe();
     let mut live_news = node.live_news.subscribe();
@@ -279,12 +307,12 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
     while !c.closed {
         let due = (c.ready && c.host.takes_pushes()).then(|| live::due(&c.node, &c.who)).flatten();
         tokio::select! {
-            m = stream.next() => match m {
+            m = frames.recv() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Some(Ok(Message::Text(t))) => block_in_place(|| c.frame(t.as_str())),
-                Some(Ok(Message::Binary(b))) => block_in_place(|| c.frame(&String::from_utf8_lossy(&b))),
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(_)) => {}
+                Some((Message::Text(t), _taken)) => block_in_place(|| c.frame(t.as_str())),
+                Some((Message::Binary(b), _taken)) => block_in_place(|| c.frame(&String::from_utf8_lossy(&b))),
+                Some(_) => {}
+                None => break,
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
@@ -1056,6 +1084,52 @@ mod tests {
         assert!(c.refresh && c.registering.is_none(), "no room scan yet");
         c.after_grant();
         assert!(c.registering.is_some(), "the channels are registered after the reply");
+    }
+
+    /// A step that waits for the store (here every connection to read with is taken) holds up no pong. What the host sent
+    /// after it is answered after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ping_is_answered_while_a_step_waits_for_the_store() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let n = node.clone();
+        let app = axum::Router::new().route("/", axum::routing::get(move |ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(move |socket| async move {
+                let (_open, replaced) = oneshot::channel();
+                run(socket, n, who, replaced).await
+            })
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut host = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        host.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n").await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") { head.push(host.read_u8().await.unwrap()); }
+        assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+
+        // A short frame with the mask 0: a text, or a ping.
+        let frame = |kind: u8, text: &str| [&[0x80 | kind, 0x80 | text.len() as u8, 0, 0, 0, 0][..], text.as_bytes()].concat();
+        let busy: Vec<_> = block_in_place(|| (0..crate::store::READERS).map(|_| node.store.read()).collect());
+        host.write_all(&frame(1, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox","arguments":{}}}"#)).await.unwrap();
+        host.write_all(&frame(1, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)).await.unwrap();
+        host.write_all(&frame(9, "")).await.unwrap();
+        let mut pong = [0; 2];
+        let answered = tokio::time::timeout(Duration::from_secs(20), host.read_exact(&mut pong)).await;
+        drop(busy); // before the assertion, or a failure would wait for the step for good
+        assert!(answered.is_ok(), "no pong within 20 s");
+        assert_eq!(pong, [0x8A, 0], "the pong comes first");
+        for id in [1, 2] {
+            let kind = host.read_u8().await.unwrap();
+            let len = match host.read_u8().await.unwrap() { 126 => host.read_u16().await.unwrap() as usize, n => n as usize };
+            let mut text = vec![0; len];
+            host.read_exact(&mut text).await.unwrap();
+            let answer: Value = serde_json::from_slice(&text).unwrap();
+            assert_eq!((kind, &answer["id"]), (0x81, &json!(id)), "{answer}");
+        }
+        server.abort();
     }
 
     /// "yes" to two questions is two messages. The same answer sent again goes out once, and the tool says so.
