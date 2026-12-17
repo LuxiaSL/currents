@@ -2,9 +2,9 @@
 //! can read it, a local integer id per envelope (the HTTP API's message number), and the API's bookkeeping
 //! (names seen, MCPL push cursors).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 
 use anyhow::{Context, Result};
 use islandmail_core::addr::norm;
@@ -377,10 +377,41 @@ pub struct Query {
     pub q: Option<String>,
 }
 
+/// The connections to read with. When all are busy, the next that comes free goes to whoever has waited longest.
+#[derive(Default)]
+struct Readers {
+    free: Vec<Connection>,
+    waiting: VecDeque<mpsc::SyncSender<Connection>>,
+}
+
+/// One of them, in use until this is dropped.
+pub(crate) struct Reader<'a> {
+    db: Option<Connection>,
+    readers: &'a Mutex<Readers>,
+}
+
+impl std::ops::Deref for Reader<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.db.as_ref().expect("only drop takes it")
+    }
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let Some(db) = self.db.take() else { return };
+        let mut readers = self.readers.lock().unwrap();
+        match readers.waiting.pop_front() {
+            Some(next) => next.send(db).expect("it waits until it is given one"),
+            None => readers.free.push(db),
+        }
+    }
+}
+
 pub struct Store {
     /// For methods that only read (`read`): in WAL mode a read sees the last commit, and neither waits for a write nor
     /// holds one up. Dropped before the writer, which then folds the WAL into the store as it closes.
-    readers: Vec<Mutex<Connection>>,
+    readers: Mutex<Readers>,
     /// Only for the small reads a refresh of the agents needs (`read_trust`), with 1 MiB of cache of its own. Searches
     /// can keep all of `readers` busy for seconds, and until that refresh is done a revoked session is still accepted.
     trust: Mutex<Connection>,
@@ -713,36 +744,44 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
-        let mut readers = (0..=READERS).map(|_| {
+        let mut free = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
             r.execute_batch("PRAGMA trusted_schema=OFF")?;
             add_functions(&r, &aliases, &consent)?;
-            Ok(Mutex::new(r))
+            Ok(r)
         }).collect::<Result<Vec<_>>>()?;
-        let trust = readers.pop().unwrap();
-        trust.lock().unwrap().execute_batch("PRAGMA cache_size=-1024")?;
+        let trust = free.pop().unwrap();
+        trust.execute_batch("PRAGMA cache_size=-1024")?;
+        let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let store = Store { readers, trust, db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
     }
 
     /// Keep `mb` MiB of decrypted pages in memory (config "cache_mb"), an equal share for each connection but `trust`.
-    pub fn set_cache_mb(&self, mb: u64) -> Result<()> {
+    pub fn set_cache_mb(&mut self, mb: u64) -> Result<()> {
         let kib = mb.clamp(2, 1 << 20) * 1024 / (READERS as u64 + 1);
-        for db in self.readers.iter().chain([&self.db]) {
-            db.lock().unwrap().execute_batch(&format!("PRAGMA cache_size=-{kib}"))?;
+        for db in self.readers.get_mut().unwrap().free.iter().chain([&*self.db.get_mut().unwrap()]) {
+            db.execute_batch(&format!("PRAGMA cache_size=-{kib}"))?;
         }
         Ok(())
     }
 
-    /// A connection to read with: the first free one or, when all are busy, the last once it is free.
-    pub(crate) fn read(&self) -> std::sync::MutexGuard<'_, Connection> {
+    /// A connection to read with (`Readers`).
+    pub(crate) fn read(&self) -> Reader<'_> {
         off_the_workers();
-        self.readers.iter().find_map(|r| r.try_lock().ok()).unwrap_or_else(|| self.readers[READERS - 1].lock().unwrap())
+        let mut readers = self.readers.lock().unwrap();
+        let db = readers.free.pop().unwrap_or_else(|| {
+            let (give, given) = mpsc::sync_channel(1);
+            readers.waiting.push_back(give);
+            drop(readers);
+            given.recv().expect("a reader is handed on, never lost")
+        });
+        Reader { db: Some(db), readers: &self.readers }
     }
 
     /// The connection for what a refresh reads. No search takes it.
@@ -2793,6 +2832,36 @@ mod tests {
         Ok(())
     }
 
+    /// Three long reads and a short one: whoever waits gets the connection of the short one, in the order they came.
+    #[test]
+    fn a_waiting_read_takes_the_first_connection_that_comes_free() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        for short in 0..READERS {
+            let mut busy: Vec<_> = (0..READERS).map(|_| s.read()).collect();
+            let (got, order) = mpsc::channel();
+            let order = std::thread::scope(|threads| {
+                for who in 1..=2 {
+                    let (s, got) = (&s, got.clone());
+                    threads.spawn(move || {
+                        let db = s.read();
+                        got.send(who).unwrap();
+                        drop(db);
+                    });
+                    while s.readers.lock().unwrap().waiting.len() < who { std::thread::yield_now(); }
+                }
+                drop(busy.swap_remove(short));
+                let order = [(); 2].map(|()| order.recv_timeout(std::time::Duration::from_secs(60)));
+                drop(busy); // before the assertion, or a failure would wait here for good
+                order
+            });
+            assert_eq!(order, [Ok(1), Ok(2)], "with connection {short} free again");
+        }
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
+    }
+
     #[test]
     fn busy_readers_do_not_let_the_wal_grow() -> Result<()> {
         let s = derived_store()?;
@@ -2801,10 +2870,10 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let most = std::thread::scope(|threads| -> Result<u64> {
             // Two reads that overlap: at any time one of them began before the last write.
-            for (r, ms) in s.readers.iter().zip([50, 70]) {
-                let stop = &stop;
+            for ms in [50, 70] {
+                let (s, stop) = (&s, &stop);
                 threads.spawn(move || while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let r = r.lock().unwrap();
+                    let r = s.read();
                     r.execute_batch("BEGIN; SELECT count(*) FROM messages").unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(ms));
                     r.execute_batch("COMMIT").unwrap();
@@ -2829,7 +2898,8 @@ mod tests {
     fn a_full_wal_is_emptied_while_reads_go_on() -> Result<()> {
         let s = derived_store()?;
         let path = std::path::PathBuf::from(s.conn().path().unwrap());
-        let read = |i: usize, sql: &str| s.readers[i].lock().unwrap().execute_batch(sql);
+        let readers = [s.read(), s.read()];
+        let read = |i: usize, sql: &str| readers[i].execute_batch(sql);
         let (begin, ms) = ("BEGIN; SELECT count(*) FROM messages", std::time::Duration::from_millis);
         read(0, begin)?;
         s.put_blob("large", &vec![7u8; 65 << 20], 0)?;
@@ -2850,6 +2920,7 @@ mod tests {
         })?;
         let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
         assert!(left < 1 << 20, "{} MiB left in the WAL", left >> 20);
+        drop(readers);
         drop(s);
         std::fs::remove_dir_all(path.parent().unwrap())?;
         Ok(())
@@ -2860,14 +2931,16 @@ mod tests {
         let s = derived_store()?;
         let path = std::path::PathBuf::from(s.conn().path().unwrap());
         assert!(s.use_token("a", "once", 0, 0)?);
-        s.readers[0].lock().unwrap().execute_batch("BEGIN; SELECT count(*) FROM messages")?;
+        let reader = s.read();
+        reader.execute_batch("BEGIN; SELECT count(*) FROM messages")?;
         s.put_blob("large", &vec![7u8; 65 << 20], 0)?;
         assert!(!s.use_token("a", "once", 0, 0)?);
         let start = std::time::Instant::now();
         for _ in 0..3 { assert!(!s.use_token("a", "once", 0, 0)?); }
         assert!(start.elapsed().as_secs() < 5, "waited {:?}", start.elapsed());
         // Once the read is over and more was written, the next call empties it.
-        s.readers[0].lock().unwrap().execute_batch("COMMIT")?;
+        reader.execute_batch("COMMIT")?;
+        drop(reader);
         s.put_blob("more", &vec![7u8; 1 << 20], 0)?;
         assert!(!s.use_token("a", "once", 0, 0)?);
         let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
