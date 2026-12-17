@@ -722,10 +722,12 @@ impl Store {
         let v1 = tx.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'env'")?.exists([])?;
         if v1 {
             tx.execute_batch("ALTER TABLE messages RENAME TO messages_v1")?;
-            let indexes: Vec<String> = tx.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'messages_v1'
-                                                   AND sql IS NOT NULL")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-            for i in indexes {
-                tx.execute_batch(&format!("DROP INDEX \"{i}\""))?;
+            // Its triggers too: SCHEMA below makes those of the new table only if there is none of that name yet.
+            let own: Vec<String> = tx.prepare("SELECT type || ' \"' || name || '\"' FROM sqlite_schema WHERE type IN ('index', 'trigger')
+                                               AND tbl_name = 'messages_v1' AND sql IS NOT NULL")?
+                .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for o in own {
+                tx.execute_batch(&format!("DROP {o}"))?;
             }
         }
         tx.execute_batch(SCHEMA)?;
@@ -736,8 +738,7 @@ impl Store {
             let cols = cols.join(", ");
             tx.execute_batch(&format!("INSERT INTO envelopes (id, env) SELECT id, env FROM messages_v1;
                 INSERT INTO messages ({cols}, node) SELECT {cols}, coalesce(json_extract(env, '$.node'), '') FROM messages_v1;
-                UPDATE sqlite_sequence SET seq = (SELECT seq FROM sqlite_sequence WHERE name = 'messages_v1') WHERE name = 'messages';
-                DROP TABLE messages_v1;"))?;
+                UPDATE sqlite_sequence SET seq = (SELECT seq FROM sqlite_sequence WHERE name = 'messages_v1') WHERE name = 'messages';"))?;
             // v0.1.x kept content keys in the clear: they go under the store key now. No later store holds one, and the
             // search reads every row, so no other start does it.
             let legacy: Vec<(String, String)> = tx.prepare("SELECT env_id, ck FROM messages WHERE ck IS NOT NULL AND ck NOT LIKE 'k2.%'")?
@@ -755,6 +756,9 @@ impl Store {
             tx.execute("INSERT INTO settings (k, v) VALUES ('room_vis', '1')", [])?;
         }
         tx.commit()?;
+        // On its own: within the transaction, undoing this one step would take as much memory as the old table is large.
+        // A start that ended before it leaves the table to the next one.
+        db.execute_batch("DROP TABLE IF EXISTS messages_v1")?;
         if v1 {
             // The rebuild went through the WAL (about the store's size): fold it back now rather than keep it.
             db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
