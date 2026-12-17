@@ -878,7 +878,7 @@ impl Ctx {
                         let missing = lacking.iter().filter(|id| !n.refused_now(id)).cloned().collect();
                         Ok((lacking, missing))
                     }).await??;
-                    left.extend(lacking);
+                    if left.len() <= COMPARED_IDS { left.extend(lacking); } // more is not kept below
                     let mut rest = missing.as_slice();
                     while !rest.is_empty() {
                         let resp = call(&conn, &network, &Req::Get { ids: rest.to_vec() }).await?;
