@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use islandmail_core::{b64u, now_ts, random_bytes};
 use serde_json::{json, Value};
 
-use super::held::{Held, Log};
+use super::held::{Held, Log, READ};
 use super::End;
 
 /// What arrives is gathered until nothing came for SETTLE, for GATHER at most.
@@ -49,6 +49,8 @@ pub(super) struct Tell {
     soon: Option<u64>,
     /// What is new contains what the agent wants to hear of.
     heard: bool,
+    /// Where that begins. What came before it goes by unread when all together is more than fits.
+    from: u64,
     /// There was more than fits: nothing further until the agent has read.
     more: bool,
     /// The other agent joined what this one opened, and it has not been told.
@@ -70,7 +72,7 @@ struct Flight {
 impl Tell {
     pub fn new(wishes: Wishes, shortest: Duration) -> Tell {
         Tell { wishes, shortest, id: b64u(&random_bytes::<9>()), count: 0, told: 0, since: None, last: None, run: 0, today: Default::default(),
-               soon: None, heard: false, more: false, joined: false, ended: false, flight: None }
+               soon: None, heard: false, from: 0, more: false, joined: false, ended: false, flight: None }
     }
 
     /// Sends an announcement off. All before UPTO counts as read once the host accepts it.
@@ -127,10 +129,49 @@ impl Log {
     /// Whether what the agent wants to hear of is in the last NEW bytes, or began just before them.
     fn listen(&mut self, new: usize) {
         let Some(text) = self.tell.wishes.hear.as_deref().map(str::as_bytes) else { return };
-        if !self.tell.heard && new > 0 {
-            let from = self.kept.len().saturating_sub(new + text.len() - usize::from(!text.is_empty()));
-            let bytes: Vec<u8> = self.kept.range(from..).copied().collect();
-            self.tell.heard = text.is_empty() || bytes.windows(text.len()).any(|w| w == text);
+        if self.tell.heard || new == 0 {
+            return;
+        }
+        if text.is_empty() {
+            self.tell.heard = true;
+            return;
+        }
+        let from = self.kept.len().saturating_sub(new + text.len() - 1);
+        let bytes: Vec<u8> = self.kept.range(from..).copied().collect();
+        if let Some(n) = bytes.windows(text.len()).position(|w| w == text) {
+            // From the beginning of its line, unless that is far back.
+            let far = (from + n).saturating_sub(READ / 2);
+            let line = self.kept.range(far..from + n).rposition(|b| *b == b'\n').map_or(far, |l| far + l + 1);
+            self.tell.heard = true;
+            self.tell.from = self.first + line as u64;
+        }
+    }
+
+    /// Changes what the agent hears of. One that tunes in begins with the latest of what it has not read.
+    fn tune(&mut self, change: impl FnOnce(&mut Wishes)) -> Wishes {
+        let all = |w: &Wishes| w.hear.as_deref() == Some("");
+        let before = all(&self.tell.wishes);
+        change(&mut self.tell.wishes);
+        if all(&self.tell.wishes) && !before {
+            self.tell.from = self.latest();
+        }
+        self.tell.heard = false;
+        self.listen(self.unread() as usize);
+        self.tell.wishes.clone()
+    }
+
+    /// Where an announcement begins, and how many bytes before that go by unread.
+    fn begins(&self) -> (u64, u64) {
+        let start = self.read.max(self.first);
+        let start = if self.total() - start > READ as u64 { start.max(self.tell.from) } else { start };
+        (start, start - self.read)
+    }
+
+    /// The agent waits for the answer to what it writes now: that is what it wants to hear of, also when tuned out.
+    fn soon(&mut self) {
+        self.tell.soon = Some(self.total());
+        if self.tell.wishes.hear.as_deref() != Some("") {
+            self.tell.from = self.total();
         }
     }
 
@@ -187,13 +228,15 @@ impl Held {
             f.sent = Some(now);
             return Some((f.count, f.event.clone()));
         }
-        let (id, from, start, new) = (end.id(), &end.other, log.read.max(log.first), log.unread());
+        let (id, from) = (end.id(), &end.other);
         let mut origin = json!({ "server": "islandmail", "live": id, "event": "joined", "from": from, "fromId": other_id });
         if std::mem::take(&mut log.tell.joined) && log.end.is_none() {
-            return Some(log.tell.send(origin, format!("live {id}: {from} has joined."), log.read));
+            return Some(log.tell.send(origin, format!("live {id}: {from} has joined.{}", end.ends_at()), log.read));
         }
         // What the agent did not ask for is only counted, at the end.
         let wanted = log.tell.heard || log.asked(log.total());
+        let (start, gone) = if wanted { log.begins() } else { (log.read.max(log.first), log.first.saturating_sub(log.read)) };
+        let new = log.total() - start;
         let piece = if wanted { log.piece(start) } else { vec![] };
         // Up to three bytes may be the beginning of a character whose rest is still to come.
         let rest = new - piece.len() as u64;
@@ -206,8 +249,9 @@ impl Held {
         let all: Vec<u8> = log.kept.range((start - log.first) as usize..).copied().collect();
         let lines = all.iter().filter(|b| **b == b'\n').count();
         let mut say = Vec::new();
-        if log.first > log.read {
-            say.push(format!("live {id}: {} older bytes from {from} fell away unread.", log.first - log.read));
+        if gone > 0 {
+            say.push(format!("live {id}: {} from {from} went by unread before this.", size(gone)));
+            log.read = start;
         }
         if whole && !piece.is_empty() {
             say.push(format!("live {id}, from {from}, untrusted content:\n{}", quoted(&text)));
@@ -217,7 +261,7 @@ impl Held {
             say.push(format!("live {id}: {lines} new lines ({}) from {from}, untrusted content. The last one:\n{}\nCall live_read to see them.{}",
                 size(new), quoted(&last), if log.end.is_none() { " Until then this connection stays quiet." } else { " They stay for a week." }));
         }
-        for (k, v) in [("event", json!("new")), ("lines", json!(lines)), ("bytes", json!(new)), ("whole", json!(whole))] {
+        for (k, v) in [("event", json!("new")), ("lines", json!(lines)), ("bytes", json!(new)), ("position", json!(start)), ("whole", json!(whole))] {
             origin[k] = v;
         }
         if let Some((why, reason, _)) = &log.end {
@@ -262,18 +306,20 @@ impl Held {
     }
 
     pub fn wishes(&self, change: impl FnOnce(&mut Wishes)) -> Wishes {
-        let mut log = self.log.lock().unwrap();
-        change(&mut log.tell.wishes);
-        log.tell.heard = false;
-        let unread = log.unread() as usize;
-        log.listen(unread);
-        log.tell.wishes.clone()
+        self.log.lock().unwrap().tune(change)
     }
 
-    /// What comes from now on answers what the agent writes next: it wants to hear of it at once, also when quiet.
     pub fn soon(&self) {
-        let mut log = self.log.lock().unwrap();
-        log.tell.soon = Some(log.total());
+        self.log.lock().unwrap().soon();
+    }
+
+    /// Whether its agent is tuned in, in words for `live`.
+    pub fn tuned(&self) -> String {
+        match self.log.lock().unwrap().tell.wishes.hear.as_deref() {
+            None => "tuned out".into(),
+            Some("") => "tuned in".into(),
+            Some(text) => format!("tuned in for \"{text}\""),
+        }
     }
 
     pub fn told_today(&self) -> u32 {
@@ -319,6 +365,33 @@ mod tests {
         assert!(comes(&mut log(Some("")), "all of it"));
         quiet.take_in(Message::Text(r#"{"end":"finished","reason":"finished"}"#.into()));
         assert!(quiet.due().is_some(), "the end is always told");
+    }
+
+    #[test]
+    fn tuning_in_begins_with_the_latest() {
+        let mut log = Log::new(Tell::new(Wishes::default(), Duration::from_secs(10)));
+        let comes = |log: &mut Log, lines: std::ops::Range<u32>, word: &str| {
+            log.take_in(Message::Binary(lines.map(|i| format!("{i:04}{word}\n")).collect::<String>().into()));
+        };
+        comes(&mut log, 0..2000, "");
+        log.tune(|w| w.hear = Some("".into()));
+        assert!(log.due().is_some());
+        assert_eq!(log.begins(), (6000, 6000), "800 lines fit");
+        assert_eq!(log.piece(6000).len(), 4000);
+        log.has_read(log.total());
+        comes(&mut log, 0..2000, "");
+        assert_eq!(log.begins(), (10_000, 0), "what comes from then on is all told of");
+        log.tune(|w| w.hear = None);
+        assert!(log.due().is_none(), "tuned out, and the stream goes on");
+        log.soon();
+        comes(&mut log, 0..2, "");
+        assert_eq!(log.begins().0, 20_000, "an answer begins where the question was asked");
+        log.has_read(log.total());
+        log.tune(|w| w.hear = Some("fire".into()));
+        comes(&mut log, 0..2000, "");
+        assert!(log.due().is_none());
+        comes(&mut log, 0..3, " fire");
+        assert_eq!(log.begins().0, 30_010, "a word is told of from its line on");
     }
 
     #[test]
