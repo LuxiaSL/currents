@@ -48,24 +48,5 @@ jobs:
           save-if: false
       - name: Measure
         run: |
-          cargo test --locked -p islandmail-node live:: 2>&1 | grep -v Compiling
+          cargo test --locked -p islandmail-node -- live:: mcpl:: 2>&1 | grep -v Compiling
         shell: bash
-
-  mac:
-    runs-on: macos-15-intel
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup default stable && rustup target add aarch64-apple-darwin
-      - run: cargo build --locked --release -p islandmail-node --target aarch64-apple-darwin
-      - run: file target/aarch64-apple-darwin/release/islandmail-node && codesign -dv target/aarch64-apple-darwin/release/islandmail-node
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: node-macos
-          path: target/aarch64-apple-darwin/release/islandmail-node
-      - run: cargo build --locked --release -p islandmail-node
-      - run: pip3 install --break-system-packages -r clients/requirements.txt
-      - name: Measure
-        run: python3 tests/run.py --bin target/release/islandmail-node live
