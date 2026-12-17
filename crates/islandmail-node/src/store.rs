@@ -72,7 +72,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS messages_agent_sig ON messages(agent_sig) WHER
 CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL,
   size INTEGER NOT NULL, key TEXT NOT NULL, created INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS messages_day ON messages (day, env_id);
+-- A day's ids with what decides whether a peer is told them (`Served::sql`), so that sync does not read each message's
+-- row for them. It took the place of `messages_day`.
+CREATE INDEX IF NOT EXISTS messages_served ON messages (day, env_id, node, ts, received);
+DROP INDEX IF EXISTS messages_day;
 CREATE INDEX IF NOT EXISTS messages_sender ON messages (sender_sub, ts);
 -- The few rows that carry attachments (`NAMING`).
 CREATE INDEX IF NOT EXISTS messages_blobs ON messages (blobs) WHERE blobs != '[]';
