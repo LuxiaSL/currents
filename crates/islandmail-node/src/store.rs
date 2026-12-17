@@ -755,6 +755,13 @@ impl Store {
             tx.execute_batch(ROOM_VIS_FILL)?;
             tx.execute("INSERT INTO settings (k, v) VALUES ('room_vis', '1')", [])?;
         }
+        // v0.2.0 to v0.4.1 converted a v0.1 store without the trigger `queue_missing_blobs`, back only at the next start: queue
+        // once what came meanwhile. An attachment dropped on purpose went with the last message naming it, so none returns.
+        if !tx.prepare("SELECT 1 FROM settings WHERE k = 'blobs_queued'")?.exists([])? {
+            tx.execute(&format!("INSERT OR IGNORE INTO pending_blobs SELECT b.value FROM {NAMING}
+                                 AND NOT EXISTS (SELECT 1 FROM blobs WHERE id = b.value)"), [])?;
+            tx.execute("INSERT INTO settings (k, v) VALUES ('blobs_queued', '1')", [])?;
+        }
         tx.commit()?;
         // On its own: within the transaction, undoing this one step would take as much memory as the old table is large.
         // A start that ended before it leaves the table to the next one.
@@ -3333,7 +3340,14 @@ mod tests {
         assert_eq!(reopened.missing_blobs("a", 1)?, ["d"]);
         assert!(reopened.missing_blobs("d", 1)?.is_empty());
         assert_eq!(reopened.missing_blobs("", 1)?, ["a"]);
+        // A store converted from v0.1 by v0.2.0 to v0.4.1 may lack some in its queue: they are queued once.
+        reopened.conn().execute_batch("DELETE FROM pending_blobs; DELETE FROM settings WHERE k = 'blobs_queued'")?;
         drop(reopened);
+        let caught_up = Store::open(&path)?;
+        assert_eq!(caught_up.missing_blobs("", 10)?, ["a", "d"], "not those it holds");
+        caught_up.conn().execute("DELETE FROM pending_blobs", [])?;
+        drop(caught_up);
+        assert!(Store::open(&path)?.missing_blobs("", 10)?.is_empty(), "once");
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -3429,8 +3443,13 @@ mod tests {
             plain.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, env_id TEXT NOT NULL UNIQUE,
                 day TEXT NOT NULL, ts TEXT NOT NULL, sender TEXT NOT NULL, sender_sub TEXT NOT NULL, recipient TEXT NOT NULL,
                 thread TEXT NOT NULL, mode TEXT NOT NULL, text TEXT, parents TEXT NOT NULL, env TEXT NOT NULL,
-                received INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'mail', ck TEXT);
+                received INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'mail', ck TEXT, blobs TEXT NOT NULL DEFAULT '[]');
                 CREATE INDEX messages_thread ON messages (thread, id);
+                CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL);
+                CREATE TABLE pending_blobs (id TEXT PRIMARY KEY) WITHOUT ROWID;
+                CREATE TRIGGER queue_missing_blobs AFTER INSERT ON messages WHEN NEW.blobs != '[]' BEGIN
+                  INSERT OR IGNORE INTO pending_blobs SELECT value FROM json_each(NEW.blobs)
+                  WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id=value); END;
                 INSERT INTO messages (id, env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, parents, env, received)
                   VALUES (7, 'e7', '2026-12-01', '2026-12-01T00:00:00Z', 'a', 's', 'b', 't', 'members', 'hi', '[]',
                           '{\"node\":\"n1\",\"pad\":\"x\"}', 1);
@@ -3450,7 +3469,11 @@ mod tests {
         assert!(missing_indexes(&db)?.is_empty());
         db.execute("DELETE FROM messages WHERE id = 7", [])?;
         assert_eq!(db.query_row("SELECT count(*) FROM envelopes", [], |r| r.get::<_, i64>(0))?, 0, "an envelope goes with its row");
+        assert!(!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'messages_v1'")?.exists([])?);
+        db.execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, parents, received, blobs)
+                    VALUES ('e8', '', '', '', '', '', '', 'members', '[]', 0, '[\"late\"]')", [])?;
         drop(db);
+        assert_eq!(store.missing_blobs("", 10)?, ["late"], "attachments are queued before the next start too");
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())
