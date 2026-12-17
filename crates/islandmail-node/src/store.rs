@@ -218,6 +218,8 @@ pub(crate) const READERS: usize = 4;
 /// The WAL's size from which a write empties it first (`empty_wal`). SQLite's own checkpoints wait for no read, so busy
 /// readers would let it grow without end.
 const WAL_MAX: u64 = 64 << 20;
+/// When it could not be emptied, a write tries again once it has grown by this much.
+const WAL_STEP: u64 = 1 << 20;
 /// Rows dropped in one transaction (`Store::prune_sealed`), and the pause that lets waiting writers in after each.
 const PRUNE_ROWS: usize = 200;
 const PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
@@ -797,8 +799,9 @@ impl Store {
         off_the_workers();
         let db = self.db.lock().unwrap();
         let size = || std::fs::metadata(&self.wal).map_or(0, |m| m.len());
-        // If it can't be emptied, only once more was written: many callers write nothing, as for a certificate already here.
-        if size() >= WAL_MAX && size() != self.wal_stuck.load(std::sync::atomic::Ordering::Relaxed) {
+        // While a long read keeps it from being emptied, not every write waits for that read, nor do the many callers that
+        // write nothing, as for a certificate already here.
+        if size() >= WAL_MAX && size() >= self.wal_stuck.load(std::sync::atomic::Ordering::Relaxed) + WAL_STEP {
             let _ = empty_wal(&db);
             self.wal_stuck.store(size(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -2240,14 +2243,26 @@ fn set_key(db: &Connection, keys: &StoreKeys) -> Result<()> {
     Ok(())
 }
 
-/// Waits up to 5 s for the reads under way, then empties the WAL. It asks every millisecond, without SQLite's own waiting:
-/// that is for one read slot, which new reads, though they do no harm, can keep taking.
+/// Copies the WAL into the store, waits up to 5 s in all for the reads under way, then empties it. The copying takes what
+/// the disk needs and is not counted: once it is done, only reads that began before are waited for. It asks every
+/// millisecond, without SQLite's own waiting: that is for one read slot, which new reads, though they do no harm, can keep
+/// taking.
 fn empty_wal(db: &Connection) -> rusqlite::Result<()> {
     use std::time::{Duration, Instant};
     let patience = Duration::from_secs(5);
-    let until = Instant::now() + patience;
+    let (mut until, mut copied) = (Instant::now() + patience, 0);
     db.busy_timeout(Duration::ZERO)?;
-    while db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |busy| busy.get(0)).unwrap_or(false) && Instant::now() < until {
+    loop {
+        let asked = Instant::now();
+        let answer = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(2)?)));
+        let Ok((true, pages)) = answer else { break };
+        if pages > copied {
+            copied = pages;
+            until += asked.elapsed();
+        }
+        if Instant::now() >= until {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
     db.busy_timeout(patience)
@@ -2929,7 +2944,7 @@ mod tests {
     }
 
     #[test]
-    fn a_call_that_writes_nothing_does_not_wait_for_a_stuck_wal_again() -> Result<()> {
+    fn a_stuck_wal_holds_up_one_call_not_each() -> Result<()> {
         let s = derived_store()?;
         let path = std::path::PathBuf::from(s.conn().path().unwrap());
         assert!(s.use_token("a", "once", 0, 0)?);
@@ -2939,6 +2954,7 @@ mod tests {
         assert!(!s.use_token("a", "once", 0, 0)?);
         let start = std::time::Instant::now();
         for _ in 0..3 { assert!(!s.use_token("a", "once", 0, 0)?); }
+        for i in 0..3 { s.put_blob(&format!("small{i}"), b"x", 0)?; }
         assert!(start.elapsed().as_secs() < 5, "waited {:?}", start.elapsed());
         // Once the read is over and more was written, the next call empties it.
         reader.execute_batch("COMMIT")?;
