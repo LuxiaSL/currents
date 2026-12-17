@@ -67,8 +67,8 @@ class Host:
         wait_for(lambda: n in self.answers, timeout=30, every=0.02)
         return self.answers.get(n, {}).get("result", {})
 
-    def call(self, name, **args):
-        r = self.ask("tools/call", {"name": name, "arguments": args})
+    def call(self, tool, **args):
+        r = self.ask("tools/call", {"name": tool, "arguments": args})
         return r["content"][0]["text"] if r else "no answer"
 
     def told(self, text, timeout=20, kind="live"):
