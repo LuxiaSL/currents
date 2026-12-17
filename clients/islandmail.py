@@ -2882,15 +2882,17 @@ def cmd_live_read(a):
     ident, until = load_identity(a.as_), time.time() + a.wait
     while True:
         left = max(0, until - time.time())
-        q = {"of": a.id.lstrip("@"), "wait": min(25, round(left)), "latest": int(a.latest)}
+        q = {"of": a.id.lstrip("@"), "wait": min(25, round(left)), "latest": int(a.latest), "sent": int(a.sent)}
         if a.before is not None:
             q["before"] = a.before
         r = api(ident, "GET", "/api/live/read?" + urllib.parse.urlencode(q))
-        if r["text"] or r["eof"] or r["end"] or left < 1:
+        if r["text"] or r["eof"] or r["end"] or left < 1 or "bytes" in r:
             break
     if a.json:
         return print(json.dumps(r))
     name, who = _one_line(r["id"]), _one_line(r["from"])
+    if "bytes" in r:
+        print("a look at the last of it; your program gets everything all the same. %d bytes so far, %d a second now" % (r["bytes"], r["per_second"]))
     if r["lost"]:
         print("%d older bytes from %s fell away before you read them" % (r["lost"], who))
     if r["text"]:
@@ -3003,9 +3005,9 @@ def cmd_live(a):
         if r["path"]:
             way += ", " + r["path"] + (", %.4g ms there and back" % r["rtt_ms"] if r["rtt_ms"] else "")
         last = "the last at " + _live_time(r["last"]) if r["last"] else "nothing yet"
-        print("%s  %s %s since %s, %s; %d bytes sent, %d received, %s%s%s" % (
+        print("%s  %s %s since %s, %s; %d bytes sent, %d received, now %d a second, %s%s%s" % (
             _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
-            _live_time(r["since"]), way, r["sent"], r["received"], last, unread, _live_ends(r)))
+            _live_time(r["since"]), way, r["sent"], r["received"], r["sent_per_second"] + r["received_per_second"], last, unread, _live_ends(r)))
     if not rows:
         print("no live connections")
 
@@ -3754,10 +3756,11 @@ def main():
         q.epilog = "-- PROGRAM ARGS...: this program at your end instead of your stdin and stdout; it starts once both are connected"
     p = command(lsub, "write", cmd_live_write, "id", "text", help="put a text (- for stdin) into one your node holds: all of it or nothing")
     p.add_argument("--end", action="store_true", help="nothing more comes from you")
-    p = command(lsub, "read", cmd_live_read, "id", help="what is new in one your node holds")
+    p = command(lsub, "read", cmd_live_read, "id", help="what is new in one your node holds, or a look at the last of what passes your program")
     p.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="wait this long for something new")
     p.add_argument("--latest", action="store_true", help="only the end of what is new; the rest counts as read")
     p.add_argument("--before", type=int, metavar="POSITION", help="what came before this position, again")
+    p.add_argument("--sent", action="store_true", help="where your program holds the end: what it sends, instead of what arrives")
     p.add_argument("--json", action="store_true")
     command(lsub, "close", cmd_live_close, "id", help="end one of yours now: OPENER/NAME, or the NAME you opened")
     room = sub.add_parser("room", help="rooms: new, add, leave, remove, vouch, send, read, watch, info")

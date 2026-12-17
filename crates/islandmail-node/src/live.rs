@@ -12,6 +12,7 @@ mod held;
 mod tell;
 pub mod tools;
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
@@ -73,6 +74,8 @@ const EARLY: usize = 1 << 20;
 const MAX_READ_WAIT: u64 = 25;
 /// An open connection that nobody has joined is over after this. A joined one has no end of its own.
 const UNJOINED_MS: i64 = 24 * 3600 * 1000;
+/// The time over which the pace of a stream is taken.
+const PACE_MS: f64 = 3000.0;
 /// How often the clock is looked at while waiting for a time of day: a machine that slept has missed it by no more.
 const LOOK: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(60) };
 
@@ -195,8 +198,8 @@ pub struct End {
     gets: bool,
     since: i64,
     joined: AtomicBool,
-    sent: AtomicU64,
-    received: AtomicU64,
+    sent: Flow,
+    received: Flow,
     /// When something last came through, either way; 0: nothing yet.
     last: AtomicI64,
     /// Where the opener waits for the one join it allows.
@@ -207,6 +210,59 @@ pub struct End {
     held: Option<Arc<held::Held>>,
     /// Once joined: None when the other agent is on this node.
     conn: OnceLock<Option<WeakConnectionHandle>>,
+}
+
+/// What passed an end one way: how much, how fast, and the last of it, for a look that takes nothing from the program
+/// at that end.
+#[derive(Default)]
+struct Flow {
+    bytes: AtomicU64,
+    now: Mutex<Now>,
+}
+
+#[derive(Default)]
+struct Now {
+    last: VecDeque<u8>,
+    /// Bytes a second, over the last few seconds, as it was at this time.
+    pace: f64,
+    at: i64,
+}
+
+impl Now {
+    fn slowed(&self) -> f64 {
+        self.pace * (-((clock() - self.at).max(0) as f64) / PACE_MS).exp()
+    }
+}
+
+impl Flow {
+    fn pass(&self, data: &[u8]) {
+        self.bytes.fetch_add(data.len() as u64, Relaxed);
+        let mut now = self.now.lock().unwrap();
+        now.pace = now.slowed() + data.len() as f64 * 1000.0 / PACE_MS;
+        now.at = clock();
+        now.last.extend(&data[data.len().saturating_sub(held::READ)..]);
+        let over = now.last.len().saturating_sub(held::READ);
+        now.last.drain(..over);
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(Relaxed)
+    }
+
+    fn per_second(&self) -> u64 {
+        self.now.lock().unwrap().slowed().round() as u64
+    }
+
+    /// The last of it, from the start of a line if one starts there, and the position of its first byte.
+    fn latest(&self) -> (u64, String) {
+        let last: Vec<u8> = self.now.lock().unwrap().last.iter().copied().collect();
+        let start = self.bytes().saturating_sub(last.len() as u64);
+        let skip = if start == 0 { 0 } else {
+            let line = last.iter().position(|b| *b == b'\n').map(|n| n + 1).filter(|n| *n < last.len());
+            line.unwrap_or_else(|| last.iter().take_while(|b| **b & 0xC0 == 0x80).count()) // no half character
+        };
+        (start + skip as u64, String::from_utf8_lossy(&last[skip..]).into_owned())
+    }
 }
 
 /// The near side of an end: what its agent puts in, and where what arrives goes.
@@ -234,9 +290,20 @@ impl End {
         format!("{}/{}", self.opener, self.name)
     }
 
-    fn moved(&self, count: &AtomicU64, bytes: usize) {
-        count.fetch_add(bytes as u64, Relaxed);
+    fn moved(&self, flow: &Flow, data: &[u8]) {
+        flow.pass(data);
         self.last.store(clock(), Relaxed);
+    }
+
+    /// The last of what passes here, for the agent whose program holds this end: what arrives, or (SENT, and where
+    /// nothing arrives) what the program sends.
+    fn look(&self, sent: bool) -> Value {
+        let (flow, from) = if sent || !self.gets { (&self.sent, &self.who.name) } else { (&self.received, &self.other) };
+        let (position, text) = flow.latest();
+        json!({
+            "id": self.id(), "from": from, "text": text, "position": position, "lost": 0, "unread": 0,
+            "joined": self.joined.load(Relaxed), "eof": false, "end": null, "bytes": flow.bytes(), "per_second": flow.per_second(),
+        })
     }
 
     fn until(&self) -> Option<i64> {
@@ -668,7 +735,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             while let Some(m) = stream.next().await {
                 match m {
                     Message::Binary(b) if open => match send.write_all(&b).await {
-                        Ok(()) => end.moved(&end.sent, b.len()),
+                        Ok(()) => end.moved(&end.sent, &b),
                         Err(_) => open = false, // `closed` below says why
                     },
                     Message::Text(_) if open => {
@@ -688,7 +755,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                 if !end.gets { break true; }
                 match recv.read(&mut buf).await {
                     Ok(n) if n > 0 => {
-                        end.moved(&end.received, n);
+                        end.moved(&end.received, &buf[..n]);
                         sink.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.ok()?;
                     }
                     Ok(_) if conn.cut() => break false,
@@ -836,7 +903,7 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
     let (me, holds) = (who.name.clone(), held.is_some());
     let seat = Seat::take(node, End {
         who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, puts, gets, since: clock(), joined: false.into(),
-        sent: 0.into(), received: 0.into(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: until.into(), held, conn: OnceLock::new(),
+        sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: until.into(), held, conn: OnceLock::new(),
     }, holds)?;
     let id = seat.end.id();
     let (can, plug) = match (puts, gets) {
@@ -861,7 +928,7 @@ async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, held: Opti
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
         who: who.clone(), other: opener.clone(), keys, opener: opener.clone(), name: name.clone(), puts, gets, since: clock(),
-        joined: joined.into(), sent: 0.into(), received: 0.into(), last: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until: until.into(), held,
+        joined: joined.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until: until.into(), held,
         conn: OnceLock::new(),
     };
     // Its place here comes first: a join this node could not keep would use up the opener's connection.
@@ -953,11 +1020,13 @@ pub async fn write(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
     Ok(json_resp(held(&end)?.write(&end, &body, p.get("end").is_some_and(|v| v == "1"))?, 200))
 }
 
-/// GET /api/live/read?of=ID&wait=SECONDS&latest=1&before=POSITION: what is new since the last read (`Held::read`).
+/// GET /api/live/read?of=ID&wait=SECONDS&latest=1&before=POSITION: what is new since the last read (`Held::read`). Where
+/// a program holds the end (&sent=1): a look at the last of it (`End::look`).
 pub async fn read(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
     let end = find(&s.node, &who, p.get("of").map_or("", |v| v.trim()))?;
-    let held = held(&end)?;
+    let yes = |k: &str| p.get(k).is_some_and(|v| v == "1");
+    let Some(held) = &end.held else { return Ok(json_resp(end.look(yes("sent")), 200)) };
     let number = |k: &str| p.get(k).and_then(|v| v.trim().parse::<u64>().ok());
     let wait = tokio::time::sleep(Duration::from_secs(number("wait").unwrap_or(0).min(MAX_READ_WAIT)));
     tokio::pin!(wait);
@@ -965,7 +1034,7 @@ pub async fn read(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuer
         let news = held.news.notified();
         tokio::pin!(news);
         news.as_mut().enable(); // before looking, so nothing that arrives in between is missed
-        let r = held.read(&end, number("before"), p.get("latest").is_some_and(|v| v == "1"));
+        let r = held.read(&end, number("before"), yes("latest"));
         let over = !r["end"].is_null() && r["unread"] == 0;
         if over && number("before").is_none() {
             s.node.live.lock().unwrap().retain(|e| !Arc::ptr_eq(e, &end)); // it knows the end and has read all
@@ -987,7 +1056,7 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     forget(&mut ends);
     let rows: Vec<Value> = mine(&ends, &who).map(|e| (e, e.path())).map(|(e, path)| json!({
         "path": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "since": e.since,
-        "sent": e.sent.load(Relaxed), "received": e.received.load(Relaxed), "unread": e.held.as_ref().map(|h| h.unread()),
+        "sent": e.sent.bytes(), "received": e.received.bytes(), "sent_per_second": e.sent.per_second(), "received_per_second": e.received.per_second(), "unread": e.held.as_ref().map(|h| h.unread()),
         "last": Some(e.last.load(Relaxed)).filter(|t| *t > 0), "until": e.until(),
     })).collect();
     json_resp(json!({ "connections": rows }), 200)
@@ -1164,7 +1233,7 @@ mod tests {
         let seat = Seat::take(&node, End {
             who: Caller { key: "none".into(), name: "alice".into(), sub: "agent:alice".into(), exp_ms: i64::MAX }, opener: "alice".into(),
             name: "x".into(), other: "bob".into(), keys: vec![Seed::generate().public()], puts: true, gets: true, since: 0,
-            joined: false.into(), sent: 0.into(), received: 0.into(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX.into(), held: None,
+            joined: false.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX.into(), held: None,
             conn: OnceLock::new(),
         }, false).ok().context("a place")?;
         let here = endpoint(&mine).await?;

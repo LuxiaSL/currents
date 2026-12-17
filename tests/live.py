@@ -170,6 +170,12 @@ def main():
             trips.append(1000 * (time.perf_counter() - start))
         check("a program at the other end answers every line", len(trips) == 100,
               "there and back: median %.1f ms, slowest %.1f" % (statistics.median(trips or [0]), max(trips or [0])))
+        looks = [net.client(h, "--as", who, "live", "read", "alice/talk", *sent)[1] for h, who in (("a", "alice"), ("b", "bob")) for sent in ((), ("--sent",))]
+        check("both can look at the last of what passes their programs", all(("> LINE 99" in out) == shouted and ("> line 99" in out) != shouted
+              and "a second now" in out for out, shouted in zip(looks, (True, False, False, True))), "\n".join(looks))
+        x.stdin.write(b"after the look\n")
+        x.stdin.flush()
+        check("and a look takes nothing away", x.stdout.readline().strip() == b"AFTER THE LOOK")
         x.stdin.close()
         check("the end of one side's input ends the program and then both sides", ended(x) == 0 and ended(y) == 7,
               "%s %s %s" % (x.said, y.said, y.returncode))

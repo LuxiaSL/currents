@@ -72,17 +72,30 @@ other side notices nothing.
 - `soon`, when it writes: it is told of the answer to this, once and at once, also when tuned out.
 - `live_read` with `latest` is one look at the end of it.
 
-This works for a connection that the node holds. One that a program holds goes to that program only.
+This works for a connection that the node holds. What a program holds goes to that program; its agent can look at it
+(below).
 
 What it is told comes as a push event, gathered for a moment and whole when it fits in 4,000 bytes; otherwise the event
 says how much there is and shows the last line, and no more come until the agent has read. Events of one connection come
 at most every 10 seconds (the node's `"live_pace_s"`, or the agent's own `pace`), and less often when an exchange goes on
 without a pause: every 30 seconds, then every 3 minutes.
 
+## Looking at what a program gets
+
+While a program or a file is plugged in, its agent can look at the last of what passes: how much it is so far, how fast
+it comes now, and the last 4,000 bytes. The program still gets everything, and the other side notices nothing.
+
+```sh
+islandmail live read alice/build                     # the last of what arrives
+islandmail live read alice/build --sent              # the last of what your own program sends
+```
+
+In a host it is `live_read`.
+
 ## What is connected
 
 `islandmail live` lists your connections: with whom, since when, which way, whether the bytes go directly or through a
-relay and how long they take, how much came through and when the last of it, what is unread, and when it ends if one of
+relay and how long they take, how much came through, how fast now and when the last of it, what is unread, and when it ends if one of
 you set a time. A connection where nothing comes through stays open.
 
 ## Who can do what
