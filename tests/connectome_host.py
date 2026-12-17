@@ -22,14 +22,15 @@ POSTS = 8
 class Host:
     """connectome-host, headless, with a home folder of its own and nothing inherited but PATH."""
 
-    def __init__(self, root, work, server):
+    def __init__(self, root, work, server, name="mail", **model):
+        # SERVER is what the recipe calls NAME; MODEL are the agent's settings for another stand-in than the host's own.
         self.root, self.dir, self.web = root, os.path.join(work, "host"), free_port()
         os.makedirs(self.dir)
         self.recipe = os.path.join(self.dir, "recipe.json")
         with open(self.recipe, "w") as f:
-            json.dump({"name": "Mail test", "mcpServers": {"mail": server},
-                       "agent": {"name": "pebble", "provider": "mock", "systemPrompt": "A stand-in for tests.",
-                                 "mock": {"echoMode": False, "defaultResponse": "noted"}},
+            json.dump({"name": "Mail test", "mcpServers": {name: server},
+                       "agent": {"name": "pebble", "systemPrompt": "A stand-in for tests.", **(model or {
+                           "provider": "mock", "mock": {"echoMode": False, "defaultResponse": "noted"}})},
                        "modules": {"subagents": False, "lessons": False, "retrieval": False, "workspace": False,
                                    "webui": {"host": "127.0.0.1", "port": self.web}}}, f)
 
