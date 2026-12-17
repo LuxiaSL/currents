@@ -2417,11 +2417,15 @@ pub fn backup(path: &Path, dest: &Path) -> Result<()> {
     let full = plain_absolute(path)?;
     anyhow::ensure!(full.is_file(), "{}: mail store does not exist", full.display());
     anyhow::ensure!(!dest.is_dir(), "{}: backup destination is a directory", dest.display());
-    if dest.exists() && plain_absolute(dest).ok().as_deref() == Some(full.as_path()) {
-        anyhow::bail!("{}: backup destination must differ from the live store", dest.display());
-    }
-    let keys = StoreKeys::load(path)?;
+    let src_dir = full.parent().context("mail store has no parent directory")?;
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent_full = plain_absolute(parent).with_context(|| format!("resolving {}", parent.display()))?;
+    let src_canon = std::fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
+    let parent_canon = std::fs::canonicalize(&parent_full).unwrap_or_else(|_| parent_full.clone());
+    anyhow::ensure!(!parent_canon.starts_with(&src_canon),
+                    "{}: backup destination must be outside the store's data folder ({})",
+                    dest.display(), src_dir.display());
+    let keys = StoreKeys::load(path)?;
     let name = dest.file_name().context("backup destination must be a file path")?;
     let tmp = parent.join(format!(".{}.tmp-{}", name.to_string_lossy(), islandmail_core::b64u(&islandmail_core::random_bytes::<6>())));
     let res = (|| -> Result<()> {
@@ -3173,9 +3177,11 @@ mod tests {
 
     #[test]
     fn backup_copies_a_live_wal_store_encrypted_at_rest() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("mail-backup-ü#?%-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
-        std::fs::create_dir(&dir)?;
-        let path = dir.join("mail.sqlite");
+        let special = if cfg!(unix) { "ü#?%" } else { "ü#%" };
+        let dir = std::env::temp_dir().join(format!("mail-backup-{special}-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir)?;
+        let path = data_dir.join("mail.sqlite");
         // Missing store must fail without creating a key directory.
         assert!(backup(&path, &dir.join("out.sqlite")).is_err());
         assert!(!key_dir(&path).exists(), "backup of missing store must not create store.key");
@@ -3188,16 +3194,19 @@ mod tests {
              VALUES (42,'e42','2026-12-17','2026-12-17T00:00:00Z','a','s','b','t','members','secret wal body','[]',1,'[]')",
             [],
         )?;
-        let wal = dir.join("mail.sqlite-wal");
+        let wal = data_dir.join("mail.sqlite-wal");
         assert!(wal.metadata()?.len() > 0, "live write should be in the WAL");
         let wal_before = std::fs::read(&wal)?;
 
-        // Refuses overwriting the live store or a directory.
+        // Refuses any destination inside the store's data folder (live store, WAL, key dir) or a directory.
         assert!(backup(&path, &path).is_err());
+        assert!(backup(&path, &wal).is_err());
+        assert!(backup(&path, &key_dir(&path).join("store.key")).is_err());
         assert!(backup(&path, &dir).is_err());
 
         // Backs up cleanly beside the running store, including replacing an existing destination.
-        let restored_dir = dir.join("restored#1?%20");
+        let restored_name = if cfg!(unix) { "restored#1?%20" } else { "restored#1%20" };
+        let restored_dir = dir.join(restored_name);
         std::fs::create_dir(&restored_dir)?;
         let copy = restored_dir.join("mail.sqlite");
         backup(&path, &copy)?;
