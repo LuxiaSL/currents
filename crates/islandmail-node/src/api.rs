@@ -91,6 +91,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/live/write", axum::routing::post(crate::live::write))
         .route("/api/live/read", get(crate::live::read))
         .route("/api/live/close", axum::routing::post(crate::live::close))
+        .route("/api/live/mcpl", get(crate::live::friend::handler))
         .fallback(|| async { ApiError::new(404, "no such endpoint") })
         .with_state(state)
 }

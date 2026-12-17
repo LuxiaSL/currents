@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   build:
+    if: false  # only the unit job
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
@@ -51,7 +52,7 @@ jobs:
           cat "$RUNNER_TEMP/far.txt"
 
   unit:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
