@@ -14,7 +14,7 @@ pub mod tools;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,9 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use islandmail_core::addr::{norm, same};
 use islandmail_core::keys::{fmt_key, parse_key, PublicKey};
 use islandmail_core::sigs::agent_sign;
-use islandmail_core::{b64u, b64u_decode, now_millis, now_ts, random_bytes};
+#[cfg(not(test))]
+use islandmail_core::now_millis as clock;
+use islandmail_core::{b64u, b64u_decode, now_ts, random_bytes, ts_from_millis};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -40,6 +42,8 @@ use tokio::time::timeout;
 use crate::api::{blocking, json_resp, params, AppState};
 use crate::node::{ApiError, Caller, Node};
 use tell::Wishes;
+#[cfg(test)]
+use tests::clock;
 
 pub const LIVE_ALPN: &[u8] = b"islandmail/live/1";
 const MAX_HEAD: usize = 4096;
@@ -63,7 +67,10 @@ const CLOSE_WAIT: Duration = Duration::from_secs(10);
 const EARLY: usize = 1 << 20;
 /// The longest `read` waits for something new, under clients' usual 30 s HTTP timeouts.
 const MAX_READ_WAIT: u64 = 25;
-const DAY_MS: i64 = 24 * 3600 * 1000;
+/// An open connection that nobody has joined is over after this. A joined one has no end of its own.
+const UNJOINED_MS: i64 = 24 * 3600 * 1000;
+/// How often the clock is looked at while waiting for a time of day: a machine that slept has missed it by no more.
+const LOOK: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(60) };
 
 /// Close codes. The other node's words are never shown to an agent, only what this node makes of its code (`told`).
 const FINISHED: u32 = 200;
@@ -71,12 +78,14 @@ const ENDED: u32 = 1;
 const NOT_TRUSTED: u32 = 403;
 /// Nobody ended it: the network or a node is gone. A node that stops closes all its connections with this code.
 const LOST: u32 = 0;
-/// It lasted a day.
+/// The time that one of the two set for it is over.
 const OVERDUE: u32 = 408;
+/// Nobody joined it, so no other node hears this one.
+const UNJOINED: u32 = 404;
 
 /// The code in one word, for hosts and programs.
 fn reason(code: u32) -> &'static str {
-    match code { FINISHED => "finished", NOT_TRUSTED => "not_accepted", LOST => "lost", OVERDUE => "expired", _ => "ended" }
+    match code { FINISHED => "finished", NOT_TRUSTED => "not_accepted", LOST => "lost", OVERDUE => "expired", UNJOINED => "not_joined", _ => "ended" }
 }
 
 /// The joining node's request: WHO, one of its agents, joins the connection NAME that OPENER opened.
@@ -94,7 +103,7 @@ struct Ask {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Offer {
-    Yes { reads: bool, writes: bool, nonce: String, sig: String },
+    Yes { reads: bool, writes: bool, until: Option<i64>, nonce: String, sig: String },
     No,
 }
 
@@ -102,24 +111,48 @@ enum Offer {
 #[derive(Serialize, Deserialize)]
 struct Join {
     sig: String,
+    /// When it ends at the latest: the opener's time, or an earlier one.
+    until: Option<i64>,
 }
 
 /// What both agents sign, each in its role: who joins what of whom, between which two nodes, what the joining one may
-/// do, and a random value from each side, so a signature is good for this one connection and needs no clock.
+/// do, when it ends if one of them set a time, and a random value from each side, so a signature is good for this one
+/// connection and needs no clock.
 struct Terms<'a> {
     ask: &'a Ask,
     nodes: [String; 2],
     reads: bool,
     writes: bool,
+    until: Option<i64>,
     nonce: &'a str,
 }
 
 impl Terms<'_> {
     fn bytes(&self, role: &str) -> Vec<u8> {
         let a = self.ask;
-        serde_json::to_vec(&("islandmail/live/v1", role, &a.network, &a.opener, &a.name, &a.who, &self.nodes, self.reads, self.writes, &a.nonce, self.nonce))
+        serde_json::to_vec(&("islandmail/live/v1", role, &a.network, &a.opener, &a.name, &a.who, &self.nodes, self.reads, self.writes, self.until, &a.nonce, self.nonce))
             .expect("strings and booleans")
     }
+}
+
+/// A time to end at, as others see it: None when there is none (i64::MAX in here).
+fn limited(until: i64) -> Option<i64> {
+    Some(until).filter(|t| *t < i64::MAX)
+}
+
+/// Comes at TIME.
+async fn at(time: i64) {
+    loop {
+        let left = time - clock();
+        if left <= 0 { return }
+        tokio::time::sleep(LOOK.min(Duration::from_millis(left as u64))).await;
+    }
+}
+
+/// A moment, for an agent to read.
+fn moment(ms: i64) -> String {
+    let t = ts_from_millis(ms);
+    format!("{} {}Z", &t[..10], &t[11..16])
 }
 
 fn nonce() -> String {
@@ -160,11 +193,13 @@ pub struct End {
     joined: AtomicBool,
     sent: AtomicU64,
     received: AtomicU64,
+    /// When something last came through, either way; 0: nothing yet.
+    last: AtomicI64,
     /// Where the opener waits for the one join it allows.
     slot: Mutex<Option<oneshot::Sender<Line>>>,
     stop: Arc<Notify>,
-    /// When it ends at the latest: with the program's token, or a day after a held end began.
-    until: i64,
+    /// When it ends at the latest, if one of the two set a time (`limited`).
+    until: AtomicI64,
     held: Option<Arc<held::Held>>,
     /// Once joined: None when the other agent is on this node.
     conn: OnceLock<Option<WeakConnectionHandle>>,
@@ -193,6 +228,20 @@ impl End {
 
     fn id(&self) -> String {
         format!("{}/{}", self.opener, self.name)
+    }
+
+    fn moved(&self, count: &AtomicU64, bytes: usize) {
+        count.fetch_add(bytes as u64, Relaxed);
+        self.last.store(clock(), Relaxed);
+    }
+
+    fn until(&self) -> Option<i64> {
+        limited(self.until.load(Relaxed))
+    }
+
+    /// The time it ends at, as a sentence, if it has one.
+    fn ends_at(&self) -> String {
+        self.until().map_or(String::new(), |t| format!(" It ends at {} at the latest.", moment(t)))
     }
 
     /// How the bytes go now, and the milliseconds there and back.
@@ -251,11 +300,6 @@ impl Seat {
                               && fmt_key(&a.key) == self.end.who.key && (a.pinned || a.homes.contains(&me)))
             && other.is_none_or(|o| agents.iter().any(|a| same(&a.name, &self.end.other) && a.key == o.key && (a.homes.contains(&o.node) || a.pinned && o.node == me)))
     }
-
-    /// A yes lasts a day at most.
-    fn expires(&self) -> tokio::time::Sleep {
-        tokio::time::sleep(Duration::from_millis((self.end.until - now_millis()).max(0) as u64))
-    }
 }
 
 /// The agent at the other end as it proved itself: its key, and the node it is on.
@@ -280,6 +324,8 @@ fn forget(ends: &mut Vec<Arc<End>>) {
 /// The other side of a joined connection; dropping it closes the connection.
 struct Line {
     far: Far,
+    /// When it ends at the latest, by what both signed.
+    until: i64,
     conn: Conn,
     send: Pin<Box<dyn AsyncWrite + Send>>,
     recv: Pin<Box<dyn AsyncRead + Send>>,
@@ -288,13 +334,13 @@ struct Line {
 }
 
 impl Line {
-    fn quic(far: Far, conn: Connection, send: SendStream, recv: RecvStream) -> Line {
+    fn quic(far: Far, until: i64, conn: Connection, send: SendStream, recv: RecvStream) -> Line {
         let stopped = send.stopped();
-        Line { far, conn: Conn::Quic(conn), send: Box::pin(send), recv: Box::pin(recv), arrived: Box::pin(async move { stopped.await.is_ok() }) }
+        Line { far, until, conn: Conn::Quic(conn), send: Box::pin(send), recv: Box::pin(recv), arrived: Box::pin(async move { stopped.await.is_ok() }) }
     }
 
     /// Two ends on this node, for the agents with the keys ONE and TWO: each gets the line to the other.
-    fn near(me: PublicKey, one: PublicKey, two: PublicKey) -> [Line; 2] {
+    fn near(me: PublicKey, one: PublicKey, two: PublicKey, until: i64) -> [Line; 2] {
         let (a, b) = tokio::io::duplex(4 * CHUNK);
         let near = Arc::new(Near::default());
         let line = |far: PublicKey, side: usize, half: tokio::io::DuplexStream| {
@@ -304,7 +350,7 @@ impl Line {
                 let all = read.wait_for(|all| *all).await.is_ok();
                 all
             };
-            Line { far: Far { key: far, node: me }, conn: Conn::Near(near.clone(), side), send: Box::pin(send), recv: Box::pin(recv), arrived: Box::pin(arrived) }
+            Line { far: Far { key: far, node: me }, until, conn: Conn::Near(near.clone(), side), send: Box::pin(send), recv: Box::pin(recv), arrived: Box::pin(arrived) }
         };
         [line(two, 0, a), line(one, 1, b)]
     }
@@ -441,10 +487,11 @@ impl LiveProto {
         ensure!(ask.network == self.node.members.read().unwrap().network, "different network");
         let Some(end) = self.open_to(&ask, &peer) else { return write_head(&mut send, &Offer::No).await.map(|_| false) };
         let nonce = nonce();
-        let terms = Terms { ask: &ask, nodes: [fmt_key(&self.node.me()), fmt_key(&peer)], reads: end.puts, writes: end.gets, nonce: &nonce };
+        let mut terms = Terms { ask: &ask, nodes: [fmt_key(&self.node.me()), fmt_key(&peer)], reads: end.puts, writes: end.gets, until: end.until(), nonce: &nonce };
         let sig = sign(&self.node, &end.who, &terms.bytes("opener"))?;
-        write_head(&mut send, &Offer::Yes { reads: end.puts, writes: end.gets, nonce: nonce.clone(), sig }).await?;
+        write_head(&mut send, &Offer::Yes { reads: end.puts, writes: end.gets, until: terms.until, nonce: nonce.clone(), sig }).await?;
         let join: Join = read_head(&mut recv).await?;
+        terms.until = join.until;
         let key = signer(&self.node, &end.other, &peer, &join.sig, &terms.bytes("joiner")).filter(|k| end.keys.contains(k));
         let Some((key, slot)) = key.and_then(|k| Some((k, end.slot.lock().unwrap().take()?))) else {
             return write_head(&mut send, &false).await.map(|_| false);
@@ -453,8 +500,10 @@ impl LiveProto {
             *end.slot.lock().unwrap() = Some(slot); // it never heard the yes: the next try may join
             return Err(e);
         }
+        // The joining side may only have made it earlier.
+        let until = join.until.unwrap_or(i64::MAX).min(end.until.load(Relaxed));
         // An opener that has just left drops the line, which closes it.
-        drop(slot.send(Line::quic(Far { key, node: peer }, conn.clone(), send, recv)));
+        drop(slot.send(Line::quic(Far { key, node: peer }, until, conn.clone(), send, recv)));
         Ok(true)
     }
 }
@@ -493,38 +542,41 @@ impl ProtocolHandler for LiveProto {
     }
 }
 
-/// Asks at the node HOME: the joined line and what the asking agent may do, or None when it is not open to it there.
-async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who: &Caller, ask: &Ask) -> Result<Option<(Line, bool, bool)>> {
+/// Asks at the node HOME: the joined line, until UNTIL at the latest, and what the asking agent may do, or None when it is
+/// not open to it there.
+async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who: &Caller, ask: &Ask, until: i64) -> Result<Option<(Line, bool, bool)>> {
     let entry = node.members.read().unwrap().node_by_key(home).cloned().ok_or_else(|| anyhow!("it is not on this node's trust file"))?;
     let quick = QuicTransportConfig::builder().max_idle_timeout(Some(QUIET.try_into()?)).keep_alive_interval(QUIET / 4).build();
     let conn = dialer.connect(&entry, LIVE_ALPN, ConnectOptions::new().with_transport_config(quick)).await?;
     post_quantum(&conn)?;
     let (mut send, mut recv) = conn.open_bi().await?;
     write_head(&mut send, ask).await?;
-    let Offer::Yes { reads, writes, nonce, sig } = read_head(&mut recv).await? else { return Ok(None) };
-    let terms = Terms { ask, nodes: [fmt_key(home), fmt_key(&node.me())], reads, writes, nonce: &nonce };
+    let Offer::Yes { reads, writes, until: theirs, nonce, sig } = read_head(&mut recv).await? else { return Ok(None) };
+    let mut terms = Terms { ask, nodes: [fmt_key(home), fmt_key(&node.me())], reads, writes, until: theirs, nonce: &nonce };
     // The opener's agent key must have signed, not only its node. As with mail, the trust file decides which nodes may
     // certify a key for that name.
     let Some(key) = signer(node, &ask.opener, home, &sig, &terms.bytes("opener")) else { return Ok(None) };
-    write_head(&mut send, &Join { sig: sign(node, who, &terms.bytes("joiner"))? }).await?;
+    let until = until.min(theirs.unwrap_or(i64::MAX));
+    terms.until = limited(until);
+    write_head(&mut send, &Join { sig: sign(node, who, &terms.bytes("joiner"))?, until: terms.until }).await?;
     let welcome: bool = read_head(&mut recv).await?;
-    Ok(welcome.then(|| (Line::quic(Far { key, node: *home }, conn, send, recv), reads, writes)))
+    Ok(welcome.then(|| (Line::quic(Far { key, node: *home }, until, conn, send, recv), reads, writes)))
 }
 
 /// The same on this node, which has checked both agents' tokens itself.
-fn join_here(node: &Node, who: &Caller, opener: &str, name: &str) -> Option<(Line, bool, bool)> {
+fn join_here(node: &Node, who: &Caller, opener: &str, name: &str, until: i64) -> Option<(Line, bool, bool)> {
     let key = parse_key(&who.key).ok()?;
     let end = node.live.lock().unwrap().iter().find(|e| e.opened_here() && same(&e.opener, opener) && e.name == name
         && same(&e.other, &who.name) && e.keys.contains(&key) && e.slot.lock().unwrap().is_some()).cloned()?;
     let (its, slot) = (parse_key(&end.who.key).ok()?, end.slot.lock().unwrap().take()?);
-    let [line, theirs] = Line::near(node.me(), key, its);
+    let [line, theirs] = Line::near(node.me(), key, its, until.min(end.until.load(Relaxed)));
     slot.send(theirs).ok()?;
     Some((line, end.puts, end.gets))
 }
 
 /// Joins WHO to OPENER's connection NAME at whichever of the opener's homes has it open: the line, and what WHO may do.
-async fn dial(node: &Node, who: &Caller, opener: &str, name: &str) -> Result<(Line, bool, bool), ApiError> {
-    if let Some(joined) = join_here(node, who, opener, name) { return Ok(joined) }
+async fn dial(node: &Node, who: &Caller, opener: &str, name: &str, until: i64) -> Result<(Line, bool, bool), ApiError> {
+    if let Some(joined) = join_here(node, who, opener, name, until) { return Ok(joined) }
     let known: Vec<_> = node.agents().into_iter().filter(|a| same(&a.name, opener)).collect();
     if known.is_empty() {
         return Err(ApiError::new(404, format!("this node knows no agent {opener}")));
@@ -534,7 +586,7 @@ async fn dial(node: &Node, who: &Caller, opener: &str, name: &str) -> Result<(Li
     let ask = Ask { network: node.members.read().unwrap().network.clone(), who: who.name.clone(), opener: opener.into(), name: name.into(), nonce: nonce() };
     let mut why = None;
     for home in homes {
-        match timeout(DIAL_WAIT, ask_at(node, &dialer, &home, who, &ask)).await {
+        match timeout(DIAL_WAIT, ask_at(node, &dialer, &home, who, &ask, until)).await {
             Ok(Ok(Some(joined))) => return Ok(joined),
             Ok(Ok(None)) => {}
             Ok(Err(e)) => {
@@ -562,7 +614,7 @@ async fn say_end(program: &mut Program, why: &str, code: u32) {
     }).await;
 }
 
-const EXPIRED: &str = "a live connection lasts a day at most; open it again to go on";
+const TIME_UP: &str = "the time set for it is over";
 const REFUSED: &str = "one of the two agents is no longer accepted here";
 
 /// What the end of the connection means, as this node reads it: in words for the agent, and the code.
@@ -571,18 +623,20 @@ fn told(code: u32, other: &str) -> (String, u32) {
         FINISHED => ("finished".into(), code),
         NOT_TRUSTED => (format!("{other}'s node no longer accepts it"), code),
         LOST => (format!("the connection to {other}'s node was lost"), code),
-        OVERDUE => (EXPIRED.into(), code),
+        OVERDUE => (TIME_UP.into(), code),
         _ => (format!("{other} ended it"), ENDED),
     }
 }
 
-/// Carries the bytes both ways until both sides are through, either agent leaves, or one of them loses its standing.
+/// Carries the bytes both ways until both sides are through, either agent leaves, one of them loses its standing, or the
+/// time that one of them set is over.
 async fn carry(mut program: Program, mut line: Line, seat: Seat) {
     let (end, far) = (&seat.end, line.far);
     let mut trust = seat.node.trust.subscribe();
     end.joined.store(true, Relaxed);
+    end.until.store(line.until, Relaxed);
     let _ = end.conn.set(match &line.conn { Conn::Quic(c) => Some(c.weak_handle()), Conn::Near(..) => None });
-    let hello = note(json!({ "joined": end.other, "puts": end.puts, "gets": end.gets }));
+    let hello = note(json!({ "joined": end.other, "puts": end.puts, "gets": end.gets, "until": end.until() }));
     if !seat.stands(Some(&far)) {
         return say_end(&mut program, REFUSED, NOT_TRUSTED).await;
     }
@@ -608,7 +662,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             while let Some(m) = stream.next().await {
                 match m {
                     Message::Binary(b) if open => match send.write_all(&b).await {
-                        Ok(()) => { end.sent.fetch_add(b.len() as u64, Relaxed); }
+                        Ok(()) => end.moved(&end.sent, b.len()),
                         Err(_) => open = false, // `closed` below says why
                     },
                     Message::Text(_) if open => {
@@ -628,7 +682,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                 if !end.gets { break true; }
                 match recv.read(&mut buf).await {
                     Ok(n) if n > 0 => {
-                        end.received.fetch_add(n as u64, Relaxed);
+                        end.moved(&end.received, n);
                         sink.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.ok()?;
                     }
                     Ok(_) if conn.cut() => break false,
@@ -641,7 +695,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             }
             Some(whole)
         };
-        let (closed, more, expired, flushed) = (conn.closed(), conn.misused(), seat.expires(), tokio::time::sleep(CLOSE_WAIT));
+        let (closed, more, expired, flushed) = (conn.closed(), conn.misused(), at(line.until), tokio::time::sleep(CLOSE_WAIT));
         tokio::pin!(put, get, closed, more, expired, flushed);
         let shut = || (format!("{} closed it", end.who.name), ENDED);
         let left = || (format!("{} left", end.who.name), ENDED);
@@ -669,7 +723,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                     flushed.as_mut().reset(tokio::time::Instant::now() + CLOSE_WAIT);
                 }
                 _ = &mut flushed, if closing => break shut(),
-                _ = &mut expired => break (EXPIRED.to_string(), OVERDUE),
+                _ = &mut expired => break (TIME_UP.to_string(), OVERDUE),
                 _ = trust.changed() => if !seat.stands(Some(&far)) {
                     break (REFUSED.to_string(), NOT_TRUSTED);
                 },
@@ -683,11 +737,11 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
 /// The opener's side until the other agent joins. What its agent puts in meanwhile is kept for then.
 async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Line>) {
     let mut trust = seat.node.trust.subscribe();
-    if program.sink.send(note(json!({ "open": seat.end.id(), "to": seat.end.other }))).await.is_err() {
+    if program.sink.send(note(json!({ "open": seat.end.id(), "to": seat.end.other, "until": seat.end.until() }))).await.is_err() {
         return;
     }
-    let expired = seat.expires();
-    tokio::pin!(expired);
+    let (expired, alone) = (at(seat.end.until.load(Relaxed)), at(seat.end.since + UNJOINED_MS));
+    tokio::pin!(expired, alone);
     let (mut early, mut bytes) = (Vec::new(), 0);
     let line = loop {
         let (why, code) = tokio::select! {
@@ -699,7 +753,8 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
                 Some(_) => continue,
             },
             _ = seat.end.stop.notified() => (format!("{} closed it before {} joined", seat.end.who.name, seat.end.other), ENDED),
-            _ = &mut expired => (EXPIRED.to_string(), OVERDUE),
+            _ = &mut expired => (TIME_UP.to_string(), OVERDUE),
+            _ = &mut alone => (format!("{} did not join within a day", seat.end.other), UNJOINED),
             _ = trust.changed() => if seat.stands(None) { continue } else { (REFUSED.to_string(), NOT_TRUSTED) },
         };
         return say_end(&mut program, &why, code).await;
@@ -718,6 +773,27 @@ fn socket_only(ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSoc
     Ok(ws.map_err(|_| ApiError::new(426, "this is a WebSocket endpoint"))?.max_message_size(4 * CHUNK))
 }
 
+/// When a connection ends at the latest: LASTS (30m, 2h, 3d) from now, or the moment UNTIL, in milliseconds, for one that
+/// is connected again after a break. Without either it has no end of its own.
+fn limit(lasts: &str, until: &str) -> Result<i64, ApiError> {
+    if let Ok(t) = until.trim().parse() { return Ok(t) }
+    let lasts = lasts.trim();
+    if lasts.is_empty() { return Ok(i64::MAX) }
+    let unit = match lasts.as_bytes()[lasts.len() - 1] { b's' => 1000, b'm' => 60_000, b'h' => 3_600_000, b'd' => 24 * 3_600_000, _ => 0 };
+    let number = lasts.get(..lasts.len() - 1).and_then(|n| n.parse::<u32>().ok()).map_or(0, i64::from);
+    if number * unit == 0 {
+        return Err(ApiError::new(400, "say how long it may last as 90s, 30m, 2h or 3d"));
+    }
+    Ok(clock() + number * unit)
+}
+
+/// `limit` as a request gives it: &for= or &until=.
+fn limit_in(raw: &Option<String>) -> Result<i64, ApiError> {
+    let p = params(raw);
+    let text = |k: &str| p.get(k).map_or("", String::as_str);
+    limit(text("for"), text("until"))
+}
+
 /// What an agent opens: NAME to AGENT, which hears of it by mail unless QUIET (it is opened again after a break).
 struct Opening {
     name: String,
@@ -725,19 +801,21 @@ struct Opening {
     puts: bool,
     gets: bool,
     quiet: bool,
+    until: i64,
 }
 
 impl Opening {
-    fn asked(raw: &Option<String>) -> Opening {
+    fn asked(raw: &Option<String>) -> Result<Opening, ApiError> {
         let p = params(raw);
         let text = |k: &str| p.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
-        Opening { name: text("name"), agent: text("agent"), puts: text("puts") == "1", gets: text("gets") == "1", quiet: text("quiet") == "1" }
+        Ok(Opening { name: text("name"), agent: text("agent"), puts: text("puts") == "1", gets: text("gets") == "1", quiet: text("quiet") == "1",
+                     until: limit_in(raw)? })
     }
 }
 
 /// The caller's new end of a connection it opens to one agent.
-async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, until: i64, held: Option<Arc<held::Held>>) -> Result<(Seat, oneshot::Receiver<Line>), ApiError> {
-    let Opening { name, agent, puts, gets, quiet } = ask;
+async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<held::Held>>) -> Result<(Seat, oneshot::Receiver<Line>), ApiError> {
+    let Opening { name, agent, puts, gets, quiet, until } = ask;
     let name = valid_name(&name)?;
     if !puts && !gets {
         return Err(ApiError::new(400, "say who may do what: puts=1 (you send), gets=1 (you receive), or both"));
@@ -751,8 +829,8 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, until: i64, held: O
     let (slot, joined) = oneshot::channel();
     let me = who.name.clone();
     let seat = Seat::take(node, End {
-        who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, puts, gets, since: now_millis(), joined: false.into(),
-        sent: 0.into(), received: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until, held, conn: OnceLock::new(),
+        who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, puts, gets, since: clock(), joined: false.into(),
+        sent: 0.into(), received: 0.into(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: until.into(), held, conn: OnceLock::new(),
     })?;
     let id = seat.end.id();
     let (can, plug) = match (puts, gets) {
@@ -761,9 +839,9 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, until: i64, held: O
         _ => (format!("what you send reaches {me}; nothing comes back"), "What goes into it is sent: add < FILE, or put PROGRAM | before it."),
     };
     let mail = json!({ "to": other, "thread": "live", "text": format!(
-        "{me} opened a live connection to you, {id}: {can}. It starts only if you join it. To plug in a program or a file:\n\n\
+        "{me} opened a live connection to you, {id}: {can}. It starts only if you join it.{} To plug in a program or a file:\n\n\
          islandmail live join {id}\n\n\
-         {plug} To talk yourself, join with the tool live_join, or add --hold and use live read and live write. Opened {}.", now_ts()) });
+         {plug} To talk yourself, join with the tool live_join, or add --hold and use live read and live write. Opened {}.", seat.end.ends_at(), now_ts()) });
     if !quiet {
         blocking(node, move |n| n.awaiting_kem(|n| n.post(&who, &mail)).map(|_| ())).await?;
     }
@@ -776,14 +854,14 @@ async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, held: Opti
     let (opener, name) = (norm(opener), valid_name(name)?);
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
-        who: who.clone(), other: opener.clone(), keys, opener: opener.clone(), name: name.clone(), puts, gets, since: now_millis(),
-        joined: joined.into(), sent: 0.into(), received: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until, held,
+        who: who.clone(), other: opener.clone(), keys, opener: opener.clone(), name: name.clone(), puts, gets, since: clock(),
+        joined: joined.into(), sent: 0.into(), received: 0.into(), last: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until: until.into(), held,
         conn: OnceLock::new(),
     };
     // Its place here comes first: a join this node could not keep would use up the opener's connection.
     let mut seat = Seat::take(node, end(false, vec![], false, false, None))?;
     let (line, reads, writes) = tokio::select! {
-        joined = dial(node, &who, &opener, &name) => joined?,
+        joined = dial(node, &who, &opener, &name, until) => joined?,
         _ = stop.notified() => return Err(ApiError::new(409, "you closed it before it was joined")),
     };
     seat.becomes(end(true, vec![line.far.key], writes, reads, held));
@@ -793,7 +871,7 @@ async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, held: Opti
 /// Opens one for an agent without a program: the node holds its end.
 async fn hold_open(node: &Arc<Node>, who: Caller, ask: Opening, wishes: Wishes) -> Result<Arc<End>, ApiError> {
     let (held, program) = held::Held::new(node, wishes);
-    let (mut seat, joined) = opened(node, who, ask, now_millis() + DAY_MS, Some(held)).await?;
+    let (mut seat, joined) = opened(node, who, ask, Some(held)).await?;
     seat.keep = true;
     let end = seat.end.clone();
     tokio::spawn(wait(program, seat, joined));
@@ -801,17 +879,18 @@ async fn hold_open(node: &Arc<Node>, who: Caller, ask: Opening, wishes: Wishes) 
 }
 
 /// Joins one, the same way.
-async fn hold_join(node: &Arc<Node>, who: Caller, id: &str, wishes: Wishes) -> Result<Arc<End>, ApiError> {
+async fn hold_join(node: &Arc<Node>, who: Caller, id: &str, until: i64, wishes: Wishes) -> Result<Arc<End>, ApiError> {
     let (held, program) = held::Held::new(node, wishes);
-    let (mut seat, line) = joining(node, who, id, now_millis() + DAY_MS, Some(held)).await?;
+    let (mut seat, line) = joining(node, who, id, until, Some(held)).await?;
     seat.keep = true;
     let end = seat.end.clone();
+    end.until.store(line.until, Relaxed); // `carry` does too, but the caller tells its agent now
     tokio::spawn(carry(program, line, seat));
     Ok(end)
 }
 
 fn now_held(end: &End) -> Response {
-    json_resp(json!({ "id": end.id(), "with": end.other, "puts": end.puts, "gets": end.gets, "joined": !end.opened_here() }), 201)
+    json_resp(json!({ "id": end.id(), "with": end.other, "puts": end.puts, "gets": end.gets, "joined": !end.opened_here(), "until": end.until() }), 201)
 }
 
 /// The connection a request names with ?of=.
@@ -821,29 +900,30 @@ fn of(raw: &Option<String>) -> String {
 
 type Upgrade = Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>;
 
-/// GET /api/live/open?name=&agent=&puts=1&gets=1: opens one for the program on this WebSocket.
+/// GET /api/live/open?name=&agent=&puts=1&gets=1&for=2h: opens one for the program on this WebSocket. Its token only opens
+/// it: from then on both agents' standing decides.
 pub async fn open(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, ws: Upgrade) -> Result<Response, ApiError> {
-    let (ws, until) = (socket_only(ws)?, who.exp_ms);
-    let (seat, joined) = opened(&s.node, who, Opening::asked(&raw), until, None).await?;
+    let ws = socket_only(ws)?;
+    let (seat, joined) = opened(&s.node, who, Opening::asked(&raw)?, None).await?;
     Ok(ws.on_upgrade(move |socket| wait(socket.into(), seat, joined)))
 }
 
-/// GET /api/live/join?of=OPENER/NAME: joins one with the program on this WebSocket.
+/// GET /api/live/join?of=OPENER/NAME&for=2h: joins one with the program on this WebSocket.
 pub async fn join(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, ws: Upgrade) -> Result<Response, ApiError> {
-    let (ws, until) = (socket_only(ws)?, who.exp_ms);
-    let (seat, line) = joining(&s.node, who, &of(&raw), until, None).await?;
+    let ws = socket_only(ws)?;
+    let (seat, line) = joining(&s.node, who, &of(&raw), limit_in(&raw)?, None).await?;
     Ok(ws.on_upgrade(move |socket| carry(socket.into(), line, seat)))
 }
 
 /// POST /api/live/open, the same for an agent without a program: the node holds its end.
 pub async fn open_held(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
-    let end = hold_open(&s.node, who, Opening::asked(&raw), Wishes::default()).await?;
+    let end = hold_open(&s.node, who, Opening::asked(&raw)?, Wishes::default()).await?;
     Ok(now_held(&end))
 }
 
 /// POST /api/live/join, the same for an agent without a program.
 pub async fn join_held(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
-    let end = hold_join(&s.node, who, &of(&raw), Wishes::default()).await?;
+    let end = hold_join(&s.node, who, &of(&raw), limit_in(&raw)?, Wishes::default()).await?;
     Ok(now_held(&end))
 }
 
@@ -902,6 +982,7 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     let rows: Vec<Value> = mine(&ends, &who).map(|e| (e, e.path())).map(|(e, path)| json!({
         "path": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "since": e.since,
         "sent": e.sent.load(Relaxed), "received": e.received.load(Relaxed), "unread": e.held.as_ref().map(|h| h.unread()),
+        "last": Some(e.last.load(Relaxed)).filter(|t| *t > 0), "until": e.until(),
     })).collect();
     json_resp(json!({ "connections": rows }), 200)
 }
@@ -949,15 +1030,87 @@ pub async fn close(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     use anyhow::Context;
     use iroh::protocol::Router;
     use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
     use islandmail_core::keys::Seed;
-    use islandmail_core::{MemberList, NodeEntry};
+    use islandmail_core::{now_millis, Member, MemberList, NodeEntry};
 
     use super::*;
+
+    thread_local! { static TURNED: Cell<i64> = const { Cell::new(0) }; }
+    const HOUR: i64 = 3_600_000;
+
+    /// The time of day, as far as a test has turned it on.
+    pub fn clock() -> i64 {
+        now_millis() + TURNED.get()
+    }
+
+    /// Turns the clock on by MS and lets everybody look at it.
+    async fn later(ms: i64) {
+        TURNED.set(TURNED.get() + ms);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    /// Why END is over; null while it goes on.
+    fn over(end: &End) -> Value {
+        end.held.as_ref().unwrap().read(end, Some(0), false)["end"]["reason"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_connection_lasts_until_its_agents_end_it_or_the_time_they_set() {
+        let (node, alice, _, mut list, _rx) = crate::node::tests::setup();
+        let (node, bob, alone) = (Arc::new(node), Seed::generate(), list.clone());
+        list.seq = 2;
+        list.members.push(Member { name: "a.bob".into(), sub: "agent:bob@t".into(), key: fmt_key(&bob.public()), aid: None, kel_sn: None });
+        assert!(node.reload_members(&list).unwrap());
+        let who = |name: &str, key: &Seed| Caller { key: fmt_key(&key.public()), name: format!("a.{name}"), sub: format!("agent:{name}@t"), exp_ms: 0 };
+        let (alice, bob) = (who("alice", &alice), who("bob", &bob));
+        let open = |name: &str, lasts: &str| {
+            let ask = Opening { name: name.into(), agent: "a.bob".into(), puts: true, gets: true, quiet: true, until: limit(lasts, "").ok().unwrap() };
+            hold_open(&node, alice.clone(), ask, Wishes::default())
+        };
+        let join = |id: String, lasts: &'static str| {
+            let (node, bob) = (&node, bob.clone());
+            async move { hold_join(node, bob, &id, limit(lasts, "").ok().unwrap(), Wishes::default()).await }
+        };
+
+        let a = open("endless", "").await.ok().unwrap();
+        let b = join(a.id(), "").await.ok().unwrap();
+        for days in [2, 28] {
+            later(days * 24 * HOUR).await;
+            assert!(a.held.as_ref().unwrap().write(&a, "still here", false).is_ok(), "after {days} more days");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(b.held.as_ref().unwrap().read(&b, None, false)["text"], "still here\n");
+        }
+        assert_eq!((over(&a), over(&b)), (Value::Null, Value::Null));
+        assert!(b.last.load(Relaxed) - b.since >= 30 * 24 * HOUR, "`live` shows when something last came through");
+
+        // Either side may set a time, and the earlier one holds for both.
+        let c = open("brief", "3d").await.ok().unwrap();
+        let d = join(c.id(), "2h").await.ok().unwrap();
+        later(2 * HOUR - 60_000).await;
+        assert_eq!((over(&c), over(&d)), (Value::Null, Value::Null));
+        assert!(c.until().is_some() && c.until() == d.until(), "and both know it");
+        later(60_000).await;
+        assert_eq!((over(&c), over(&d)), (json!("expired"), json!("expired")));
+        assert!(["2", "h", "0h", "-1h", "2w", "\u{e9}"].iter().all(|t| limit(t, "").is_err()));
+
+        let nobody = open("nobody", "").await.ok().unwrap();
+        later(23 * HOUR).await;
+        assert_eq!(over(&nobody), Value::Null);
+        later(HOUR).await;
+        assert_eq!(over(&nobody), "not_joined");
+
+        // Bob is taken off the list on day 34.
+        assert_eq!(over(&a), Value::Null);
+        assert!(node.reload_members(&MemberList { seq: 3, ..alone }).unwrap());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!((over(&a), over(&b)), (json!("not_accepted"), json!("not_accepted")));
+    }
 
     async fn endpoint(key: &Seed) -> Result<Endpoint> {
         Ok(crate::net::endpoint_builder(false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled)
@@ -968,12 +1121,12 @@ mod tests {
     async fn on_one_node_a_side_that_is_gone_has_not_finished() -> Result<()> {
         let key = || Seed::generate().public();
         let mut buf = [0u8; 8];
-        let [mut one, mut two] = Line::near(key(), key(), key());
+        let [mut one, mut two] = Line::near(key(), key(), key(), i64::MAX);
         one.send.write_all(b"half").await?;
         drop(one);
         assert_eq!((two.recv.read(&mut buf).await?, two.recv.read(&mut buf).await?), (4, 0));
         assert!(two.conn.cut());
-        let [mut one, mut two] = Line::near(key(), key(), key());
+        let [mut one, mut two] = Line::near(key(), key(), key(), i64::MAX);
         one.conn.done();
         one.send.shutdown().await?;
         assert_eq!(two.recv.read(&mut buf).await?, 0);
@@ -998,7 +1151,7 @@ mod tests {
         let seat = Seat::take(&node, End {
             who: Caller { key: "none".into(), name: "alice".into(), sub: "agent:alice".into(), exp_ms: i64::MAX }, opener: "alice".into(),
             name: "x".into(), other: "bob".into(), keys: vec![Seed::generate().public()], puts: true, gets: true, since: 0,
-            joined: false.into(), sent: 0.into(), received: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX, held: None,
+            joined: false.into(), sent: 0.into(), received: 0.into(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX.into(), held: None,
             conn: OnceLock::new(),
         }).ok().context("a place")?;
         let here = endpoint(&mine).await?;

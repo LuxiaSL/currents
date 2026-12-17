@@ -21,7 +21,7 @@ use crate::node::{ApiError, Node};
 /// be sent.
 const KEEP: usize = 1 << 20;
 /// Bytes one `read` gives at most.
-const READ: usize = 4000;
+pub(super) const READ: usize = 4000;
 /// How long an ended connection's unread bytes are kept.
 const KEPT_MS: i64 = 7 * 24 * 3600 * 1000;
 
@@ -82,6 +82,13 @@ impl Log {
             }
             _ => {}
         }
+    }
+
+    /// Where the last READ bytes begin, with a whole line if there is one.
+    pub fn latest(&self) -> u64 {
+        let start = self.total().saturating_sub(READ as u64).max(self.first);
+        let begins = self.kept.iter().skip(((start - self.first) as usize).saturating_sub(1)).position(|b| *b == b'\n').map_or(0, |n| n as u64);
+        if start == self.first || start + begins >= self.total() { start } else { start + begins }
     }
 
     /// From START, at most READ bytes: whole lines when more follow, and never half a character.
@@ -191,7 +198,7 @@ impl Held {
             start = b.saturating_sub(READ as u64).clamp(log.first, log.total());
             lost = 0;
         } else if latest {
-            start = start.max(log.total().saturating_sub(READ as u64));
+            start = start.max(log.latest());
         }
         let mut piece = log.piece(start);
         if let Some(b) = before {
