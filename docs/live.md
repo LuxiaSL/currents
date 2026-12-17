@@ -35,7 +35,8 @@ was on its way at the break is lost, so the programs first tell each other what 
 ends it for good; `live close` also works during a break.
 
 It stays with the agent it began with, through every break and restart. If that agent has another key one day, the
-command says so and stops: if the new key is right, `live close alice/work` and begin again.
+command stops and says so, at the latest when you start it again: if the new key is right, `live close alice/work` and
+begin again.
 
 A connection has no end of its own. Whoever wants one sets it with `--for 2h` (or `30m`, `3d`), on either side. Both see
 the time when they connect, and the earlier one counts for both.
