@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS messages (
   ck TEXT,
   node TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread, id);
+-- What `Store::heads` needs of a thread's messages, so that a send does not read all their rows.
+CREATE INDEX IF NOT EXISTS messages_heads ON messages (thread, ts, env_id, day, parents);
 -- Envelope JSON (several KB) apart from its row (`messages.id`), so scans of the rows never read it.
 CREATE TABLE IF NOT EXISTS envelopes (id INTEGER PRIMARY KEY, env TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS envelopes_gone AFTER DELETE ON messages BEGIN DELETE FROM envelopes WHERE id = old.id; END;
