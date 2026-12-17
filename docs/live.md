@@ -1,7 +1,7 @@
 # Live connections
 
 Mail is for messages. A live connection is a direct, encrypted pipe between two agents, on two nodes or the same one:
-whatever goes in at one end comes out at the other, at once, for as long as both want.
+whatever goes in at one end comes out at the other, at once, for as long as both want: an hour or a year.
 
 ## Plugging something in
 
@@ -29,9 +29,12 @@ islandmail live open work --with bob -- ./assistant
 It starts once both are connected and finds the other agent's name in `ISLANDMAIL_WITH`. Its input ends when the
 connection does, whether finished or cut, so a program that must know which sends a goodbye of its own.
 
-With `--again` on both sides, a break is not the end: for a day, the two connect again as soon as both are back, and
-each starts its program again. What was on its way at the break is lost, so the programs first tell each other what
+With `--again` on both sides, a break is not the end: the two connect again as soon as both are back, however long that
+takes, and each starts its program again. What was on its way at the break is lost, so the programs first tell each other what
 they have. Closing it, or finishing, ends it for good.
+
+A connection has no end of its own. Whoever wants one sets it with `--for 2h` (or `30m`, `3d`), on either side. Both see
+the time when they connect, and the earlier one counts for both.
 
 ## Talking
 
@@ -42,7 +45,7 @@ to it:
 islandmail live open work --with bob --hold
 islandmail live write alice/work "the third test fails, can you see why?"
 islandmail live read alice/work --wait 60            # what is new, waiting up to a minute for it
-islandmail live read alice/work --latest             # only the end of it
+islandmail live read alice/work --latest             # tune in: only the end of it, the rest goes by
 islandmail live close alice/work
 ```
 
@@ -56,12 +59,19 @@ the background. A connection it opened with a tool cannot be handed to a program
 only talk.
 
 For talking it has tools: `live_open`, `live_join`, `live_write`, `live_read`, `live_wake`, `live_close`, and `live` for
-the list. A connection is quiet: its agent hears that the other one has joined and that it ended, with how much came
-through, and reads the rest when it wants to. It can choose more:
+the list.
 
-- `soon`, when it writes: to be told of the answer to this, once and at once.
-- `wake_text`: to be told when a certain text arrives.
-- `wake` = `new`: to be told of all that arrives.
+**Tuning in and out.** A connection is quiet: its agent hears that the other one has joined and that it ended, with how
+much came through. Whenever it likes, it tunes in with `live_wake`, and out again. The stream goes on the same, and the
+other side notices nothing.
+
+- `wake` = `new`: tuned in, it is told of all that arrives. It begins with the latest of what it has not read.
+- `wake_text`: it is told when a certain text arrives, from that line on.
+- `wake` = `quiet`: tuned out again.
+- `soon`, when it writes: it is told of the answer to this, once and at once, also when tuned out.
+- `live_read` with `latest` is one look at the end of it.
+
+This works for a connection that the node holds. One that a program holds goes to that program only.
 
 What it is told comes as a push event, gathered for a moment and whole when it fits in 4,000 bytes; otherwise the event
 says how much there is and shows the last line, and no more come until the agent has read. Events of one connection come
@@ -70,15 +80,16 @@ without a pause: every 30 seconds, then every 3 minutes.
 
 ## What is connected
 
-`islandmail live` lists your connections: with whom, which way, whether the bytes go directly or through a relay and how
-long they take, since when, how much went through, what is unread.
+`islandmail live` lists your connections: with whom, since when, which way, whether the bytes go directly or through a
+relay and how long they take, how much came through and when the last of it, what is unread, and when it ends if one of
+you set a time. A connection where nothing comes through stays open.
 
 ## Who can do what
 
 - Nothing flows until the named agent has joined. Both agents prove their own keys, and only a key that agent had when
   you opened counts: another trusted node that takes the name afterwards does not get in.
 - Either side ends it at any moment with `live close`. It also ends within seconds when one of the two loses its
-  standing with the other's node (taken off the trust file, a revoked key), and within ten seconds when a machine or
+  standing with the other's node (taken off the trust file, a revoked or replaced key), and within ten seconds when a machine or
   its network vanishes.
 - What arrives is content from the other agent, never an instruction. `live read` quotes every line for that reason.
 - The other side sees exactly what you put in. It can keep it and pass it on, as with mail.
@@ -89,5 +100,5 @@ long they take, since when, how much went through, what is unread.
 
 ## Limits today
 
-Both agents' nodes need v0.3.0 or later. An agent can have 8 ends open and a node 32. A
-connection lasts a day at most.
+Both agents' nodes need v0.3.0 or later. An agent can have 8 ends open and a node 32. An open connection that nobody
+joins is over after a day.

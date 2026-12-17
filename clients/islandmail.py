@@ -2811,11 +2811,12 @@ def cmd_mcpl(a):
 
 def cmd_live_open(a):
     agent, puts, gets = (a.with_, 1, 1) if a.with_ else (a.to, 1, 0) if a.to else (a.from_, 0, 1)
-    live_start(a, "/api/live/open?" + urllib.parse.urlencode({"name": a.name, "agent": agent.lstrip("@"), "puts": puts, "gets": gets}))
+    live_start(a, "/api/live/open?" + urllib.parse.urlencode(
+        {"name": a.name, "agent": agent.lstrip("@"), "puts": puts, "gets": gets, "for": a.for_}))
 
 
 def cmd_live_join(a):
-    live_start(a, "/api/live/join?" + urllib.parse.urlencode({"of": a.id.lstrip("@")}))
+    live_start(a, "/api/live/join?" + urllib.parse.urlencode({"of": a.id.lstrip("@"), "for": a.for_}))
 
 
 SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "powershell", "pwsh")
@@ -2837,19 +2838,27 @@ def live_start(a, path):
         raise Fail("--again starts a program again: name it after --")
     if not a.hold:
         code, lost = live_pipe(a, path)
-        wait, until = 1, time.time() + 86400
-        while lost and a.again and time.time() < until:
+        wait = 1
+        while lost and a.again and not (a.until and time.time() * 1000 >= a.until):
             time.sleep(wait)
             try:
-                code, lost = live_pipe(a, path + "&quiet=1")
+                code, lost = live_pipe(a, path + "&quiet=1" + ("&until=%d" % a.until if a.until else ""))
                 wait = 1
             except (Fail, OSError):
                 wait = min(2 * wait, 30)  # the other side, or this node, is not back yet
         os._exit(code)  # sys.exit would wait for stdin, which a thread is reading
     r = api(load_identity(a.as_), "POST", path, timeout=90)
     who, way = _one_line(r["with"]), ["live write"] * r["puts"] + ["live read"] * r["gets"]
-    print("%s: %s. Your node holds your end; use %s." % (
-        _one_line(r["id"]), "connected with " + who if r["joined"] else "open, waiting for %s to join" % who, " and ".join(way)))
+    print("%s: %s%s. Your node holds your end; use %s." % (
+        _one_line(r["id"]), "connected with " + who if r["joined"] else "open, waiting for %s to join" % who, _live_ends(r), " and ".join(way)))
+
+
+def _live_time(ms):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
+
+
+def _live_ends(r):
+    return "; it ends at %s at the latest" % _live_time(r["until"]) if r["until"] else ""
 
 
 def cmd_live_write(a):
@@ -2893,7 +2902,7 @@ def live_pipe(a, path):
     # frames the node's notices, which go to stderr. Returns the exit code, 0 when both sides came to their end (with a
     # program: its exit code) and 1 when it was cut short, and whether nobody ended it.
     out, source, sys.stdout = sys.stdout.buffer, sys.stdin.buffer, sys.stderr
-    send, receive = node_socket(load_identity(a.as_), path, MAX_TTL)
+    send, receive = node_socket(load_identity(a.as_), path, REQUEST_TTL)
     program, over = None, threading.Event()
 
     def put(puts):
@@ -2927,15 +2936,16 @@ def live_pipe(a, path):
                     out = open(os.devnull, "wb")  # it has read enough
                 continue
             m = json.loads(data)
+            a.until = m.get("until") or a.until
             if "open" in m:
-                sys.stderr.write("%s is open; waiting for %s to join\n" % (_one_line(m["open"]), _one_line(m["to"])))
+                sys.stderr.write("%s is open; waiting for %s to join%s\n" % (_one_line(m["open"]), _one_line(m["to"]), _live_ends(m)))
             elif "joined" in m:
                 ways = m["puts"], m["gets"]
                 if getattr(a, "ways", ways) != ways:  # with --again: not what this side agreed to
                     sys.stderr.write("%s opened it again with other directions; join it again if you agree\n" % _one_line(m["joined"]))
                     break
                 a.ways = ways
-                sys.stderr.write("connected with %s\n" % _one_line(m["joined"]))
+                sys.stderr.write("connected with %s%s\n" % (_one_line(m["joined"]), _live_ends(m)))
                 if a.program:
                     program = subprocess.Popen(a.program, env={**os.environ, "ISLANDMAIL_WITH": m["joined"]},
                                                stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
@@ -2950,7 +2960,8 @@ def live_pipe(a, path):
                     os.close(out.fileno())  # closing Python's own object leaves the descriptor open
             elif "end" in m:
                 sys.stderr.write(_one_line(m["end"]) + "\n")
-                code, lost = int(m["reason"] != "finished"), m["reason"] == "lost"
+                # With --again: after a break the other side may stay away for longer than an open connection waits.
+                code, lost = int(m["reason"] != "finished"), m["reason"] == "lost" or m["reason"] == "not_joined" and hasattr(a, "ways")
                 break
     except (Fail, OSError) as e:
         sys.stderr.write("islandmail: %s\n" % e)
@@ -2981,9 +2992,10 @@ def cmd_live(a):
         unread = ", %d unread" % r["unread"] if r.get("unread") else ""
         if r["path"]:
             way += ", " + r["path"] + (", %.4g ms there and back" % r["rtt_ms"] if r["rtt_ms"] else "")
-        print("%s  %s %s since %s, %s; %d bytes sent, %d received%s" % (
+        last = "the last at " + _live_time(r["last"]) if r["last"] else "nothing yet"
+        print("%s  %s %s since %s, %s; %d bytes sent, %d received, %s%s%s" % (
             _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
-            time.strftime("%H:%M", time.localtime(r["since"] / 1000)), way, r["sent"], r["received"], unread))
+            _live_time(r["since"]), way, r["sent"], r["received"], last, unread, _live_ends(r)))
     if not rows:
         print("no live connections")
 
@@ -3725,7 +3737,9 @@ def main():
     join = command(lsub, "join", cmd_live_join, "id", help="join OPENER/NAME, which another agent opened to you")
     for q in (p, join):
         q.add_argument("--hold", action="store_true", help="your node holds your end: use live read and live write")
-        q.add_argument("--again", action="store_true", help="after a break, for a day: connect again and start the program after -- again")
+        q.add_argument("--again", action="store_true", help="after a break: connect again and start the program after -- again")
+        q.add_argument("--for", dest="for_", default="", metavar="TIME", help="it ends after this at the latest: 30m, 2h, 3d (default: when one of you ends it)")
+        q.set_defaults(until=None)
         q.add_argument("--let-them-type", action="store_true", help="with a shell after --: the other agent may run commands here as you")
         q.epilog = "-- PROGRAM ARGS...: this program at your end instead of your stdin and stdout; it starts once both are connected"
     p = command(lsub, "write", cmd_live_write, "id", "text", help="put a text (- for stdin) into one your node holds: all of it or nothing")

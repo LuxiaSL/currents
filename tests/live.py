@@ -7,7 +7,8 @@ Hosts: "a" (alice), "b" (bob, carol), "m" (also trusted with the name bob). Chec
 joins; 20 MB arrive unchanged and in order; both ways through a program; an agent that was not named, and one that may
 only read, get nowhere, nor does another trusted node's agent that takes bob's name later; close, a killed program and a node taken off the trust file end it at both sides within
 seconds, and the end says whether everything went through; agents without a program write and read through their nodes, and agents in
-hosts (MCPL) hear who joined and what ended, and of what arrives only if they ask, at a measured pace;
+hosts (MCPL) hear who joined and what ended, and of what arrives only while they are tuned in, at a measured pace; a
+connection has no end of its own, only one that either side sets;
 mail stays quick beside a stream at full speed.
 """
 import hashlib
@@ -139,7 +140,7 @@ def main():
         y = live("b", "bob", "join", "alice/bytes")
         says(x, "connected")
         rc, out = net.client("a", "live")
-        check("alice sees who is connected", "alice/bytes  with bob since " in out and ", you send, directly, " in out, out)
+        check("alice sees who is connected", "alice/bytes  with bob since " in out and ", you send, directly, " in out and "nothing yet" in out, out)
         start = time.time()
         threading.Thread(target=lambda: (x.stdin.write(data), x.stdin.close()), daemon=True).start()
         out = y.stdout.read()
@@ -195,6 +196,20 @@ def main():
         x.stdin.write(b"hello\n")
         x.stdin.close()
         check("a reader's input goes nowhere", y.stdout.read() == b"hello\n" and x.stdout.read() == b"" and ended(x) == 0, str(x.said))
+
+        # Bob sets a time; alice's longer one would have held otherwise.
+        x = live("a", "alice", "open", "brief", "--with", "bob", "--for", "2h")
+        says(x, "waiting for bob to join; it ends at ")
+        got, t = wait_for(lambda: "at the latest" in net.client("b", "--as", "bob", "read", "--latest", "3")[1], timeout=20)
+        check("the other agent's letter names the time it ends", bool(got), "%.1fs" % t)
+        start = time.time()
+        y = live("b", "bob", "join", "alice/brief", "--for", "4s")
+        check("both see the time it ends", says(x, "connected with bob; it ends at ")[0] and says(y, "connected with alice; it ends at ")[0], "%r %r" % (x.said, y.said))
+        done = ended(x), ended(y)
+        check("the earlier time ends it at both sides", done == (1, 1) and all("the time set for it is over" in p.said for p in (x, y))
+              and 3 < time.time() - start < 15, "%s %.1fs %r %r" % (done, time.time() - start, x.said, y.said))
+        z = live("a", "alice", "open", "brief", "--to", "bob", "--for", "soon")
+        check("a time that is none is refused", ended(z) == 1 and "90s, 30m, 2h or 3d" in str(z.said), str(z.said))
 
         # Two agents without programs: their nodes hold the ends.
         al = lambda *args, **kw: run_client(a.islandmail, net.env("a"), "live", *args, cwd=work, **kw)[1]  # noqa: E731
@@ -353,7 +368,7 @@ def main():
         out = hb.call("live_wake", wake="new", **desk)
         e = hb.told("> and so on") or {"origin": {}, "tags": []}
         o = e["origin"]
-        check("what arrives is pushed whole, with who it is from", "of all that arrives" in out and o.get("from") == "alice" and str(o.get("fromId")).startswith("agent:alice")
+        check("what arrives is pushed whole, with who it is from", "You are tuned in" in out and o.get("from") == "alice" and str(o.get("fromId")).startswith("agent:alice")
               and o.get("whole") is True and o.get("lines") == 1 and "islandmail:live" in e["tags"], str(e))
         out = hb.call("live_read", **desk)
         check("and counts as read", out == "Nothing new from alice.", out)
@@ -377,7 +392,7 @@ def main():
         out = "".join(hb.call("live_read", **desk) for _ in range(4))
         check("live_read gives all of it", all("> row %d\n" % i in out for i in range(1199)) and "> still there?" in out, out[-200:])
         out = hb.call("live")
-        check("live shows how things stand", "alice/desk  with alice since " in out and "0 bytes unread; told " in out and "directly" in out, out)
+        check("live shows how things stand", "alice/desk  with alice since " in out and "0 bytes unread; tuned in; told " in out and "directly" in out and "the last at 2" in out, out)
         hb.takes = False
         ha.call("live_write", text="did you get this", **desk)
         e = hb.told("> did you get this")
@@ -394,6 +409,19 @@ def main():
         ha.call("live_write", text="fire!", **desk)
         check("and hears of it", hb.told("> all calm\n> fire!"))
         hb.call("live_wake", wake="quiet", **desk)
+        ha.call("live_write", text=long.replace("row", "line"), **desk)
+        check("tuned out it hears nothing", not hb.told("line 1199", 4))
+        hb.call("live_wake", wake="new", **desk)
+        e = hb.told("line 1199")
+        check("tuning in begins with the latest", e and e["origin"]["whole"] is True and "went by unread" in e["text"] and "> line 1100" in e["text"]
+              and "line 200\n" not in e["text"], str(e))
+        ha.call("live_write", text="and this", **desk)
+        check("and goes on from there", hb.told("> and this"))
+        hb.call("live_wake", wake="quiet", **desk)
+        ha.call("live_write", text=long, **desk)
+        wait_for(lambda: "9690 bytes unread" in hb.call("live"), timeout=10)
+        out = hb.call("live_read", latest=True, **desk)
+        check("a look at the latest leaves nothing unread", "> row 1199" in out and "row 200\n" not in out and "0 bytes unread; tuned out" in hb.call("live"), out[:200])
         ha.call("live_wake", pace=600, **desk)  # so what comes last comes with the end
         ha.call("live_write", text="goodbye", **desk)
         wait_for(lambda: "8 bytes unread" in hb.call("live"), timeout=10)
