@@ -444,6 +444,17 @@ def main():
         check("and can still read it", "> goodbye" in out and "alice/desk has ended" in out, out)
         gone = [wait_for(lambda: f("live") == "No live connections.", timeout=10)[0] for f in (ha.call, hb.call)]
         check("then nothing is left at either side", all(gone), "%s %s" % (ha.call("live"), hb.call("live")))
+        x = live("a", "alice", "open", "log", "--to", "bob")
+        says(x, "waiting for bob")
+        y = live("b", "bob", "join", "alice/log", "--", sys.executable, "-c", "import sys; print(len(sys.stdin.read()))")
+        says(x, "connected")
+        x.stdin.write(b"first\nsecond\n")
+        x.stdin.flush()
+        wait_for(lambda: "> first\n> second" in hb.call("live_read", id="alice/log"), timeout=10)
+        out = hb.call("live_read", id="alice/log")
+        check("an agent in a host can look at what its program gets", "> first\n> second" in out and "A look at the last of it" in out, out)
+        x.stdin.close()
+        check("and the program still gets all of it", y.stdout.read().strip() == b"13" and ended(y) == 0, str(y.said))
         out = hb.call("live_write", text="hello?", **desk)
         check("and a write says so", "you have no live connection alice/desk" in out, out)
         for h in (ha, hb):
