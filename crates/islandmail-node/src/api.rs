@@ -547,6 +547,11 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         // The node that wrote and signed the envelope, by this host's name for it.
         m["host"] = json!(node.host_name(&r.writer));
         m["node"] = json!(r.writer);
+        for f in m["files"].as_array_mut().into_iter().flatten() {
+            if f["id"].as_str().is_some_and(|id| !node.store.holds_blob(id).unwrap_or(true)) {
+                f["missing"] = json!(true); // not fetched from another node yet
+            }
+        }
         // The sender's own mail: who has it (delivered) and who has seen it (read), per reader. Mail this node stored
         // before it sent receipts has none (not "not delivered yet").
         if !who.is_node_view() && r.sender_sub == who.sub && islandmail_core::addr::same(&r.sender, &who.name)

@@ -20,3 +20,15 @@ peer is offline or not in this node's trust file (gossip learns peers from its n
 locally" is this node refusing to dial one), and NAT probing ("IPv4 address detected by QAD varies by destination":
 the NAT, as in most containers, maps each destination to its own port, so direct paths are rarer and the relay
 carries the traffic).
+
+## Attachments that are missing
+
+A node fetches the attachments of new mail from the nodes it syncs with. One that none of them has yet is shown as "not here
+yet", and the node asks again: after 30 seconds, then each time twice as long, up to once a day. This counts the missing ones
+by day, without names or contents (`bytes` only for mail this node can read):
+
+```sh
+islandmail-node query ~/.islandmail/node/config.json "SELECT m.day, count(*) AS missing, sum(json_extract(f.value, '\$.size')) AS bytes
+FROM messages m, json_each(m.blobs) b LEFT JOIN json_each(m.files) f ON json_extract(f.value, '\$.id') = b.value
+WHERE m.blobs != '[]' AND b.value NOT IN (SELECT id FROM blobs) GROUP BY m.day ORDER BY m.day"
+```
