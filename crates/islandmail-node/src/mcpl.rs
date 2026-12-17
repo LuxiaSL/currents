@@ -297,7 +297,7 @@ fn read_ahead(mut stream: SplitStream<WebSocket>) -> (mpsc::UnboundedReceiver<(M
 /// Every step of a connection may use the store, so each runs in `block_in_place`.
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, stream) = socket.split();
-    let (mut frames, _reading) = read_ahead(stream);
+    let (mut frames, reading) = read_ahead(stream);
     let mut events = node.events.subscribe();
     let mut trust = node.trust.subscribe();
     let mut live_news = node.live_news.subscribe();
@@ -309,9 +309,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
         tokio::select! {
             m = frames.recv() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Some((Message::Text(t), _taken)) => block_in_place(|| c.frame(t.as_str())),
-                Some((Message::Binary(b), _taken)) => block_in_place(|| c.frame(&String::from_utf8_lossy(&b))),
-                Some(_) => {}
+                Some((m, _taken)) => block_in_place(|| c.message(&m)),
                 None => break,
             },
             ev = events.recv() => match ev {
@@ -333,11 +331,20 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             },
         }
         loop {
-            for frame in c.out.drain(..) {
+            for frame in std::mem::take(&mut c.out) {
                 if !matches!(frame, Message::Close(_)) && !c.node.active(&c.who) {
                     return;
                 }
                 if !matches!(tokio::time::timeout(Duration::from_secs(15), sink.send(frame)).await, Ok(Ok(()))) {
+                    // The host takes no more answers, but may have sent its last frames without waiting for any.
+                    drop(reading);
+                    while let Some((m, _taken)) = frames.recv().await {
+                        if c.closed || !c.node.active(&c.who) {
+                            return;
+                        }
+                        block_in_place(|| c.message(&m));
+                        c.out.clear();
+                    }
                     return;
                 }
             }
@@ -385,6 +392,14 @@ impl Conn {
     fn close(&mut self, code: u16, reason: &str) {
         self.out.push(Message::Close(Some(CloseFrame { code, reason: reason.to_string().into() })));
         self.closed = true;
+    }
+
+    fn message(&mut self, m: &Message) {
+        match m {
+            Message::Text(t) => self.frame(t.as_str()),
+            Message::Binary(b) => self.frame(&String::from_utf8_lossy(b)),
+            _ => {}
+        }
     }
 
     fn frame(&mut self, text: &str) {
@@ -1086,15 +1101,9 @@ mod tests {
         assert!(c.registering.is_some(), "the channels are registered after the reply");
     }
 
-    /// A step that waits for the store (here every connection to read with is taken) holds up no pong. What the host sent
-    /// after it is answered after it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_ping_is_answered_while_a_step_waits_for_the_store() {
+    /// A host connected to `run`, byte by byte. The server ends with the second.
+    async fn raw_host(n: Arc<Node>, who: Caller) -> (tokio::net::TcpStream, JoinSet<std::io::Result<()>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (node, alice, ..) = crate::node::tests::setup();
-        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
-        let node = Arc::new(node);
-        let n = node.clone();
         let app = axum::Router::new().route("/", axum::routing::get(move |ws: WebSocketUpgrade| async move {
             ws.on_upgrade(move |socket| async move {
                 let (_open, replaced) = oneshot::channel();
@@ -1103,19 +1112,35 @@ mod tests {
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut host = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut server = JoinSet::new();
+        server.spawn(async move { axum::serve(listener, app).await });
         host.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
             Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n").await.unwrap();
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") { head.push(host.read_u8().await.unwrap()); }
         assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+        (host, server)
+    }
 
-        // A short frame with the mask 0: a text, or a ping.
-        let frame = |kind: u8, text: &str| [&[0x80 | kind, 0x80 | text.len() as u8, 0, 0, 0, 0][..], text.as_bytes()].concat();
+    /// A short frame with the mask 0: a text (1), a close (8) or a ping (9).
+    fn raw_frame(kind: u8, text: &str) -> Vec<u8> {
+        assert!(text.len() < 126);
+        [&[0x80 | kind, 0x80 | text.len() as u8, 0, 0, 0, 0][..], text.as_bytes()].concat()
+    }
+
+    /// A step that waits for the store (here every connection to read with is taken) holds up no pong. What the host sent
+    /// after it is answered after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ping_is_answered_while_a_step_waits_for_the_store() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let (mut host, _server) = raw_host(node.clone(), who).await;
         let busy: Vec<_> = block_in_place(|| (0..crate::store::READERS).map(|_| node.store.read()).collect());
-        host.write_all(&frame(1, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox","arguments":{}}}"#)).await.unwrap();
-        host.write_all(&frame(1, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)).await.unwrap();
-        host.write_all(&frame(9, "")).await.unwrap();
+        host.write_all(&raw_frame(1, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox","arguments":{}}}"#)).await.unwrap();
+        host.write_all(&raw_frame(1, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)).await.unwrap();
+        host.write_all(&raw_frame(9, "")).await.unwrap();
         let mut pong = [0; 2];
         let answered = tokio::time::timeout(Duration::from_secs(20), host.read_exact(&mut pong)).await;
         drop(busy); // before the assertion, or a failure would wait for the step for good
@@ -1129,7 +1154,28 @@ mod tests {
             let answer: Value = serde_json::from_slice(&text).unwrap();
             assert_eq!((kind, &answer["id"]), (0x81, &json!(id)), "{answer}");
         }
-        server.abort();
+    }
+
+    /// A host may send its last frames and close without waiting for an answer: they are carried out, here a message sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_host_sent_before_it_closed_is_carried_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (node, alice, _b, _l, mut out) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let (mut host, _server) = raw_host(node.clone(), who).await;
+        let busy: Vec<_> = block_in_place(|| (0..crate::store::READERS).map(|_| node.store.read()).collect());
+        host.write_all(&[raw_frame(1, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox","arguments":{}}}"#),
+            raw_frame(1, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#),
+            raw_frame(1, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send","arguments":{"to":"all","mode":"members","text":"x"}}}"#),
+            raw_frame(9, ""), raw_frame(8, "")].concat()).await.unwrap();
+        // The pong: all of it was read while the first step waits, so its answer finds the connection closed.
+        let read = tokio::time::timeout(Duration::from_secs(20), host.read_exact(&mut [0; 2])).await;
+        drop(host);
+        drop(busy);
+        assert!(read.is_ok(), "no pong within 20 s");
+        let sent = tokio::time::timeout(Duration::from_secs(20), out.recv()).await;
+        assert!(matches!(sent, Ok(Some(_))), "the message was not sent");
     }
 
     /// "yes" to two questions is two messages. The same answer sent again goes out once, and the tool says so.
