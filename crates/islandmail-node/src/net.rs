@@ -853,11 +853,10 @@ impl Ctx {
         let fetched: Result<()> = async {
             for day in differ.into_iter().rev() {
                 let (mut after, mut left) = (String::new(), Vec::new());
-                let mut known = kept.compared.get(&day).map(|c| c.left.clone());
-                let compared = known.is_none();
+                let known = kept.compared.get(&day).map(|c| &c.left);
                 loop {
-                    let page = match known.take() {
-                        Some(left) => left,
+                    let page: Vec<String> = match known {
+                        Some(ids) => ids[ids.partition_point(|id| *id <= after)..].iter().take(IDS_PER_GET).cloned().collect(),
                         None => call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids,
                     };
                     anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
@@ -899,9 +898,8 @@ impl Ctx {
                         break;
                     }
                 }
-                // With more left than one page, too much is still to come for the day to be settled.
                 let kept_ids: usize = kept.compared.values().map(|c| c.left.len().max(1)).sum();
-                if compared && left.len() < IDS_PER_GET && kept_ids + left.len().max(1) <= COMPARED_IDS {
+                if known.is_none() && kept_ids + left.len().max(1) <= COMPARED_IDS {
                     let (theirs, mine) = (theirs[&day].clone(), mine.get(&day).cloned());
                     kept.compared.insert(day, Compared { theirs, mine, left, at: std::time::Instant::now() });
                 }
@@ -2009,7 +2007,8 @@ mod tests {
         Ok(())
     }
 
-    /// A day that stays different is compared id by id once, not at every sync: here a peer holds mail this node refuses.
+    /// A day that stays different is compared id by id once, not at every sync: here a peer holds mail this node refuses,
+    /// more than one page of ids.
     /// New mail of that day still comes with the next sync, and the refused mail once this node would take it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_day_that_stays_different_is_compared_once() -> Result<()> {
@@ -2028,6 +2027,7 @@ mod tests {
                         Req::Ids { after, .. } => {
                             let mut ids: Vec<String> = mail.into_iter().map(|e| e.id).filter(|id| id > after).collect();
                             ids.sort();
+                            ids.truncate(IDS_PER_GET);
                             Resp { ids, ..Default::default() }
                         }
                         Req::Get { ids } => Resp { taken: Some(ids.len()), envelopes: mail.iter().filter(|e| ids.contains(&e.id))
@@ -2067,23 +2067,33 @@ mod tests {
         let writer = nodes.pop().unwrap().0;
         let node = nodes[0].0.clone();
         let noon = (now / day - 1) * day + day / 2;
-        let refused = envelope_dated(&writer, &olga, "olga", "from an agent not known yet", None, at(noon));
+        let refused: Vec<_> = (0..=IDS_PER_GET).map(|i| envelope_dated(&writer, &olga, "olga", &format!("{i}, from an agent not known yet"), None, at(noon))).collect();
         let new = envelope_dated(&writer, &pat, "pat", "written later that day", None, at(noon + 1000));
-        let mail = Arc::new(std::sync::Mutex::new(vec![refused.clone()]));
+        let mail = Arc::new(std::sync::Mutex::new(refused.clone()));
         let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
         let (tx, mut asked) = mpsc::unbounded_channel();
         let router = Router::builder(peer).accept(SYNC_ALPN, Peer { mail: mail.clone(), asked: tx }).spawn();
         let nodes = running(nodes).await?;
 
-        until("the mail was refused", || node.refused_now(&refused.id)).await;
+        until("the mail was refused", || refused.iter().all(|e| node.refused_now(&e.id))).await;
         assert_eq!(three_syncs(&mut asked).await?, (0, 0), "ids and mail asked for while nothing changed");
         mail.lock().unwrap().push(new.clone());
         until("new mail of that day came", || node.store.has(&new.id).unwrap()).await;
-        assert!(!node.store.has(&refused.id)?);
-        node.take_cert(&cert("olga", &olga))?;
-        until("the refused mail came", || node.store.has(&refused.id).unwrap()).await;
+        assert!(!refused.iter().any(|e| node.store.has(&e.id).unwrap()));
         three_syncs(&mut asked).await?; // the first of them compares the day as it is now
+        assert_eq!(three_syncs(&mut asked).await?, (0, 0), "the new mail is here, the refused mail still is not wanted");
+        while asked.try_recv().is_ok() {}
+        node.take_cert(&cert("olga", &olga))?;
+        let first = loop {
+            match tokio::time::timeout(Duration::from_secs(40), asked.recv()).await?.context("the peer stopped")? {
+                req @ (Req::Ids { .. } | Req::Get { .. }) => break req,
+                _ => {}
+            }
+        };
+        assert!(matches!(first, Req::Get { .. }), "the refused mail is known without comparing the day again: {first:?}");
+        until("the refused mail came", || refused.iter().all(|e| node.store.has(&e.id).unwrap())).await;
+        three_syncs(&mut asked).await?;
         assert_eq!(three_syncs(&mut asked).await?, (0, 0), "everything is here, and the hashes still differ");
         for (_, net) in nodes {
             net.shutdown().await?;
