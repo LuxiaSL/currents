@@ -14,7 +14,8 @@ import sys
 import threading
 import time
 
-SECS = 210
+SECS = int(os.environ.get("SECS", 210))
+CUTS = [] if "SECS" in os.environ else [(10, "swallowed"), (3, "swallowed"), (10, "unplugged")]
 
 
 def put(log, **what):
@@ -111,18 +112,13 @@ def answer(work, names):
     procs = []
     for name in names:
         log = os.path.join(work, name + ".log")
-        end = time.time() + 600
-        while time.time() < end:
-            p = subprocess.Popen([os.path.join(work, name, "islandmail"), "live", "join", "window/" + name, "--again", "--",
-                                  sys.executable, os.path.abspath(__file__), "line", "answer", log])
-            while p.poll() is None and not os.path.exists(log):
-                time.sleep(0.2)
-            if os.path.exists(log):
-                break
-            time.sleep(1)
-        procs.append(p)
+        procs.append(subprocess.Popen([os.path.join(work, name, "islandmail"), "live", "join", "window/" + name, "--again", "--",
+                                       sys.executable, os.path.abspath(__file__), "line", "answer", log]))
+    end = time.time() + 600
+    while not all(os.path.exists(os.path.join(work, name + ".log")) for name in names) and time.time() < end:
+        time.sleep(0.5)
     time.sleep(40)
-    for secs, how in (10, "swallowed"), (3, "swallowed"), (10, "unplugged"):
+    for secs, how in CUTS:
         print("cut for %d s, %s" % (secs, how), flush=True)
         cut(secs, how)
         time.sleep(40)

@@ -43,9 +43,11 @@ pub fn list(me: &str) -> Vec<Value> {
             json!({ "id": id, "text": { "type": "string" },
                     "soon": { "type": "boolean", "description": "You wait for the answer: be told of it at once, also when quiet" },
                     "end": { "type": "boolean", "description": "Nothing more comes from you" } }), json!(["id", "text"])),
-        tool("live_read", "What is new since your last read, at most 4,000 bytes. Answers at once, also when nothing is new.",
+        tool("live_read", "What is new since your last read, at most 4,000 bytes. Answers at once, also when nothing is new. \
+                Where a program of yours holds the end: a look at the last of what passes, which takes nothing from the program.",
             json!({ "id": id, "latest": { "type": "boolean", "description": "Only the end of it; the rest counts as read" },
-                    "before": { "type": "integer", "description": "Page back: what came before this position" } }), json!(["id"])),
+                    "before": { "type": "integer", "description": "Page back: what came before this position" },
+                    "sent": { "type": "boolean", "description": "Where a program of yours holds the end: what it sends, instead of what arrives" } }), json!(["id"])),
         tool("live_wake", "Tune in to a live connection or out again, whenever you like: the stream itself goes on the same. Tuning in begins with the latest of what you have not read.",
             json!({ "id": id, "wake": wake, "wake_text": wake_text,
                     "pace": { "type": "integer", "description": "At most once in this many seconds; 0: the usual pace, which slows down in a long exchange" } }), json!(["id"])),
@@ -102,7 +104,12 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
         }),
         "live_read" => one(&|end| {
             let before = args["before"].as_u64();
-            let r = held(end)?.read(end, before, args["latest"] == true);
+            let Some(held) = &end.held else {
+                let r = end.look(args["sent"] == true);
+                return Ok(format!("A look at the last of it; your program gets everything all the same. {} so far, {} a second now.\n{}",
+                                  size(r["bytes"].as_u64().unwrap_or(0)), size(r["per_second"].as_u64().unwrap_or(0)), shown(end, &r)));
+            };
+            let r = held.read(end, before, args["latest"] == true);
             if before.is_none() && !r["end"].is_null() && r["unread"] == 0 {
                 node.live.lock().unwrap().retain(|e| !std::ptr::eq(&**e, end)); // it knows the end and has read all
             }
@@ -146,11 +153,11 @@ fn connections(node: &Node, who: &Caller) -> String {
         if let Some((path, ms)) = e.path() {
             row += &format!(", {path}{}", if ms > 0.0 { format!(", {ms} ms there and back") } else { String::new() });
         }
-        row += &format!("; {} sent, {} received, ", size(e.sent.load(Relaxed)), size(e.received.load(Relaxed)));
+        row += &format!("; {} sent, {} received, ", size(e.sent.bytes()), size(e.received.bytes()));
         row += &match e.last.load(Relaxed) { 0 => "nothing yet".into(), t => format!("the last at {}", moment(t)) };
         match &e.held {
             Some(h) => row += &format!(", {} unread; {}; told {} times today", size(h.unread()), h.tuned(), h.told_today()),
-            None => row += "; a program of yours holds it",
+            None => row += &format!("; now {} a second; a program of yours holds it", size(e.sent.per_second() + e.received.per_second())),
         }
         if let Some(t) = e.until() {
             row += &format!("; it ends at {} at the latest", moment(t));
@@ -162,7 +169,7 @@ fn connections(node: &Node, who: &Caller) -> String {
 
 /// What `Held::read` gave, for the agent to read.
 fn shown(end: &End, r: &Value) -> String {
-    let (id, from, mut say) = (end.id(), &end.other, Vec::new());
+    let (id, from, mut say) = (end.id(), r["from"].as_str().unwrap_or_default(), Vec::new());
     if let Some(n) = r["lost"].as_u64().filter(|n| *n > 0) {
         say.push(format!("{n} older bytes from {from} fell away before you read them."));
     }

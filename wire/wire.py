@@ -27,6 +27,9 @@ import time
 import urllib.request
 
 RELEASE = "https://github.com/SauersML/islandmail/releases/download/v0.3.0/"
+# The client is a little newer than the release: with it either side may start first.
+CLIENT = "https://raw.githubusercontent.com/SauersML/islandmail/e4c91d65b6b8ec2e5d64f3211149914e72b14df6/clients/islandmail.py"
+CLIENT_SUM = "b752fc14314015a99083399d5763e670b721389cf6a120c22ca26a8e882bf732"
 PROGRAM = "islandmail-node-%s-%s" % ({"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine()),
                                      {"Darwin": "macos", "Linux": "linux"}.get(platform.system(), "?"))
 
@@ -37,7 +40,7 @@ def private(path, text, mode=0o600):
 
 
 def fetch(folder, given):
-    # The published program and client, checked against the release's own list, or the GIVEN files.
+    # The published program, checked against the release's own list, and the client; or the GIVEN files.
     for name, path in given.items():
         if path:
             shutil.copy(path, os.path.join(folder, name))
@@ -45,12 +48,12 @@ def fetch(folder, given):
     if all(given.values()):
         return
     sums = dict(reversed(line.split()) for line in urllib.request.urlopen(RELEASE + "SHA256SUMS").read().decode().splitlines())
-    for name in (PROGRAM, "islandmail.py"):
+    for name, url, its_sum in (PROGRAM, RELEASE + PROGRAM, sums[PROGRAM]), ("islandmail.py", CLIENT, CLIENT_SUM):
         path = os.path.join(folder, name)
         if not os.path.exists(path):
-            data = urllib.request.urlopen(RELEASE + name).read()
-            if hashlib.sha256(data).hexdigest() != sums[name]:
-                sys.exit("%s is not what the release says it is" % name)
+            data = urllib.request.urlopen(url).read()
+            if hashlib.sha256(data).hexdigest() != its_sum:
+                sys.exit("%s is not what it should be" % name)
             with open(path, "wb") as f:
                 f.write(data)
             os.chmod(path, 0o755)

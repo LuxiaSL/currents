@@ -266,7 +266,7 @@ impl Held {
         }
         if let Some((why, reason, _)) = &log.end {
             say.push(format!("live {id} ended at {}Z: {why}. {} came from {from}, {} from you.{}", &now_ts()[11..16],
-                size(end.received.load(super::Relaxed)), size(end.sent.load(super::Relaxed)),
+                size(end.received.bytes()), size(end.sent.bytes()),
                 if wanted || new == 0 { String::new() } else { format!(" You have not read {}: live_read shows it, for a week.", size(new)) }));
             origin["event"] = json!("end");
             origin["reason"] = json!(reason);
