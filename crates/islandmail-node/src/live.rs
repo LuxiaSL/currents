@@ -45,9 +45,10 @@ const CHUNK: usize = 64 * 1024;
 const MAX_ENDS: usize = 32;
 const MAX_ENDS_PER_AGENT: usize = 8;
 const HEAD_WAIT: Duration = Duration::from_secs(10);
-/// A node silent for this long has vanished; one that is there says so every QUIET / 4. The shorter time of the two nodes
+/// A node silent for this long has vanished; one that is there says so every QUIET / 4. What this side sends into the
+/// silence starts the time once more, so it is noticed after twice this at most. The shorter time of the two nodes
 /// counts for both, so the joining one sets it.
-const QUIET: Duration = Duration::from_secs(8);
+const QUIET: Duration = Duration::from_millis(4500);
 /// Requests to join one node may have open here at once.
 const MAX_ASKS: usize = 8;
 const DIAL_WAIT: Duration = Duration::from_secs(20);
