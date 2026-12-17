@@ -12,6 +12,7 @@ mail stays quick beside a stream at full speed.
 import hashlib
 import json
 import os
+import socket
 import statistics
 import subprocess
 import sys
@@ -21,9 +22,20 @@ import time
 from two_nodes import Network, check, report, req, run_client, suite_args, wait_for
 
 
+def free(port):
+    # Whether PORT is free at 127.0.0.2, which it is not when a node listens on every address.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.bind(("127.0.0.2", port))
+        except OSError:
+            return False
+    return True
+
+
 def main():
     a, work = suite_args("islandmail")
     net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.islandmail,
+                  cfg={h: {"iroh_ip": "127.0.0.1"} for h in "abm"},
                   trusts={"m": ["a", "m"]})  # m does not know the real bob, or it would refuse to certify another
     procs = []
 
@@ -68,6 +80,9 @@ def main():
         known = lambda h, who, name: name in str(req("GET", net.api[h], "/api/agents", net.token(h, who))[1])  # noqa: E731
         wait_for(lambda: known("a", "alice", "bob") and known("a", "alice", "carol") and known("b", "bob", "alice"), timeout=30)
 
+        if sys.platform == "linux":  # elsewhere 127.0.0.2 is no address
+            check("a node with iroh_ip listens there only", free(net.udp["a"]))
+
         # One way, a lot of bytes, both ends through.
         data = os.urandom(20_000_000)
         x = live("a", "alice", "open", "bytes", "--to", "bob")
@@ -79,7 +94,7 @@ def main():
         y = live("b", "bob", "join", "alice/bytes")
         says(x, "connected")
         rc, out = net.client("a", "live")
-        check("alice sees who is connected", "alice/bytes  with bob since " in out and ", you send;" in out, out)
+        check("alice sees who is connected", "alice/bytes  with bob since " in out and ", you send, directly, " in out, out)
         start = time.time()
         threading.Thread(target=lambda: (x.stdin.write(data), x.stdin.close()), daemon=True).start()
         out = y.stdout.read()
@@ -272,6 +287,10 @@ def main():
               "%d bobs, exit %s, %r, %r" % (len(bobs()), z.poll(), z.said, made[-200:]))
         y = live("b", "bob", "join", "alice/forbob")
         check("and the real one still joins", says(y, "connected with alice")[0], str(y.said))
+        start = time.time()
+        net.nodes["b"].proc.kill()
+        check("a node that vanishes is noticed in seconds", ended(x, 15) == 1 and "the connection to bob's node was lost" in x.said,
+              "%.1fs %r" % (time.time() - start, x.said))
     finally:
         for p in procs:
             if p.poll() is None:
