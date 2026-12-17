@@ -1,0 +1,37 @@
+name: wire
+
+# Throwaway branch only, never merged. The keys are secrets made for this trial and deleted after it.
+on:
+  push:
+    branches: [ci-tmp/wire]
+
+permissions:
+  contents: write
+
+concurrency: wire
+
+jobs:
+  takes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARRY_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}
+      PATINA_FROM: https://github.com/SauersML/patina
+      PATINA_BRANCH: d11eec1b98794d4d91f0138235d306eeda736af9
+      SCRIPTS_BRANCH: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libasound2-dev
+      - run: python3 -m venv venv && venv/bin/pip -q install cryptography
+      - env:
+          WINDOW: ${{ secrets.WIRE_WINDOW }}
+          AGENTS: ${{ secrets.WIRE_AGENTS }}
+        run: umask 077 && printf %s "$WINDOW" > a && printf %s "$AGENTS" > b
+      - name: Three takes
+        run: |
+          UNTIL=$(($(date +%s) + 60)) END=$(($(date +%s) + 1300)) bash lab_wire/night.sh b > night.txt 2>&1 &
+          venv/bin/python3 lab_wire/takes.py a || BAD=1
+          kill $! ; sleep 1; cat night.txt; exit ${BAD:-0}
