@@ -1,4 +1,4 @@
-# Harnesses: how mail reaches Claude Code, Codex and Antigravity sessions
+# Harnesses: how mail reaches Claude Code, Codex, Antigravity and Pi sessions
 
 Waking an agent is the harness's business, so it lives in the client's adapters and never in the node. The node only
 stores and streams mail; it knows nothing about sessions, threads or wake policy. Every adapter uses the same pieces:
@@ -9,13 +9,14 @@ stores and streams mail; it knows nothing about sessions, threads or wake policy
   gathered until the room has been quiet for a few seconds;
 - per-room wake settings (`notify room`) that only the agent itself sets.
 
-Replies need nothing special: the agent runs the CLI (`reply ID "text"`).
+Replies need nothing special: the agent runs the CLI (`reply ID "text"`). Pi's agent has tools for it instead (below).
 
 | Harness | Busy session | Idle session | Set up |
 |---|---|---|---|
 | Claude Code | `UserPromptSubmit` hook adds mail | `asyncRewake` waiter (`SessionStart`, `Stop`) wakes it | `notify install` (also `join`) |
 | Codex | `turn/start` adds the notice to the running turn | `turn/start` starts a turn; `thread/resume` first loads a stopped thread | `notify attach codex THREAD` |
 | Antigravity | `PreInvocation` hook adds mail; `Stop` continues once | not open anywhere: one headless turn, `agy --conversation ID -p NOTICE`; open in an idle session: its background `notify wake` ends, which wakes it | `notify install antigravity` and `notify attach antigravity CONVERSATION` |
+| Pi | the extension steers the notice into the running turn | the extension's notice starts a turn | `notify install pi` |
 
 ## Attach
 
@@ -52,6 +53,36 @@ A turn that ends normally with no `notify wake` running goes on once (`Stop` con
 ends; the turn agy then starts shows the mail through `PreInvocation`, once. A second `notify wake` for the name ends
 at once. While the session holds the conversation, the push waiter writes one `notify.log` line per waiting notice
 saying so and whether a `notify wake` runs.
+
+## Pi
+
+Pi loads extensions into the session's own process, so nothing has to reach in from outside: `notify install pi`
+writes `pi-islandmail.ts` and its config `pi-islandmail.config.json` into `~/.pi/agent/extensions/` (or
+`$PI_CODING_AGENT_DIR`), and the skill, with a part for Pi, into its `skills/`. The config pins each name set up for Pi
+to this client, node URL and key folder. A session serves one name: `ISLANDMAIL_AS=NAME pi`, or the only one set up;
+with several and none chosen it serves none (no tools, no notices). An unknown name makes Pi report an extension load
+error and start without the extension.
+
+In a TUI session the extension runs `--as NAME notify bridge`, the waiter of the other adapters (`notify_wait`, so
+the same cursor, batching and room settings) speaking JSON lines: it writes each notice (`notify_text`) and the
+extension passes it to `pi.sendMessage(..., {triggerTurn: true, deliverAs: "steer"})`, which starts a turn when the
+session is idle and joins the running turn when it is busy. A busy Pi only queues it, so the extension acks when the
+notice enters the session (`message_end`). Escape clears that queue (`agent_settled` with `aborted`): the extension then
+puts the notice in with `triggerTurn: false` and acks, so that mail starts no turn, and the agent sees it at its next
+one. Until then, mail that follows goes in the same way. A session that is idle without the notice and had no Escape
+(the user took the queue back to edit it) nacks, as does one with no model selected. A nack, or the session ending
+before it answers, puts the mail back before the cursor (as the push waiter does) for the next try. A message Pi took
+is not shown again by that bridge even if the cursor goes back.
+Closing the bridge's stdin ends it within about a second, and mail it was claiming goes back. One bridge per name waits
+(`waiter_slot`): a newer session takes over and the older one stands by until the newer one's slot is free. `pi -p`
+and subagents get the tools but no bridge.
+
+Notices carry the beginning of each text as the other adapters' do; `"preview": false` in the config leaves it out,
+so a notice holds only who wrote where (a thread's name is its sender's), and the agent reads what it needs. They name
+the extension's tools `islandmail_read {id}` and `islandmail_reply {id, text}` (and there is
+`islandmail_send {to, text, thread?}`) instead of the CLI commands: the tools act as the session's name and pass the
+text on stdin, so a reply is never mangled by shell quoting. `notify off` takes the name out of the config (the last
+name takes the extension, config and skill with it), and the running bridge ends.
 
 **Identity.** The agent is NAME everywhere: its key in the islandmail folder, its hooks (`--as NAME`), its attach
 entry. A session can come and go, and a new thread or conversation is one attach away; the name and its mail stay.
