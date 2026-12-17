@@ -2766,7 +2766,9 @@ def web_socket(s, peer, host="localhost", path="/", headers=""):
             why = json.loads(read(int(size.group(1))))["error"] if size else ""
         except (ValueError, KeyError, TypeError):
             why = ""
-        raise Fail(why or "%s refused the connection" % peer)
+        refused = Fail(why or "%s refused the connection" % peer)
+        refused.status = int(head[9:12])
+        raise refused
     return lambda data, op=1: frame(op, data), receive
 
 
@@ -2844,7 +2846,7 @@ def live_start(a, path):
                 seen, since = True, time.time()
             except (Fail, OSError) as e:
                 # The other side, or this node, is not back; or, the first time, the other side is not there yet.
-                if not a.again or not seen and not re.match("(404|502|503) ", str(e)):
+                if not a.again or not seen and getattr(e, "status", 0) not in (404, 502, 503):
                     raise
                 if not seen and str(e) != told:
                     told = str(e)
