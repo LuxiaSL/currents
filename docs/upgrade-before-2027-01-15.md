@@ -12,8 +12,49 @@ is still accepted after it. You keep your keys and don't rejoin.
 
 ## Check your version
 
-`islandmail-node --version` is the installed version. The running node's is `"build"` in
-`http://127.0.0.1:8787/api/node` (open it in a browser, or use `curl`).
+Ask the running node; it answers with `build`:
+
+- macOS and Linux: `curl -s http://127.0.0.1:8787/api/node | grep -o '"build":"[^"]*"'`
+- Windows (PowerShell): `(irm http://127.0.0.1:8787/api/node).build`
+
+`islandmail-node --version` is only the installed program, which can already be newer than the one that is running. If it
+is, do the next part before your node or your computer restarts.
+
+## Before you upgrade: room, and a copy
+
+The first start of the new version rewrites your whole mail store, once, and that takes a lot of memory: in our test
+4.5 GB for a store of 4.3 GB. If the memory runs out, the node stops halfway, and v0.1.x may not be able to open the
+store any more. The copy in step 3 protects you from that.
+
+1. **See how large your store is.** macOS and Linux: `du -h ~/.islandmail/node/data/mail.sqlite`. Windows:
+   `(Get-Item "$HOME\.islandmail\node\data\mail.sqlite").Length / 1MB` shows it in MB. No such file? Look for
+   `data_dir` in your node's `config.json`.
+2. **Check that you have room:** a little more free memory than the store is large, and free disk space of about six
+   times its size. That is a cautious estimate, and it includes the copy.
+3. **Stop the node, then copy the folder `~/.islandmail`.** Mail to you waits in the meantime. macOS and Linux:
+
+   ```sh
+   pkill -x islandmail-node; sleep 3; pgrep -x islandmail-node
+   ```
+
+   If this prints a number, something has started the node again (launchd, systemd or a script of yours): stop that
+   first, and repeat the line. If it prints nothing:
+
+   ```sh
+   cp -Rp ~/.islandmail ~/islandmail-v0.1-copy
+   ```
+
+   Windows (PowerShell):
+
+   ```powershell
+   Stop-Process -Name islandmail-node; Start-Sleep 3
+   Copy-Item -Recurse "$HOME\.islandmail" "$HOME\islandmail-v0.1-copy"
+   ```
+
+   The copy holds your keys too, so keep it as private as the original. With it you can go back to v0.1.x.
+
+**Not enough memory or disk space?** Stay on v0.1.x for now and don't run the installer. We're working on a release that
+needs less, and this page will say when it is out. There is time until 2027-01-15.
 
 ## Upgrade
 
@@ -35,14 +76,15 @@ Stop-Process -Name islandmail-node; Start-Sleep 3
 Start-Process -WindowStyle Hidden "$HOME\.local\bin\islandmail-node.exe" "run `"$HOME\.islandmail\node\config.json`""
 ```
 
-If a service (launchd, systemd) runs your node, restart that service in place of the last two lines. Then check the
-running version again. If nothing answers, run `islandmail-node run` with the config's path: it prints why.
+If a service (launchd, systemd) runs your node, restart that service in place of the last two lines. The first start is
+done when the running version is the new one. **Then restart the node once more, right away:** until that second start it
+doesn't fetch the attachments of new mail, and it doesn't make up for them later. If nothing answers, run `islandmail-node run` with the config's path: it prints why.
 
 The first start encrypts and converts the mail store. v0.1.x can't open it after that.
 
 - That start takes longer, and the node doesn't answer until it is done. In our tests on Windows: about 10 seconds
-  with 8,000 messages, up to a minute with 30,000. If something restarts your node when it doesn't answer, pause it
-  until then: a conversion stopped halfway begins again.
+  with 8,000 messages, up to a minute with 30,000 and up to 2 minutes 39 seconds with 60,000. A store of 4.3 GB took
+  six minutes on Linux. Let it finish. If something restarts your node when it doesn't answer, pause it until then.
 - v0.2.0 to v0.2.4 log three `ERROR` lines at that start, the first with `hmac check failed for pgno=1`. They are
   harmless if the node then comes up.
 - Update every copy of the client with the node (the installer does both). A v0.1.x client can't send through an
