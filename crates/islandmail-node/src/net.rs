@@ -1,7 +1,7 @@
 //! Authenticated direct-peer replication. Gossip announces envelopes and periodic sync reconciles
 //! envelope IDs and referenced attachment blobs between locally trusted peers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
@@ -698,7 +698,31 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
 struct Kept {
     /// The last attachment it asked for.
     blob: String,
+    lacking: Lacking,
     compared: BTreeMap<String, Compared>,
+}
+
+/// Attachments a peer did not have: when it was asked last, and how long it is not asked again: 30 s, then each time twice
+/// as long, up to a day. One nobody holds any more would otherwise be asked for at every sync for good.
+#[derive(Default)]
+struct Lacking(HashMap<String, (std::time::Instant, Duration)>);
+
+impl Lacking {
+    const LONGEST: Duration = Duration::from_secs(86_400);
+
+    fn due(&self, id: &str, now: std::time::Instant) -> bool {
+        self.0.get(id).is_none_or(|(at, wait)| now.duration_since(*at) >= *wait)
+    }
+
+    fn missed(&mut self, id: String, now: std::time::Instant) {
+        let wait = self.0.get(&id).map_or(Duration::from_secs(30), |(_, w)| (*w * 2).min(Self::LONGEST));
+        self.0.insert(id, (now, wait));
+    }
+
+    /// Forgets those no longer asked for: another peer had them, or their mail is gone.
+    fn tidy(&mut self, now: std::time::Instant) {
+        self.0.retain(|_, (at, _)| now.duration_since(*at) < 2 * Self::LONGEST);
+    }
 }
 
 /// A day that was compared id by id. It can differ for good: the peer holds mail this node refuses, or mail it does not
@@ -929,7 +953,7 @@ impl Ctx {
             for id in pending {
                 // Remember the attempt even if this connection times out. Retry misses after wrapping around.
                 blob_after.clone_from(&id);
-                if node.refused_now(&id) { continue; }
+                if !kept.lacking.due(&id, std::time::Instant::now()) || node.refused_now(&id) { continue; }
                 let (full, trust) = (crate::node::MAX_BLOB as f64, *node.trust.borrow());
                 if let Err(e) = block_in_place(|| node.charge_blob(&id, full)) {
                     node.note_refused(&id, &source, trust, &e);
@@ -937,6 +961,7 @@ impl Ctx {
                 }
                 let Some(b64) = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob else {
                     let _ = block_in_place(|| node.charge_blob(&id, -full));
+                    kept.lacking.missed(id, std::time::Instant::now());
                     continue;
                 };
                 let data = islandmail_core::b64u_decode(&b64)
@@ -952,6 +977,7 @@ impl Ctx {
             }
             if last_page {
                 blob_after.clear();
+                kept.lacking.tidy(std::time::Instant::now());
                 break;
             }
         }
@@ -2013,6 +2039,24 @@ mod tests {
             router.shutdown().await?;
         }
         Ok(())
+    }
+
+    /// Three days of syncs, one every 30 s, with a peer that never has the attachment: 14 questions, not 8640.
+    #[test]
+    fn an_attachment_a_peer_lacks_is_asked_for_less_and_less_often() {
+        let (mut lacking, start, mut asked) = (Lacking::default(), std::time::Instant::now(), Vec::new());
+        for s in (0..3 * 86_400).step_by(30) {
+            let now = start + Duration::from_secs(s);
+            if lacking.due("a", now) {
+                asked.push(s);
+                lacking.missed("a".into(), now);
+            }
+            lacking.tidy(now);
+        }
+        assert_eq!((&asked[..5], asked.len()), (&[0, 30, 90, 210, 450][..], 14), "{asked:?}");
+        assert!(lacking.due("b", start));
+        lacking.tidy(start + Duration::from_secs(5 * 86_400));
+        assert!(lacking.0.is_empty());
     }
 
     /// A day that stays different is compared id by id once, not at every sync: here a peer holds mail this node refuses,

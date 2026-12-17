@@ -747,13 +747,16 @@ def late_note(m):
     return " (late: %s)" % _one_line(m["late"]) if isinstance(m.get("late"), str) else ""
 
 
+def file_line(f):
+    return "%s (%d bytes, id %s%s)" % (f["name"], f["size"], f["id"], ", not here yet" if f.get("missing") else "")
+
+
 def show(m, out=sys.stdout):
     # Only the header line says who sent it; every line of the sender's text starts with "> ". Mail from other nodes is
     # not filtered, so every kind of line break starts a new quoted line and none can reach the header.
     files = ""
     if m.get("files"):
-        files = "\n[attachments: %s]" % "; ".join(
-            "%s (%d bytes, id %s)" % (f["name"], f["size"], f["id"]) for f in m["files"])
+        files = "\n[attachments: %s]" % "; ".join(file_line(f) for f in m["files"])
     sender = sender_line(m)
     text = m["text"] + files
     where = "thread \"%s\"" % _one_line(m["thread"])
@@ -1542,7 +1545,7 @@ def show_compact(m, me, out=sys.stdout):
         head += " · mentions you"
     lines = _BREAKS.split(m["text"])
     for f in m.get("files") or []:
-        lines.append("[attachment: %s (%d bytes, id %s)]" % (f["name"], f["size"], f["id"]))
+        lines.append("[attachment: %s]" % file_line(f))
     out.write(head + "\n" + reply_lines(m, 2) + "\n".join("> " + _one_line(l) for l in lines) + "\n" + receipt_line(m))
     out.flush()
 

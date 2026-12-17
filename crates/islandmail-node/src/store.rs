@@ -1804,6 +1804,10 @@ impl Store {
         node.map(|n| islandmail_core::keys::parse_key(&n)).transpose()
     }
 
+    pub fn holds_blob(&self, id: &str) -> Result<bool> {
+        Ok(self.read().prepare("SELECT 1 FROM blobs WHERE id = ?")?.exists([id])?)
+    }
+
     /// Blob ids some stored envelope references that this node does not hold yet.
     pub fn missing_blobs(&self, after: &str, limit: usize) -> Result<Vec<String>> {
         let db = self.read();
