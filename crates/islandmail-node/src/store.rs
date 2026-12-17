@@ -1270,9 +1270,14 @@ impl Store {
         let tx = db.transaction()?;
         let mut out = BTreeMap::<String, String>::new();
         {
-            let mut days = tx.prepare("SELECT day FROM (SELECT DISTINCT day FROM messages WHERE day != 'local' AND day < ?1
-                                        UNION SELECT DISTINCT day FROM pruned WHERE day < ?1)
-                                       WHERE day NOT IN (SELECT day FROM day_hash_cache)")?;
+            // From day to day by the index, not through all ids of each: this runs at every sync, on the connection that writes.
+            let mut days = tx.prepare("WITH RECURSIVE
+                held(day) AS (SELECT min(day) FROM messages UNION ALL
+                    SELECT (SELECT min(m.day) FROM messages m WHERE m.day > held.day) FROM held WHERE held.day IS NOT NULL),
+                dropped(day) AS (SELECT min(day) FROM pruned UNION ALL
+                    SELECT (SELECT min(p.day) FROM pruned p WHERE p.day > dropped.day) FROM dropped WHERE dropped.day IS NOT NULL)
+                SELECT day FROM (SELECT day FROM held UNION SELECT day FROM dropped)
+                WHERE day < ?1 AND day != 'local' AND day NOT IN (SELECT day FROM day_hash_cache)")?;
             let missing: Vec<String> = days.query_map([&today], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let mut ids = tx.prepare("SELECT env_id FROM messages WHERE day = ?1 UNION SELECT env_id FROM pruned WHERE day = ?1
                                       ORDER BY env_id")?;
