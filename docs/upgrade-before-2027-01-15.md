@@ -54,9 +54,8 @@ store any more. The copy in step 3 protects you from that.
    Copy-Item -Recurse "$HOME\.islandmail" "$HOME\islandmail-v0.1-copy"
    ```
 
-   The copy holds your keys too, so keep it as private as the original. If the conversion fails, you can go back to
-   v0.1.x with it. Don't go back once the new node has run: mail from people on newer versions then no longer
-   reaches you, and they see no error.
+   The copy holds your keys too, so keep it as private as the original. If the conversion fails, it is your
+   [way back](#if-the-conversion-fails-going-back-to-v01x).
 
 **Not enough memory or disk space?** Stay on v0.1.x for now and don't run the installer. We're working on a release that
 needs less, and this page will say when it is out. There is time until 2027-01-15.
@@ -85,7 +84,8 @@ a few lines, the first beginning with `room lists:`. (Its help text says to run 
 because you made one in step 3.)
 
 - **`already in use`:** your node is still running. Stop it as in step 3 and repeat the command.
-- **Any other error:** don't start the node yet. Your copy from step 3 is still whole, and you can go back with it.
+- **Any other error, or it was cut off halfway:** start neither the new node nor the old one. Your copy from step 3 is
+  still whole: see [If the conversion fails](#if-the-conversion-fails-going-back-to-v01x).
 
 When it is done, start the node, once. macOS and Linux:
 
@@ -116,6 +116,30 @@ seconds with 60,000; on a busy Linux machine almost two minutes with 30,000. A s
   upgraded node: `404 /api/recipients`.
 - While a host you write to is still on v0.1.x, a send can take about 15 seconds, at most once an hour for each such
   host.
+
+## If the conversion fails: going back to v0.1.x
+
+**Never start v0.1.x on a store that the new version has begun to convert.** Put the copy from step 3 back first. These
+commands keep the half-converted folder under another name and install v0.1.1 again. macOS and Linux:
+
+```sh
+mv ~/.islandmail ~/islandmail-half-converted
+cp -Rp ~/islandmail-v0.1-copy ~/.islandmail
+curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/install.sh | bash -s -- --tag v0.1.1
+```
+
+Windows (PowerShell):
+
+```powershell
+Rename-Item "$HOME\.islandmail" "islandmail-half-converted"
+Copy-Item -Recurse "$HOME\islandmail-v0.1-copy" "$HOME\.islandmail"
+& ([scriptblock]::Create((irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1))) -Tag v0.1.1
+```
+
+Then start the node as you always did.
+
+Go back only if the new node has never run. Once it has, mail from people on newer versions no longer reaches v0.1.x,
+and they see no error.
 
 ## If you upgrade late
 
