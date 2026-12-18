@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""The first two computers of a network: `start` on one that has nothing yet, `invite`, `join` on the other, and a
+letter each way. A first start that fails can be repeated. Then what `start` refuses, leaving everything as it was: a
+computer that already has a node (running or not, its config in the usual folder or not) or a key of that name, and
+names, relays and addresses no node would take. Loopback only: no relay is contacted.
+
+  python3 tests/start.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+"""
+import argparse
+import json
+import os
+import signal
+import socket
+import sys
+
+from two_nodes import check, client_env, client_module, free_port, report, run, run_client, suite_args, wait_for
+
+
+def main():
+    a, work = suite_args("islandmail")
+    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("a", "b", "beside b", "c", "d")}
+
+    def path(host, *names):
+        return os.path.join(work, host, "client", *names)
+
+    def cl(host, *args):
+        # The node's folder is the default one inside ISLANDMAIL_DIR, as for a newcomer who names no --config.
+        env = client_env(path(host), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"))
+        return run_client(a.islandmail, env, *args, timeout=150)
+
+    def fresh(host):  # the options that keep two hosts apart on one machine
+        api, udp = ports[host]
+        return "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp
+
+    def reads(host, text):
+        return wait_for(lambda: "> " + text in cl(host, "read", "--to-me", "--latest", "20")[1].splitlines(), timeout=60, every=1)
+
+    def load(*names):
+        with open(path(*names)) as f:
+            return json.load(f)
+
+    def state():  # every file `start` writes on host A, byte for byte
+        files = [path("a", "node", n) for n in ("config.json", "members.json", "node.seed", "node.pid")]
+        files += [path("a", "identities", n) for n in sorted(os.listdir(path("a", "identities")))]
+        return {p: open(p, "rb").read() for p in files}
+
+    def stop(host):
+        try:
+            with open(path(host, "node", "node.pid")) as f:
+                os.kill(int(f.read()), signal.SIGTERM)
+        except OSError:
+            pass
+
+    try:
+        rc, out = cl("a", "invite", "--name", "bob")
+        check("invite on a computer with no node names both ways to get one", rc == 1 and "islandmail join im1" in out
+              and "islandmail start NAME" in out, out)
+
+        for name in ("all", "Room", "-x", "eng.", "a b"):
+            rc, out = cl("a", "start", name, "--no-relay", *fresh("a"))
+            check("start refuses the name %r and says why" % name, rc in (1, 2) and "name" in out.lower(), out[-200:])
+        rc, out = cl("a", "start", "alice", "--relay", "relay.example.org", *fresh("a"))
+        check("start refuses a relay without https://", rc == 1 and "https://relay.example.org" in out, out)
+        rc, out = cl("a", "start", "alice", "--no-relay", "--bin", a.bin)
+        check("start refuses --no-relay alone: nobody could join", rc == 1 and "--listen IP:PORT" in out, out)
+        for addr in ("example.org:4433", "0.0.0.0:4433", "192.0.2.7", "::1:4433"):
+            rc, out = cl("a", "start", "alice", "--no-relay", "--bin", a.bin, "--listen", addr)
+            check("start refuses --listen %s, which no invite could carry" % addr, rc == 1 and "IP:PORT" in out, out)
+        check("and none of these set anything up", not os.path.exists(path("a", "node")))
+
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", ports["a"][0]))
+            rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
+        check("a first start on a taken port says so, and how to take another", rc == 1 and "binding 127.0.0.1" in out
+              and "--api" in out, out)
+        check("and leaves no node behind, so the same command works next", not os.path.exists(path("a", "node", "config.json")))
+
+        rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
+        said = out.splitlines()  # its stdout, then its stderr
+        check("start makes the first node, says how to invite and ends as join.sh does", rc == 0 and len(said) > 1
+              and "islandmail invite --name bob " in said[0] and said[1] == "done: you are alice", out)
+        check("--no-relay: no relay in the config or the trust file", load("a", "node", "config.json")["relay"] == []
+              and load("a", "node", "members.json")["relays"] == [])
+
+        rc, out = cl("a", "invite", "--name", "bob")
+        invite = next((line for line in out.splitlines() if line.startswith("im1")), "")
+        check("alice invites bob with that command", rc == 0 and invite, out)
+        rc, out = cl("b", "join", invite, *fresh("b"))
+        check("bob joins", rc == 0 and "joined as bob" in out, out)
+        rc, out = cl("b", "send", "--to", "alice", "hi")
+        got, t = reads("a", "hi")
+        check("bob's letter reaches alice", rc == 0 and got, "%.1fs %s" % (t, out))
+        rc, out = cl("a", "send", "--to", "bob", "hello")
+        got, t = reads("b", "hello")
+        check("and hers reaches bob", rc == 0 and got, "%.1fs %s" % (t, out))
+
+        rc, out = cl("a", "invite", "--name", "zoe")
+        spare = next((line for line in out.splitlines() if line.startswith("im1")), "")
+
+        before = state()
+        for name in ("alice", "carol"):
+            rc, out = cl("a", "start", name, "--no-relay", *fresh("a"))
+            check("start %s where a node runs: refused, and says how to invite" % name,
+                  rc == 1 and "already has a node" in out and "It is running" in out and "islandmail invite" in out, out)
+        stop("a")
+        wait_for(lambda: "cannot reach" in cl("a", "who")[1])
+        rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
+        check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
+              and "islandmail-node run " + path("a", "node", "config.json") in out, out)
+        check("and nothing on that computer has changed", state() == before)
+
+        stop("b")
+        wait_for(lambda: "cannot reach" in cl("b", "who")[1])
+        # From here on b's node has its config in another folder, and is away, as in a restart. Nothing may take its place.
+        os.rename(path("b", "node"), path("b", "old-node"))
+        for args in (("start", "zoe", "--no-relay"), ("start", "bob", "--no-relay"), ("join", spare)):
+            rc, out = cl("b", *args, *fresh("b"))
+            check("%s %.3s where a node was seen before: refused, and nothing is set up" % args[:2], spare and rc == 1
+                  and "may only be restarting" in out and "--api 127.0.0.1:PORT" in out and path("b", "nodes.json") in out
+                  and not os.path.exists(path("b", "node")) and not os.path.exists(path("b", "identities", "zoe.json")), out)
+        rc, out = cl("b", "start", "bob", "--no-relay", *fresh("beside b"))
+        check("start does not take over a key made for another network", rc == 1 and "already has a key for bob" in out
+              and not os.path.exists(path("b", "node")), out)
+        rc, out = cl("b", "start", "zoe", "--no-relay", *fresh("beside b"))
+        check("at an address of its own a second node is set up beside it", rc == 0 and "done: you are zoe" in out.splitlines(), out)
+
+        # A node whose start took too long for `start`: it runs, for carol, who has no key yet.
+        im, asked = client_module(), []
+        (api, udp), im.DIR = ports["c"], path("c")
+        network = run(a.bin, "network-id")
+        im.first_run(path("c", "node", "config.json"), {"names": ["carol"], "network": network, "relay": []},
+                     argparse.Namespace(bin=a.bin, api="127.0.0.1:%d" % api, listen="127.0.0.1:%d" % udp))
+        rc, out = cl("c", "start", "dora", "--no-relay", *fresh("c"))
+        check("start for another name leaves that node alone", rc == 1 and "already has a node" in out, out)
+        rc, out = cl("c", "start", "carol", "--no-relay", *fresh("c"))
+        check("start for its own name goes on where it stopped", rc == 0 and "done: you are carol" in out.splitlines()
+              and load("c", "node", "members.json")["network"] == network, out)
+
+        # Which relay it would set up, asked without starting a node.
+
+        def instead(config, inv, args):
+            asked.append(inv["relay"])
+            raise im.Fail("stop here")
+        im.first_run, im.DIR = instead, path("d")
+        for extra in ([], ["--relay", "https://relay.example.org"]):
+            sys.argv = ["islandmail", "start", "dora", "--bin", a.bin, "--api", "127.0.0.1:%d" % ports["d"][0], *extra]
+            try:
+                im.main()
+            except SystemExit:
+                pass
+        check("the relay is iroh's public ones unless told otherwise", asked == [["n0"], ["https://relay.example.org"]], str(asked))
+    finally:
+        stop("a")
+        stop("b")
+        stop("c")
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

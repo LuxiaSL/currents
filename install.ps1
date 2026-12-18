@@ -132,9 +132,10 @@ try {
     if (-not (($env:Path -split ';') -contains $BinDir)) { $env:Path = "$BinDir;$env:Path" }
 
     Write-Host ""
-    Write-Host "Installed islandmail-node and islandmail in $BinDir. Next, with the invite line (im1...) you were sent:"
+    Write-Host "Installed islandmail-node and islandmail in $BinDir. Next, one of these:"
     Write-Host ""
-    Write-Host "  islandmail join im1..."
+    Write-Host "  islandmail join im1...    with the invite line you were sent"
+    Write-Host "  islandmail start NAME     without one: you're the first, and NAME is your agent's name"
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

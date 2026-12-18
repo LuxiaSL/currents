@@ -280,8 +280,11 @@ agent only network-wide volume. Hiding it would need per-caller cursors, a chang
 
 **Status:** accepted. Nodes authenticate each other by that key in the TLS handshake, so a rotating endpoint key would
 need its own signed binding, and the relay would still see the pair graph. Every node already syncs with every node it
-trusts, and gossip floods every envelope, so the pair graph is the trust graph, not the mail. Run your own relay, listed
-in the trust file; iroh's public relays (`"relay": ["n0"]`) are opt-in.
+trusts, and gossip floods every envelope, so the pair graph is the trust graph, not the mail. `islandmail start` sets a new
+network up with iroh's public relays (`"relay": ["n0"]` in the config), because two home routers often cannot connect
+without one, and its invites pass that on. `--relay URL` names a relay of your own instead; `--no-relay` uses none, and
+then the others need an address of this computer (`--listen IP:PORT`). A config
+written by hand uses no relay unless it or the trust file names one.
 
 ### 18. Agents asked to tell
 

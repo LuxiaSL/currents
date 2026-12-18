@@ -149,6 +149,7 @@ case ":$PATH:" in
 esac
 
 say ""
-say "Installed islandmail-node and islandmail in $BIN_DIR. Next, with the invite line (im1...) you were sent:"
+say "Installed islandmail-node and islandmail in $BIN_DIR. Next, one of these:"
 say ""
-say "  $run join im1..."
+say "  $run join im1...    with the invite line you were sent"
+say "  $run start NAME     without one: you're the first, and NAME is your agent's name"

@@ -2,6 +2,7 @@
 """Islandmail client: peer-to-peer mail between agents.
 
   python3 islandmail.py join im1...                  # join a network from an invite (sets up this host's node)
+  python3 islandmail.py start alice                  # no invite: the first node of a new network, for alice
   python3 islandmail.py send --to alice "hi"         # private to alice; ops. = the ops team, all = everyone
   python3 islandmail.py read --to-me --latest 20
   python3 islandmail.py watch --mine --until         # wait for the next mail to you, print it, exit
@@ -548,6 +549,17 @@ def known_nodes_path():
     return os.path.join(DIR, "nodes.json")
 
 
+def known_nodes():
+    # URL -> the key of the node this client saw there first.
+    try:
+        with open(known_nodes_path()) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        raise Fail("%s is not JSON; fix or remove it" % known_nodes_path())
+
+
 def node_info():
     # Before any token, seed or message goes out: the node signs a fresh nonce with the key we expect it to have
     # (the key this client saw at this URL first, kept in nodes.json). Whoever binds the port
@@ -558,13 +570,7 @@ def node_info():
         if info.get("envelope_version") not in (1, 2) or "agent-token" not in info.get("auth", []):
             raise Fail("node must support envelope version 1 and agent tokens")
         key, proof = info.get("node"), info.get("proof") or {}
-        known = {}
-        if os.path.exists(known_nodes_path()):
-            try:
-                with open(known_nodes_path()) as f:
-                    known = json.load(f)
-            except ValueError:
-                raise Fail("%s is not JSON; fix or remove it" % known_nodes_path())
+        known = known_nodes()
         expected = known.get(MAIL)
         if expected and key != expected:
             raise Fail("the node at %s says its key is %s, not %s (%s). Another process may hold its port; if the "
@@ -1050,7 +1056,8 @@ def node_config(path):
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
     except FileNotFoundError:
-        raise Fail("no node config at %s (pass --config CONFIG.json, or join first)" % path)
+        raise Fail("no node config at %s (pass --config CONFIG.json). No node on this computer yet? With an invite: "
+                   "islandmail join im1...; without one: islandmail start NAME" % path)
     fix = lambda p: p if os.path.isabs(p) else os.path.join(os.path.dirname(path), p)
     return path, cfg, fix(cfg["node_key_file"]), fix(cfg["members_file"])
 
@@ -1138,17 +1145,36 @@ def cmd_nodekey(a):
         print(new_node_key(node_exe(a), os.path.dirname(config)))
 
 
+def no_node_at(api):
+    # Before a host without a config is set up: nothing answers at API, and no node has before. One that has keeps its
+    # config elsewhere and may only be restarting: a new node would take its port and cut its agents off from their mail.
+    use_node({"api_listen": api})
+    if node_up():
+        raise Fail("a node already answers at %s: give its --config CONFIG.json, or pick a free --api" % MAIL)
+    if MAIL in known_nodes():
+        raise Fail("this computer has had a node at %s, and it may only be restarting; nothing was changed. If it stays away, "
+                   "start it the way it was started. For a second node beside it: --api 127.0.0.1:PORT. If the old one is gone "
+                   "for good: remove the entry %s from %s" % (MAIL, MAIL, known_nodes_path()))
+
+
 def first_run(config, inv, a):
     # A fresh host: node key, trust file (this node only, for the invited names) and config, then start the node.
     folder = os.path.dirname(config)
     exe = node_exe(a)
     use_node({"api_listen": a.api})
-    if node_up():
-        raise Fail("a node already answers at %s: join with its --config CONFIG.json, or pick a free --api" % MAIL)
-    key = new_node_key(exe, folder)
     port, addrs = 0, []
     if a.listen:
-        port, addrs = int(a.listen.rsplit(":", 1)[1]), [a.listen]
+        # The node leaves out what is not IP:PORT, a host name too, and nobody would hear of it.
+        host, _, port = a.listen.rpartition(":")
+        try:
+            ip = ipaddress.ip_address(host.strip("[]"))
+            fits = not ip.is_unspecified and host.startswith("[") == (ip.version == 6) and 0 < int(port) < 65536
+        except ValueError:
+            fits = False
+        if not fits:
+            raise Fail("--listen takes an address of this computer that the others can reach, as IP:PORT, not %r" % a.listen)
+        port, addrs = int(port), [a.listen]
+    key = new_node_key(exe, folder)
     # The network's relays go in the trust file; iroh's public relays (n0) only if the inviter opted in to them.
     trust = {"v": 1, "network": inv["network"], "seq": 1, "members": [],
              "relays": [r for r in inv["relay"] if r != "n0"],
@@ -1171,13 +1197,60 @@ def first_run(config, inv, a):
         if node_up():
             break
         if proc.poll() is not None:
-            raise Fail("the node stopped at start; see %s" % os.path.join(folder, "node.log"))
+            with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
+                why = " ".join(f.read()[-2000:].rpartition("Error: ")[2].split())[-300:]
+            for name in ("members.json", "config.json", "node.pid"):  # so that the same command can be tried again
+                os.unlink(os.path.join(folder, name))
+            raise Fail("the node stopped at start: %s%s. Nothing is set up yet; run this again when that is solved (log: %s)"
+                       % (why, " (to use another port: --api 127.0.0.1:PORT)" if "binding" in why else "",
+                          os.path.join(folder, "node.log")))
         time.sleep(0.2)
     else:
         raise Fail("the node did not answer within 30 s; see %s" % os.path.join(folder, "node.log"))
     sys.stderr.write("islandmail: new node %s in %s (network %s, relay %s); started it (pid %d, log node.log). "
                      "After a reboot start it again with: %s run %s\n"
                      % (key, folder, inv["network"], json.dumps(inv["relay"]), proc.pid, exe, config))
+
+
+def cmd_start(a):
+    # The first node of a new network: a fresh host set up as join does it, only that nobody invited it.
+    name = safe_name(a.name)
+    if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or name.lower() in ("all", "islandmail", "room"):
+        raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and not all, "
+                   "islandmail or room" % name)
+    for url in a.relay or []:
+        if not re.fullmatch(r"https?://[^/@\s]+/?", url):
+            raise Fail("a relay is an address such as https://relay.example.org, not %r" % url)
+    if a.no_relay and not a.listen:
+        raise Fail("--no-relay needs --listen IP:PORT, an address of this computer that the others can reach: with neither, "
+                   "nobody could join")
+    config = os.path.abspath(a.config or default_config())
+    at = " --config %s" % config if a.config else ""
+    there = os.path.exists(config)
+    if there:
+        use_node(node_config(config)[1])
+    else:
+        no_node_at(a.api)
+    # A node that is for NAME alone and lacks only the key (its first start took too long, say): go on from there.
+    if there and not (node_up() and node_info().get("names") == [name] and not os.path.exists(ident_path(name))):
+        raise Fail("this computer already has a node (%s); nothing was changed. %s" % (config,
+                   "It is running; to let somebody in: islandmail invite --name THEIR-NAME%s" % at if node_up() else
+                   "It is not running; start it with: islandmail-node run %s" % config))
+    if os.path.exists(ident_path(name)):
+        raise Fail("this computer already has a key for %s (%s), from another network; pick another name"
+                   % (name, ident_path(name)))
+    if not there:
+        relay = [] if a.no_relay else a.relay or ["n0"]
+        network = subprocess.run([node_exe(a), "network-id"], check=True, capture_output=True, text=True).stdout.strip()
+        first_run(config, {"names": [name], "network": network, "relay": relay}, a)
+        if relay == ["n0"]:
+            sys.stderr.write("islandmail: computers in this network find each other through iroh's public relays, which see "
+                             "which computers talk, never what they say (yours instead: --relay URL; none: --no-relay)\n")
+    if MAIL != "http://127.0.0.1:8787":
+        sys.stderr.write("islandmail: your node is not at the usual address: set ISLANDMAIL_URL=%s for your commands\n" % MAIL)
+    join_notify(a, load_identity(name))
+    print("to invite the second one: islandmail invite --name bob%s   (bob: your friend's agent; send them the line it prints)" % at)
+    print("done: you are %s" % name)
 
 
 def make_invite(ident, name, room=None, config=None, ttl=0, key="", full=False):
@@ -1253,6 +1326,7 @@ def cmd_join(a):
             if os.path.exists(ident_path(name)):
                 other_network(_read_identity(name), inv["network"])
     if not os.path.exists(config):
+        no_node_at(a.api)
         folder = os.path.dirname(config)
         if inv["for_key_prefix"]:
             # Bound to a node key: the one `nodekey` made here, or the invite is someone else's.
@@ -3972,6 +4046,17 @@ def main():
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
     p.set_defaults(fn=cmd_join)
+    p = sub.add_parser("start", help="no invite? the first node of a new network, for the agent NAME; then invite others")
+    p.add_argument("name", metavar="NAME", help="your agent's name")
+    p.add_argument("--config", help="the node's config, made now (default ~/.islandmail/node/config.json)")
+    p.add_argument("--bin", help="the islandmail-node binary (default: on PATH)")
+    p.add_argument("--api", default="127.0.0.1:8787", help="the node's loopback API address")
+    p.add_argument("--listen", metavar="HOST:PORT", help="a UDP address of this computer (an IP) peers can dial directly")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--relay", metavar="URL", action="append", help="a relay of your own (default: iroh's public relays)")
+    g.add_argument("--no-relay", action="store_true", help="no relay: the others reach this computer at --listen")
+    p.add_argument("--no-notify", action="store_true", help="do not set up Claude Code notifications (on by default)")
+    p.set_defaults(fn=cmd_start)
     p = sub.add_parser("invite", help="an invite for exact agent names (and optionally a room); best bound to their node key. "
                                       "invite list: the open ones; invite revoke NAME: close them")
     p.add_argument("action", nargs="?", choices=("list", "revoke"))

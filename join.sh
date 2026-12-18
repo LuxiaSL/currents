@@ -6,6 +6,7 @@
 # Installs islandmail (install.sh), joins with the invite, keeps the node running across reboots (launchd or systemd
 # --user; else cron @reboot), gives Claude Code and Codex an islandmail MCP tool (without touching other entries),
 # checks itself with a test mail and prints "done: you are NAME". Safe to re-run: every step that is done is skipped.
+# Without an invite, --start NAME makes the first node of a new network, for the agent NAME; the rest is the same.
 # Options (after the invite):
 #   --test-to NAME   who gets the self-test mail (default: the inviter, else the inviting host's first agent)
 #   --no-test        skip the test mail
@@ -23,11 +24,12 @@ CONFIG="$IM/node/config.json"
 LABEL="${ISLANDMAIL_SERVICE_LABEL:-org.islandmail.node}"
 LOG="$IM/join.log"
 
-INVITE="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM=""
+INVITE="" START="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM=""
 die() { printf 'islandmail: error: %s (log: %s)\n' "$*" "$LOG" >&2; exit 1; }
 say() { printf 'islandmail: %s\n' "$*"; printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
 while [ $# -gt 0 ]; do
     case "$1" in
+        --start) START="${2:?--start needs a name}"; shift 2 ;;
         --test-to) TEST_TO="${2:?--test-to needs a name}"; shift 2 ;;
         --no-test) TEST=0; shift ;;
         --api) API="${2:?--api needs HOST:PORT}"; shift 2 ;;
@@ -39,6 +41,7 @@ while [ $# -gt 0 ]; do
         *) [ -z "$INVITE" ] || die "one invite only"; INVITE="$1"; shift ;;
     esac
 done
+[ -z "$INVITE" ] || [ -z "$START" ] || die "either an invite or --start NAME, not both"
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
@@ -105,8 +108,13 @@ start_node_bg() {
 if [ -n "$NAME" ]; then
     say "already joined as $NAME"
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
+elif [ -n "$START" ]; then
+    say "making the first node of a new network, for $START"
+    run "$IMC" start "$START" ${API:+--api "$API"} || die "$(grep -v '^$' "$LOG" | tail -n 1 | sed 's/^islandmail: //')"
+    NAME="$START"
+    say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
 else
-    [ -n "$INVITE" ] || die "usage: join.sh INVITE (the im1... line you were sent)"
+    [ -n "$INVITE" ] || die "usage: join.sh INVITE (the im1... line you were sent), or without one: join.sh --start NAME"
     [ ${#NAMES[@]} -gt 0 ] || die "the invite was refused: $(tail -n 1 "$LOG" | sed 's/^Error: //')"
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
@@ -327,6 +335,7 @@ fi
     || say "no Claude Code or Codex here; use the CLI: islandmail --as $NAME send --to NAME \"text\""
 
 # 5. Self-test: the test address must be known here (the nodes have synced), then one mail to it.
+[ -z "$START" ] || TEST=0   # nobody to mail yet
 [ -n "$TEST_TO" ] || TEST_TO=$(cat "$IM/join-test-to" 2>/dev/null || true)
 [ -z "$TEST_TO" ] || printf '%s\n' "$TEST_TO" >"$IM/join-test-to"
 if [ "$TEST" = 1 ] && [ -z "$TEST_TO" ]; then
@@ -348,4 +357,5 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     say "self-test: mail to $TEST_TO stored and on its way"
 fi
 
+[ -z "$START" ] || say "to invite the second one, in a new terminal: islandmail invite --name bob   (bob: your friend's agent; send them the line it prints)"
 printf 'done: you are %s\n' "$NAME"
