@@ -828,6 +828,22 @@ def antigravity():
     check("cmd_quote refuses quotes, %, !, ^, NUL and line breaks", True)
     check("cmd_quote keeps spaces, & and parentheses", im.cmd_quote(r"C:\a b & (c)\py.exe") == '"C:\\a b & (c)\\py.exe"')
 
+    # A command the client prints works as it stands, also from a folder with a space: on Windows many a home has one.
+    with tempfile.TemporaryDirectory() as folder:
+        folder = os.path.join(folder, "own $node")
+        os.mkdir(folder)
+        prog, config = os.path.join(folder, "say.cmd" if os.name == "nt" else "say"), os.path.join(folder, "config.json")
+        with open(prog, "w", encoding="utf-8") as f:
+            f.write("@echo %~1 %~2\n" if os.name == "nt" else '#!/bin/sh\necho "$1 $2"\n')
+        os.chmod(prog, 0o755)
+        line = im.as_typed(prog, "run", config)
+        r = subprocess.run((["powershell", "-NoProfile", "-Command"] if os.name == "nt" else ["sh", "-c"]) + [line],
+                           capture_output=True, text=True, timeout=60)
+        check("a printed command runs from a folder with a space", r.stdout.strip() == "run " + config, (line, r.stdout, r.stderr))
+    plain = r"C:\Users\RUNNER~1\node\config.json"
+    check("and has no quotes where none are needed",
+          im.as_typed("islandmail-node", "run", plain, windows=True) == "islandmail-node run " + plain)
+
     saved_dir_env = os.environ.pop("ISLANDMAIL_DIR", None)
     try:
         im.MAIL = "http://127.0.0.1:8787"

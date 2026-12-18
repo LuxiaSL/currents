@@ -522,9 +522,16 @@ def not_running(at):
     return ""
 
 
+def as_typed(*words, windows=os.name == "nt"):
+    """A command to copy into a terminal, on Windows into PowerShell: there a program in quotes needs an & before it."""
+    if not windows:
+        return " ".join(map(shlex.quote, words))
+    line = " ".join(w if re.fullmatch(r"[\w:\\/.~-]+", w) else '"%s"' % re.sub("([`$])", r"`\1", w) for w in words)
+    return "& " + line if line.startswith('"') else line
+
+
 def start_again(config):
-    return ("It may be restarting; if it stays away, start it with: islandmail-node run %s"
-            % ('"%s"' % config if " " in config else config))
+    return "It may be restarting; if it stays away, start it with: " + as_typed("islandmail-node", "run", config)
 
 
 _node_info = {}
@@ -1244,8 +1251,8 @@ def first_run(config, inv, a):
     else:
         raise Fail("the node did not answer within 30 s; see %s" % os.path.join(folder, "node.log"))
     sys.stderr.write("islandmail: new node %s in %s (network %s, relay %s); started it (pid %d, log node.log). "
-                     "After a reboot start it again with: %s run %s\n"
-                     % (key, folder, inv["network"], json.dumps(inv["relay"]), proc.pid, exe, config))
+                     "After a reboot start it again with: %s\n"
+                     % (key, folder, inv["network"], json.dumps(inv["relay"]), proc.pid, as_typed(exe, "run", config)))
 
 
 def cmd_start(a):
@@ -1261,7 +1268,7 @@ def cmd_start(a):
         raise Fail("--no-relay needs --listen IP:PORT, an address of this computer that the others can reach: with neither, "
                    "nobody could join")
     config = os.path.abspath(a.config or default_config())
-    at = " --config %s" % config if a.config else ""
+    invite = lambda who: as_typed("islandmail", "invite", "--name", who, *(["--config", config] if a.config else []))
     there = os.path.exists(config)
     if there:
         use_node(node_config(config)[1])
@@ -1270,7 +1277,7 @@ def cmd_start(a):
     # A node that is for NAME alone and lacks only the key (its first start took too long, say): go on from there.
     if there and not (node_up() and node_info().get("names") == [name] and not os.path.exists(ident_path(name))):
         raise Fail("this computer already has a node (%s); nothing was changed. %s" % (config,
-                   "It is running; to let somebody in: islandmail invite --name THEIR-NAME%s" % at if node_up() else
+                   "It is running; to let somebody in: " + invite("THEIR-NAME") if node_up() else
                    "It is not running. " + start_again(config)))
     if os.path.exists(ident_path(name)):
         raise Fail("this computer already has a key for %s (%s), from another network; pick another name"
@@ -1285,7 +1292,7 @@ def cmd_start(a):
     if MAIL != "http://127.0.0.1:8787":
         sys.stderr.write("islandmail: your node is not at the usual address: set ISLANDMAIL_URL=%s for your commands\n" % MAIL)
     join_notify(a, load_identity(name))
-    print("to invite the second one: islandmail invite --name bob%s   (bob: your friend's agent; send them the line it prints)" % at)
+    print("to invite the second one: %s   (bob: your friend's agent; send them the line it prints)" % invite("bob"))
     print("done: you are %s" % name)
 
 
