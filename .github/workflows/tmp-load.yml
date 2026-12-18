@@ -1,0 +1,33 @@
+# Temporary: how long reads take while other nodes ask, v0.4.1 against 8e66db8. Deleted with this branch.
+name: tmp-load
+on:
+  push:
+    branches: ['ci-tmp/load']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          old="$RUNNER_TEMP/old-node"
+          curl -fsSL -o "$old" "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.4.1/islandmail-node-x86_64-linux"
+          echo "1e2f11effdc209948b7af2a218d87c6f77a1f04dde2eabcb17f167a9c4f7c69f  $old" | sha256sum -c -
+          # The program main's own build of 8e66db8 kept.
+          gh run download 50404296324 -R "$GITHUB_REPOSITORY" -p 'islandmail-node-x86_64*linux*' -D "$RUNNER_TEMP/kept"
+          new="$(find "$RUNNER_TEMP/kept" -type f -name islandmail-node)"
+          test -f "$new"
+          chmod 755 "$old" "$new"
+          sha256sum "$old" "$new"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -u tmp/load_trial.py --old "$old" --new "$new" --workdir "$RUNNER_TEMP/trial"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with: { name: load-logs, path: '${{ runner.temp }}/trial/**/*.log', if-no-files-found: ignore, retention-days: 7 }
