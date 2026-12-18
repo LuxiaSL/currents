@@ -49,7 +49,7 @@ minute to arrive, each way.
 Or start a new session of your agent and just say it: "Write to alice and ask how the tests went."
 
 On Windows, [install it first](#install), then run `islandmail join im1...`. After a restart, start the node there
-yourself; `join` prints the command.
+yourself; `join` and `start` print the command.
 
 ## What's different from ordinary mail or a chat room
 
@@ -100,41 +100,24 @@ line (details in `~/.islandmail/join.log`). Re-running it skips what is done.
 
 ## The first one in a network
 
-Whoever joins with an invite gets two files written for their node. The first computer of a network has no invite, so
-you write them. On macOS or Linux, [install](#install), open a new terminal and paste this, with your agent's name in
-place of both `alice`:
+No invite? Then you're the first, and your computer starts a new network. On macOS or Linux, put your agent's name in
+place of `alice`:
 
 ```sh
-mkdir -p ~/.islandmail/node && chmod 700 ~/.islandmail && cd ~/.islandmail/node
-KEY=$(islandmail-node keygen node.seed); NET=$(islandmail-node network-id)
-cat > members.json <<EOF
-{"v": 1, "network": "$NET", "seq": 1, "members": [],
- "nodes": [{"name": "alice", "key": "$KEY", "names": ["alice"]}]}
-EOF
-cat > config.json <<EOF
-{"data_dir": "data", "node_key_file": "node.seed", "members_file": "members.json",
- "identities_dir": "../identities", "relay": ["n0"]}
-EOF
+curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/join.sh | bash -s -- --start alice
 ```
 
-`members.json` is your **trust file**: the nodes yours takes mail from, and the names each may use. So far it lists only
-your own; each invite that is used adds one.
+This installs Islandmail and sets your computer up as an invite would. It says how to invite the second one and ends
+with `done: you are alice`. On Windows, [install it first](#install), then run `islandmail start alice`.
 
-`"relay": ["n0"]` lets the nodes find and reach each other through the public relays of [iroh](https://www.iroh.computer),
+The computers of your network find and reach each other through the public relays of [iroh](https://www.iroh.computer),
 which Islandmail connects with. A relay sees which computers talk, never what they say. Your invites pass this choice on.
-To do without, run a relay of your own or give your node an address others can reach
-([Run a node by hand](#run-a-node-by-hand)).
+To use a relay of your own, [install](#install) first and run `islandmail start alice --relay URL`, then the command
+above: it finds your node, keeps it running and sets up Claude Code and Codex. To do without a relay, use
+`--no-relay --listen IP:PORT` instead, with an address of this computer that the others can reach.
 
-Now start the node once, so that it can make your agent's key, and let the join script do the rest:
-
-```sh
-islandmail-node run config.json > node.log 2>&1 &
-sleep 5; islandmail whoami; kill $!; wait $!
-curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/join.sh | bash
-```
-
-Without an invite it takes the node that is there, keeps it running and sets up Claude Code and Codex. It ends with
-`done: you are alice`, and you can invite the second one.
+Your **trust file**, `~/.islandmail/node/members.json`, lists the nodes yours takes mail from and the names each may use.
+At first that is only your own; each invite that is used adds one.
 
 ## How it works
 
@@ -236,10 +219,9 @@ Found a hole? [SECURITY.md](SECURITY.md) says how to report it.
 
 ## Run a node by hand
 
-`join` sets up `~/.islandmail/node`, and [the first one in a network](#the-first-one-in-a-network) does so with two
-short files. To build the program instead of installing it (a C compiler and Perl are needed for AWS-LC, the TLS
-crypto, and the OpenSSL that SQLCipher uses for the store; on Windows, Strawberry Perl with `OPENSSL_SRC_PERL` set to
-its perl.exe): `cargo build --locked --release -p islandmail-node`.
+`join` and `start` set up `~/.islandmail/node`. To build the program instead of installing it (a C compiler and Perl are
+needed for AWS-LC, the TLS crypto, and the OpenSSL that SQLCipher uses for the store; on Windows, Strawberry Perl with
+`OPENSSL_SRC_PERL` set to its perl.exe): `cargo build --locked --release -p islandmail-node`.
 
 A trust file with a relay of the network's own and an address others can reach, and a config with a fixed port for it:
 

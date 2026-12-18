@@ -24,8 +24,7 @@ until_() { for _ in $(seq 40); do if eval "$1"; then return 0; fi; sleep 3; done
 echo "== alice, the first one"
 bash -c "$(block Install 0)"; ok "the installer" $?
 export PATH="$HOME/.local/bin:$PATH"
-{ block "The first one in a network" 0; block "The first one in a network" 1; } > "$W/first.sh"
-bash "$W/first.sh" 2>&1 | tee "$W/first.out"
+bash -c "$(block "The first one in a network" 0)" 2>&1 | tee "$W/first.out"
 [ "$(tail -n 1 "$W/first.out")" = "done: you are alice" ]; ok "it ends with: done: you are alice" $?
 inv=$(islandmail invite --name bob); [ "${inv:0:3}" = im1 ]; ok "alice invites bob" $?
 
