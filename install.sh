@@ -134,7 +134,7 @@ case ":$PATH:" in
             printf '\n# Added by the islandmail installer\nexport PATH="%s:$PATH"\n' "$BIN_DIR" >> "$rc"
             say "added $BIN_DIR to PATH in $rc (new shells)"
         fi
-        run="$BIN_DIR/islandmail" ;;
+        run=$(printf %q "$BIN_DIR/islandmail") ;;
 esac
 
 say ""
@@ -155,7 +155,7 @@ if [ -n "$nodes" ]; then
             args=$(ps -ww -o args= -p "$1" 2>/dev/null || true)
             case "$# $args" in "1 "*" run /"*)
                 config=$(printf %q "/${args#* run /}")
-                restart="kill $1; sleep 3; nohup $BIN_DIR/islandmail-node run $config >>${config%/*}/node.log 2>&1 &" ;;
+                restart="kill $1; sleep 3; nohup $(printf %q "$BIN_DIR/islandmail-node") run $config >>${config%/*}/node.log 2>&1 &" ;;
             esac ;;
     esac
     say "Installed islandmail-node and islandmail in $BIN_DIR. A running node keeps its old version until you restart it."

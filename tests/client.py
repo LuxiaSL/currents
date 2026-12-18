@@ -1409,6 +1409,12 @@ def codex_queue():
                     {"id": "m2", "seq": 9, "from": "t.bob", "text": "two"}]
             wake = im.codex_wake_text(ident, msgs)
             assert "evil" not in wake and "--after 6" in wake and "2 new messages for t.alice" in wake, wake
+            python, sys.executable = sys.executable, "/home/First Last/python"
+            try:
+                spaced = im.codex_wake_text(ident, msgs)
+            finally:
+                sys.executable = python
+            assert "First" not in spaced and "with: islandmail --as t.alice read" in spaced, spaced
             target = {"harness": "codex", "id": "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", "via": "queue"}
             assert im.codex_push(target, im.notify_text(ident, msgs, False), wake) is True
             with open(log) as f:

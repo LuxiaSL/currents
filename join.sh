@@ -155,7 +155,11 @@ stop_bg_node() {  # the node join started by hand, so the service can take its p
     case "$comm" in *islandmail-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
     for _ in $(seq 1 50); do node_up || return 0; sleep 0.2; done
 }
+unit_word() {  # one word of a systemd command; a plain path stays as it is, so that an existing unit is recognized
+    case "$1" in *[!A-Za-z0-9_./-]*) printf '"%s"' "$(printf %s "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g')" ;; *) printf %s "$1" ;; esac
+}
 if [ "$SERVICE" = 1 ]; then
+    start=$(printf '%q run %q' "$NODE_BIN" "$CONFIG")   # for a shell
     case "$(uname -s)" in
         Darwin)
             plist="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -192,7 +196,7 @@ EOF
             if systemctl --user show-environment >/dev/null 2>&1; then
                 mkdir -p "$(dirname "$unit")"
                 printf '[Unit]\nDescription=islandmail node\nAfter=network-online.target\n\n[Service]\nExecStart=%s run %s\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n' \
-                    "$NODE_BIN" "$CONFIG" >"$unit.new"
+                    "$(unit_word "$NODE_BIN")" "$(unit_word "$CONFIG")" >"$unit.new"
                 if cmp -s "$unit.new" "$unit" && systemctl --user is-active -q islandmail-node; then
                     rm -f "$unit.new"; say "autostart: systemd --user unit already running"
                 elif other_service; then
@@ -205,11 +209,11 @@ EOF
                     say "autostart: systemd --user unit islandmail-node (headless host: loginctl enable-linger keeps it up after logout)"
                 fi
             elif command -v crontab >/dev/null; then
-                line="@reboot $NODE_BIN run $CONFIG >>$IM/node/node.log 2>&1"
+                line="@reboot $start >>$(printf %q "$IM/node/node.log") 2>&1"
                 if crontab -l 2>/dev/null | grep -qF "$line"; then say "autostart: cron @reboot already set"
                 else { crontab -l 2>/dev/null || true; echo "$line"; } | crontab - && say "autostart: cron @reboot"; fi
             else
-                say "autostart: no systemd --user or cron here; after a reboot run: $NODE_BIN run $CONFIG"
+                say "autostart: no systemd --user or cron here; after a reboot run: $start"
             fi ;;
     esac
 fi

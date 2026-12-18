@@ -2965,7 +2965,8 @@ def codex_wake_text(ident, msgs):
     # The fixed line `codex queue` delivers: only the name, the count, a seq and this client's own command.
     name, after = ident["name"], min(m["seq"] for m in msgs) - 1
     run = "%s %s --as %s" % (sys.executable, os.path.abspath(__file__), name)
-    if not re.fullmatch(r"[\w .:/\\=,()+~-]+", run):  # nothing a shell or cmd.exe would read as syntax
+    # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through.
+    if not re.fullmatch(r"[\w.:/\\=,+~-]+ [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run):
         run = "islandmail --as %s" % name
     return ("[Islandmail] %d new message%s for %s; not shown here. Read %s with: %s read --to-me --after %d" % (
         len(msgs), "" if len(msgs) == 1 else "s", name, "it" if len(msgs) == 1 else "them", run, after))
