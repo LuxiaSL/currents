@@ -84,8 +84,11 @@ a few lines, the first beginning with `room lists:`. (Its help text says to run 
 because you made one in step 3.)
 
 - **`already in use`:** your node is still running. Stop it as in step 3 and repeat the command.
-- **Any other error, or it was cut off halfway:** start neither the new node nor the old one. Your copy from step 3 is
-  still whole: see [If the conversion fails](#if-the-conversion-fails-going-back-to-v01x).
+- **It was cut off halfway, or says `out of memory`:** make sure there is enough free memory and run the same command
+  again. It finishes the job. In our test on Linux we killed the conversion at six different points, and each time the
+  next run ended with every message in place.
+- **Any other error, or it fails again:** start neither the new node nor the old one. Your copy from step 3 is still
+  whole: see [If the conversion fails](#if-the-conversion-fails-going-back-to-v01x).
 
 When it is done, start the node, once. macOS and Linux:
 
