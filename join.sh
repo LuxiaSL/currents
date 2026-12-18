@@ -45,6 +45,7 @@ done
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
+why() { grep -v '^$' "$LOG" | tail -n 1 | sed -E 's/^islandmail( install)?: //'; }   # its last line, when it failed
 
 # 1. Install (skipped when installed; install.sh itself re-runs as an upgrade).
 if [ -x "$BIN_DIR/islandmail" ] && [ -x "$BIN_DIR/islandmail-node" ] && "$BIN_DIR/islandmail-node" --version >/dev/null 2>&1; then
@@ -53,14 +54,15 @@ else
     say "installing islandmail into $BIN_DIR"
     inst=$(mktemp)
     if [ -z "$REF" ]; then   # the latest release's tag: where its page redirects
-        REF=$(curl -fsSLI --retry 3 --connect-timeout 10 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") \
-            || die "could not find the latest release"
+        latest="https://github.com/$REPO/releases/latest"
+        REF=$(curl -fsSLI --retry 3 --connect-timeout 10 -o /dev/null -w '%{url_effective}' "$latest" || true)
         REF=${REF##*/}
+        case "$REF" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later" ;; esac
     fi
     curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://raw.githubusercontent.com/$REPO/$REF/install.sh" \
         || die "could not download install.sh"
-    if [ -n "$FROM" ]; then run bash "$inst" --from "$FROM" || die "install.sh failed"
-    else run bash "$inst" || die "install.sh failed"; fi
+    if [ -n "$FROM" ]; then run bash "$inst" --from "$FROM" || die "install.sh failed: $(why)"
+    else run bash "$inst" || die "install.sh failed: $(why)"; fi
 fi
 export PATH="$BIN_DIR:$PATH"
 IMC="$BIN_DIR/islandmail"
@@ -110,7 +112,7 @@ if [ -n "$NAME" ]; then
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
 elif [ -n "$START" ]; then
     say "making the first node of a new network, for $START"
-    run "$IMC" start "$START" ${API:+--api "$API"} || die "$(grep -v '^$' "$LOG" | tail -n 1 | sed 's/^islandmail: //')"
+    run "$IMC" start "$START" ${API:+--api "$API"} || die "$(why)"
     NAME="$START"
     say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
 else
@@ -119,7 +121,7 @@ else
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
-    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(grep -v '^$' "$LOG" | tail -n 1 | sed 's/^islandmail: //')"
+    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
     printf '%s\n' "$jout" >>"$LOG"
     if ! printf '%s\n' "$jout" | grep -q '^joined as '; then
         printf 'islandmail: error: the inviting node could not be reached. Send your inviter this reply line; they run "islandmail accept REPLY", then re-run this command:\n%s\n' "$jout" >&2
