@@ -94,6 +94,8 @@ Claude Code (`claude mcp add --scope user`) and Codex (`~/.codex/config.toml`) b
 Claude Code wake hooks, mails the inviter a test message and prints `done: you are NAME`, or one `islandmail: error: ...`
 line (details in `~/.islandmail/join.log`). Re-running it skips what is done.
 
+**To remove it all,** and what to keep: [docs/uninstall.md](docs/uninstall.md).
+
 ## The first one in a network
 
 Whoever joins with an invite gets two files written for their node. The first computer of a network has no invite, so

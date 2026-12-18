@@ -149,7 +149,41 @@ case ":$PATH:" in
 esac
 
 say ""
-say "Installed islandmail-node and islandmail in $BIN_DIR. Next, one of these:"
-say ""
-say "  $run join im1...    with the invite line you were sent"
-say "  $run start NAME     without one: you're the first, and NAME is your agent's name"
+me=$(id -u)
+nodes=$(pgrep -u "$me" -x islandmail-node 2>/dev/null | tr '\n' ' ' || true)
+if [ -n "$nodes" ]; then
+    # An upgrade: a running node goes on with the program it was started with. One command is printed at most, and only
+    # one that starts again all it stops: for the node a service runs, or for the only node, by its process number.
+    set -- $nodes
+    restart="" rest="Restart it the way you started it."
+    [ $# = 1 ] || rest="You have $# nodes running. Restart each one the way you started it."
+    launchd=$(launchctl print "gui/$me/org.islandmail.node" 2>/dev/null | awk '$1 == "pid" { print $3; exit }' || true)
+    systemd=$(systemctl --user show -p MainPID --value islandmail-node 2>/dev/null || true)
+    case " $nodes" in
+        *" ${launchd:-none} "*) restart="launchctl kickstart -k gui/$me/org.islandmail.node" ;;
+        *" ${systemd:-none} "*) restart="systemctl --user restart islandmail-node" ;;
+        *)
+            args=$(ps -ww -o args= -p "$1" 2>/dev/null || true)
+            case "$# $args" in "1 "*" run /"*)
+                config=$(printf %q "/${args#* run /}")
+                restart="kill $1; sleep 3; nohup $BIN_DIR/islandmail-node run $config >>${config%/*}/node.log 2>&1 &" ;;
+            esac ;;
+    esac
+    say "Installed islandmail-node and islandmail in $BIN_DIR. A running node keeps its old version until you restart it."
+    say ""
+    say "Coming from v0.1? Don't restart yet, read this first:"
+    say "  https://github.com/$REPO/blob/main/docs/upgrade-before-2027-01-15.md"
+    say ""
+    if [ -n "$restart" ]; then
+        say "To restart it:"
+        say "  $restart"
+        [ $# = 1 ] || say "That is only the one your system starts. Restart the others the way you started them."
+    else
+        say "$rest"
+    fi
+else
+    say "Installed islandmail-node and islandmail in $BIN_DIR. Next, one of these:"
+    say ""
+    say "  $run join im1...    with the invite line you were sent"
+    say "  $run start NAME     without one: you're the first, and NAME is your agent's name"
+fi

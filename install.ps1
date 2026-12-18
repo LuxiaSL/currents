@@ -132,10 +132,34 @@ try {
     if (-not (($env:Path -split ';') -contains $BinDir)) { $env:Path = "$BinDir;$env:Path" }
 
     Write-Host ""
-    Write-Host "Installed islandmail-node and islandmail in $BinDir. Next, one of these:"
-    Write-Host ""
-    Write-Host "  islandmail join im1...    with the invite line you were sent"
-    Write-Host "  islandmail start NAME     without one: you're the first, and NAME is your agent's name"
+    $nodes = @(Get-Process -Name islandmail-node -ErrorAction SilentlyContinue)
+    if ($nodes.Count -gt 0) {
+        # An upgrade: a running node goes on with the program it was started with. A command is printed only for the
+        # only node, by its process number, so that it never stops one it does not start again.
+        Write-Host "Installed islandmail-node and islandmail in $BinDir. A running node keeps its old version until you restart it."
+        Write-Host ""
+        Write-Host "Coming from v0.1? Don't restart yet, read this first:"
+        Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"
+        Write-Host ""
+        $id = $nodes[0].Id
+        $line = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty CommandLine
+        if ($nodes.Count -gt 1) {
+            Write-Host "You have $($nodes.Count) nodes running. Restart each one the way you started it."
+        } elseif ("$line" -match ' run "?([A-Za-z]:\\[^"]+?)"?\s*$') {
+            $config = $Matches[1].Replace("'", "''")
+            Write-Host "To restart it:"
+            Write-Host "  Stop-Process -Id $id; Start-Sleep 3"
+            Write-Host "  Start-Process -WindowStyle Hidden `"$BinDir\islandmail-node.exe`" 'run `"$config`"'"
+        } else {
+            Write-Host "Restart it the way you started it."
+        }
+    } else {
+        Write-Host "Installed islandmail-node and islandmail in $BinDir. Next, one of these:"
+        Write-Host ""
+        Write-Host "  islandmail join im1...    with the invite line you were sent"
+        Write-Host "  islandmail start NAME     without one: you're the first, and NAME is your agent's name"
+    }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
