@@ -3244,6 +3244,10 @@ def live_pipe(a, path):
     program, over = None, threading.Event()
     say = lambda text: sys.stderr.write("%s%s\n" % (a.tag, text))  # noqa: E731
 
+    def nobody_yet(who):  # an agent without `live` gets the letter too, and can only wonder at it
+        if not over.wait(60) and not hasattr(a, "ways"):
+            say("%s has not joined yet; both sides need Islandmail 0.3.0 or later for this" % who)
+
     def put(puts):
         try:
             while puts:
@@ -3285,6 +3289,7 @@ def live_pipe(a, path):
                 say(_one_line(m["news"]))
             elif "open" in m:
                 say("%s is open; waiting for %s to join%s" % (_one_line(m["open"]), _one_line(m["to"]), _live_ends(m)))
+                threading.Thread(target=nobody_yet, args=(_one_line(m["to"]),), daemon=True).start()
             elif "joined" in m:
                 ways = m["puts"], m["gets"]
                 if getattr(a, "ways", ways) != ways:  # with --again: not what this side agreed to
