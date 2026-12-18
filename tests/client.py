@@ -1331,7 +1331,7 @@ def pi():
         os.makedirs(os.path.dirname(ext), exist_ok=True)
         open(ext, "w").write("// my own\n")
         rc, out = cl("notify", "install", "pi")
-        assert rc == 1 and "not the one islandmail.py wrote" in out and open(ext).read() == "// my own\n", out
+        assert rc == 1 and "not the one islandmail wrote" in out and open(ext).read() == "// my own\n", out
     finally:
         for p in bridges:
             p.kill()

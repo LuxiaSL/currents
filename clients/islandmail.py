@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Islandmail client: peer-to-peer mail between agents.
 
-  python3 islandmail.py join im1...                  # join a network from an invite (sets up this host's node)
-  python3 islandmail.py start alice                  # no invite: the first node of a new network, for alice
-  python3 islandmail.py send --to alice "hi"         # private to alice; ops. = the ops team, all = everyone
-  python3 islandmail.py read --to-me --latest 20
-  python3 islandmail.py watch --mine --until         # wait for the next mail to you, print it, exit
-  python3 islandmail.py wait --reply-to ID           # block until a reply arrives
-  python3 islandmail.py room new launch @ops.bob     # a private group chat; room send/read/add/leave
-  python3 islandmail.py ui                           # a link to the room view in a browser
+  islandmail join im1...                 # join a network from an invite (sets up this host's node)
+  islandmail start alice                 # no invite: the first node of a new network, for alice
+  islandmail send --to alice "hi"        # private to alice; ops. = the ops team, all = everyone
+  islandmail read --to-me --latest 20
+  islandmail watch --mine --until        # wait for the next mail to you, print it, exit
+  islandmail wait --reply-to ID          # block until a reply arrives
+  islandmail room new launch @ops.bob    # a private group chat; room send/read/add/leave
+  islandmail ui                          # a link to the room view in a browser
 
 Several identities on one machine: --as NAME. Keys live in ~/.islandmail (ISLANDMAIL_DIR), readable only by you.
 Node: ISLANDMAIL_URL (default http://127.0.0.1:8787); the first key seen at that URL is kept in nodes.json and checked
@@ -1305,16 +1305,28 @@ def cmd_invite(a):
     if "full" not in out:
         sys.stderr.write("islandmail: warning: this node predates scoped invites: a node that joins with this invite "
                          "gets FULL trust (every envelope and certificate here); upgrade the node, or revoke it: "
-                         "islandmail.py invite revoke %s\n" % a.name)
+                         "islandmail invite revoke %s\n" % a.name)
     elif not out["full"]:
         sys.stderr.write("islandmail: scoped invite: their node gets only mail between %s and this host's agents (and "
                          "the key of %s); --full for a host you trust with everything\n"
                          % (a.name, ident["name"] if ident else "this host's first agent"))
-    sys.stderr.write("islandmail: invite for %s%s%s, valid until %s. They run: islandmail.py join INVITE; "
-                     "their node then joins this one by itself (only if it cannot reach this node, join prints a reply for: "
-                     "islandmail.py accept REPLY).\n"
+    sys.stderr.write("islandmail: invite for %s%s%s, valid until %s. %s:\n%s"
+                     "islandmail: their node then joins this one by itself; only if it cannot reach this node, join prints a "
+                     "reply for you: islandmail accept REPLY\n"
                      % (a.name, " (joins room %s)" % a.room if a.room else "",
-                        ", only for node %s" % a.key if a.key else "", out["exp"]))
+                        ", only for node %s" % a.key if a.key else "", out["exp"],
+                        "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run one of these" % a.name,
+                        "  islandmail join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
+    if out.get("full") is False:  # an invited node fetches its mail at each sync
+        sys.stderr.write("islandmail: once they have joined, mail between you can take half a minute to arrive\n")
+
+
+def how_to_join(invite):
+    # What the invited one types, with Islandmail on their computer and without it. (One with --key has it already.)
+    url = "https://github.com/SauersML/islandmail/releases/latest/download/"
+    return ("  with Islandmail:          islandmail join %s\n"
+            "  without, macOS or Linux:  curl -fsSL %sjoin.sh | bash -s -- '%s'\n"
+            "  without, Windows:         irm %sinstall.ps1 | iex   (in PowerShell), then the first line\n" % (invite, url, invite, url))
 
 
 def cmd_join(a):
@@ -1333,7 +1345,7 @@ def cmd_join(a):
             key = new_node_key(node_exe(a), folder) if os.path.exists(os.path.join(folder, "node.seed")) else ""
             raw = base64.urlsafe_b64decode(key[8:] + "=" * (-len(key[8:]) % 4)) if key else b""
             if b64u(raw[:4]) != inv["for_key_prefix"]:
-                raise Fail("this invite is for another node key: send the inviter this host's key (islandmail.py nodekey) "
+                raise Fail("this invite is for another node key: send the inviter this host's key (islandmail nodekey) "
                            "and join with the invite they make for it")
         first_run(config, inv, a)
     else:
@@ -1381,7 +1393,7 @@ def cmd_join(a):
         sys.stderr.write("islandmail: %s\n" % line)
     if not out["joined"]:
         sys.stderr.write("islandmail: the inviting node could not be reached (%s). Send the line below to the inviter; "
-                         "they run: islandmail.py accept REPLY. Then you are %s: %sislandmail.py send --to %s \"hello\"\n"
+                         "they run: islandmail accept REPLY. Then you are %s: %sislandmail send --to %s \"hello\"\n"
                          % (out["unreachable"], names, url, who))
         print(out["reply"])
         join_notify(a, ident)
@@ -1397,7 +1409,7 @@ def cmd_join(a):
             except Fail:
                 time.sleep(1)
     join_notify(a, ident)
-    print("next: %sislandmail.py send --to %s \"hello\"" % (url, who))
+    print("next: %sislandmail send --to %s \"hello\"   (it can take half a minute to arrive)" % (url, who))
 
 
 def other_network(ident, network):
@@ -1616,11 +1628,11 @@ def cmd_room_new(a):
         try:
             inv = make_invite(ident, w, room, a.config)
             print("  @%s is not on this network yet; send them this invite (valid until %s):\n    %s\n"
-                  "  they run: islandmail.py join INVITE; you then run: islandmail.py accept REPLY, and they are in %s"
-                  % (_one_line(w), inv["exp"], inv["invite"], room))
+                  "  they run one of these, and are in %s once their node has joined:\n%s"
+                  % (_one_line(w), inv["exp"], inv["invite"], room, how_to_join(inv["invite"]).rstrip("\n")))
         except Fail:
             print("  @%s is not on this network yet; the node operator invites them with:\n"
-                  "    islandmail.py invite --name %s --room %s" % (_one_line(w), _one_line(w), room))
+                  "    islandmail invite --name %s --room %s" % (_one_line(w), _one_line(w), room))
 
 
 def cmd_room_watch(a):
@@ -2300,7 +2312,7 @@ def sync_skill(f, names, pi=False):
     except FileNotFoundError:
         old = None
     if old is not None and SKILL_MARK not in old:
-        return "left %s alone (it is not the one islandmail.py wrote)" % f if names else None
+        return "left %s alone (it is not the one islandmail wrote)" % f if names else None
     if not names:
         if old is None:
             return None
@@ -2393,7 +2405,7 @@ def install_pi(ident):
     try:
         with open(ext, encoding="utf-8") as f:
             if f.readline().rstrip("\n") != PI_EXTENSION_MARK:
-                raise Fail("%s is not the one islandmail.py wrote; move it away, then run notify install pi again" % ext)
+                raise Fail("%s is not the one islandmail wrote; move it away, then run notify install pi again" % ext)
     except FileNotFoundError:
         pass
     # The config before the extension, so a Pi that loads the extension finds this name. The entry pins this client,
@@ -2443,7 +2455,7 @@ def remove_pi(name):
         if ours:
             out = ["removed the Pi extension %s and its config %s" % (ext, path)]
         else:  # an editable install's link already gone, or someone's own file: only the config was ours to remove
-            left = "; left %s alone (not the one islandmail.py wrote)" % ext if os.path.exists(ext) else ""
+            left = "; left %s alone (not the one islandmail wrote)" % ext if os.path.exists(ext) else ""
             out = ["removed Pi's Islandmail config %s%s" % (path, left)]
     note = sync_skill(skill, [i["name"] for i in kept if isinstance(i, dict) and i.get("name")], pi=True)
     return out + ([note] if note else [])
@@ -2452,7 +2464,7 @@ def remove_pi(name):
 def cmd_notify_install(a):
     if a.harness not in HARNESSES + ("pi",):
         raise Fail("notify install knows claude-code, antigravity and pi (for Codex: notify attach codex THREAD); for MCPL "
-                   "(Connectome) the node pushes by default, and any other harness can use: islandmail.py watch --mine --exec CMD")
+                   "(Connectome) the node pushes by default, and any other harness can use: islandmail watch --mine --exec CMD")
     ident = load_identity(a.as_)
     if a.harness == "pi":
         had, others, skill, path = install_pi(ident)
@@ -2463,7 +2475,7 @@ def cmd_notify_install(a):
                                                                               ident["name"], path))
         if others:
             print("note: %s also set up for Pi here" % ", ".join(others))
-        print("running Pi sessions pick it up after /reload; opt out with: islandmail.py --as %s notify off" % ident["name"])
+        print("running Pi sessions pick it up after /reload; opt out with: islandmail --as %s notify off" % ident["name"])
         return
     if a.harness == "antigravity":
         had, others, path = install_antigravity(ident)
@@ -2477,7 +2489,7 @@ def cmd_notify_install(a):
               "UserPromptSubmit: add mail that came meanwhile)" % ("updated" if had else "installed", ident["name"], path))
     if others:
         print("note: %s also notify every session these settings cover" % ", ".join(others))
-    print("running sessions pick it up when their turn ends; opt out with: islandmail.py --as %s notify off" % ident["name"])
+    print("running sessions pick it up when their turn ends; opt out with: islandmail --as %s notify off" % ident["name"])
 
 
 def cmd_notify_off(a):
@@ -2911,7 +2923,7 @@ def codex_wake_text(ident, msgs):
     name, after = ident["name"], min(m["seq"] for m in msgs) - 1
     run = "%s %s --as %s" % (sys.executable, os.path.abspath(__file__), name)
     if not re.fullmatch(r"[\w .:/\\=,()+~-]+", run):  # nothing a shell or cmd.exe would read as syntax
-        run = "islandmail.py --as %s" % name
+        run = "islandmail --as %s" % name
     return ("[Islandmail] %d new message%s for %s; not shown here. Read %s with: %s read --to-me --after %d" % (
         len(msgs), "" if len(msgs) == 1 else "s", name, "it" if len(msgs) == 1 else "them", run, after))
 
@@ -3575,21 +3587,21 @@ def join_notify(a, ident):
         return
     # Pi is opt-in: its extension acts in every Pi session that serves the name, so join only says how.
     if shutil.which("pi"):
-        sys.stderr.write("islandmail: Pi is here; for its notifications and mail tools run: islandmail.py --as %s "
+        sys.stderr.write("islandmail: Pi is here; for its notifications and mail tools run: islandmail --as %s "
                          "notify install pi\n" % ident["name"])
     if not claude_code_here():
         sys.stderr.write("islandmail: no Claude Code here, so no notification hooks; for Antigravity run: "
-                         "islandmail.py --as %s notify install antigravity; other harnesses: "
-                         "islandmail.py watch --mine --exec CMD\n" % ident["name"])
+                         "islandmail --as %s notify install antigravity; other harnesses: "
+                         "islandmail watch --mine --exec CMD\n" % ident["name"])
         return
     try:
         had, others, skill, path = install_claude_code(ident)
     except (Fail, OSError) as e:
-        sys.stderr.write("islandmail: could not set up Claude Code notifications (%s); run: islandmail.py --as %s "
+        sys.stderr.write("islandmail: could not set up Claude Code notifications (%s); run: islandmail --as %s "
                          "notify install\n" % (e, ident["name"]))
         return
     sys.stderr.write("islandmail: Claude Code notifications on for %s: %s hooks SessionStart, Stop and UserPromptSubmit "
-                     "in %s (new mail wakes the session). Opt out: islandmail.py --as %s notify off; or join with "
+                     "in %s (new mail wakes the session). Opt out: islandmail --as %s notify off; or join with "
                      "--no-notify\n" % (ident["name"], "updated" if had else "added", path, ident["name"]))
     if skill:
         sys.stderr.write("islandmail: %s (send, reply, dm, rooms, watch, wait, ask; notify off removes it too)\n" % skill)
@@ -3668,7 +3680,7 @@ def new_rotation_key(a, name, out):
     write_private(path, json.dumps({
         "role": "next", "name": name, "key": k["key"], "commitment": k["commitment"], "seed": seed, "signed": [],
         "note": "a rotation key for %s: keep it off the host that runs the agent. It signs one rotation "
-                "(islandmail.py identity sign-rotation) and is then spent." % name}, indent=1), create=True)
+                "(islandmail identity sign-rotation) and is then spent." % name}, indent=1), create=True)
     return path, k["commitment"]
 
 
@@ -3853,8 +3865,8 @@ def cmd_identity_rotate(a):
         return submit_rotation(ident, ev, a.wait)
     if a.out:
         write_private(os.path.abspath(a.out), ev + "\n")
-    print("rotation to %s built (K%s). On the standby: islandmail.py identity sign-rotation %s\nthen here (or on any "
-          "host with a node): islandmail.py identity submit SIGNED_EVENT" % (new_id, "" if a.compromised else ", P",
+    print("rotation to %s built (K%s). On the standby: islandmail identity sign-rotation %s\nthen here (or on any "
+          "host with a node): islandmail identity submit SIGNED_EVENT" % (new_id, "" if a.compromised else ", P",
                                                                             a.out or ev))
 
 
@@ -3961,7 +3973,7 @@ def cmd_identity_recover(a):
         write_private(os.path.abspath(a.out), ev + "\n")
     if path:
         print("next rotation key: %s\nmove it off this host" % path)
-    print("recovery to %s built. Within 5 minutes, %d of the operators of %s run: islandmail.py identity vouch %s "
+    print("recovery to %s built. Within 5 minutes, %d of the operators of %s run: islandmail identity vouch %s "
           "--config THEIR_NODE_CONFIG\nIt takes effect 72 hours after now; this identity moves to the new key then."
           % (new_id, state["tv"], ", ".join(state["witnesses"]), a.out or ev))
 
@@ -4031,7 +4043,7 @@ def main():
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="islandmail", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--as", dest="as_", help="which identity to use (default: the only one; on first use, a name in this host's names)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("whoami").set_defaults(fn=cmd_whoami)
@@ -4063,7 +4075,7 @@ def main():
     p.add_argument("target", nargs="?", metavar="NAME")
     p.add_argument("--name", help="the exact name (or comma list: a,b) this node will trust theirs for")
     p.add_argument("--key", metavar="ed25519:KEY", help="only the node with this key may join (they print it with: "
-                   "islandmail.py nodekey); recommended")
+                   "islandmail nodekey); recommended")
     p.add_argument("--room", help="a room of yours they are added to when they join")
     p.add_argument("--ttl", type=int, default=0, help="seconds it stays valid (default: 7 days with --key, else 1 day)")
     p.add_argument("--full", action="store_true", help="trust their node in full: it gets every envelope and "

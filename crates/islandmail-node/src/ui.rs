@@ -128,7 +128,7 @@ impl FromRequestParts<AppState> for Poster {
         let Viewer(who) = Viewer::from_request_parts(parts, state).await?;
         match parts.extensions.get::<Auth>() {
             Some(Auth { post: true, .. }) => Ok(Poster(who)),
-            _ => Err(ApiError::new(403, "this link is read-only; for one that posts: islandmail.py ui --post")),
+            _ => Err(ApiError::new(403, "this link is read-only; for one that posts: islandmail ui --post")),
         }
     }
 }
@@ -146,7 +146,7 @@ impl FromRequestParts<AppState> for Viewer {
 }
 
 fn expired() -> ApiError {
-    ApiError::new(401, "this view key expired; get a new link: islandmail.py ui")
+    ApiError::new(401, "this view key expired; get a new link: islandmail ui")
 }
 
 /// The data routes; `full` adds those that write, which `ui_listen` (a tunnel may forward to it) never reaches.

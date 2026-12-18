@@ -357,5 +357,6 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     say "self-test: mail to $TEST_TO stored and on its way"
 fi
 
+[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: islandmail send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
 [ -z "$START" ] || say "to invite the second one, in a new terminal: islandmail invite --name bob   (bob: your friend's agent; send them the line it prints)"
 printf 'done: you are %s\n' "$NAME"

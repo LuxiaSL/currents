@@ -747,7 +747,7 @@ impl Node {
         };
         let c = checked.map_err(|r| match r {
             Refusal::NotMember(s) => ApiError::new(403, format!(
-                "{s}; islandmail.py gets a certificate from this node on first use (POST /api/agents), or pin the agent in this host's trust file")),
+                "{s}; islandmail gets a certificate from this node on first use (POST /api/agents), or pin the agent in this host's trust file")),
             Refusal::Bad(s) => ApiError::new(401, format!("token refused: {s}")),
         })?;
         if !self.store.use_token(&c.name, &c.jti, c.exp_ms, now)? {

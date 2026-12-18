@@ -232,7 +232,7 @@ pub fn held(dirs: &[PathBuf], members: &MemberList) -> Vec<(String, Seed)> {
             if !listed {
                 tracing::warn!("not using identity file {} on this network: it is for {nets}; give this network its own \
                                 identity (another ISLANDMAIL_DIR), or add this network's id to its \"networks\" to reuse it \
-                                (islandmail.py join --reuse-identity)", path.display());
+                                (islandmail join --reuse-identity)", path.display());
                 continue;
             }
         }

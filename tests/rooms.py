@@ -354,7 +354,7 @@ def group_chat_checks(cl, js, req, api, owner_cfg, bin_):
     check("room new NAME @a @b makes the room with its members", rc == 0
           and "created alice/crew with @ops.bob, @dev.carol" in out, out[-240:])
     check("without the node key, it prints the exact invite command for a name not on the network",
-          "@nobody.here is not on this network yet" in out and "islandmail.py invite --name nobody.here --room alice/crew" in out, out[-240:])
+          "@nobody.here is not on this network yet" in out and "islandmail invite --name nobody.here --room alice/crew" in out, out[-240:])
     rc, out = cl("alice", "room", "new", "crew2", "@ops.bob", "@ghost.x", "--config", owner_cfg)
     inv = next((w for w in out.split() if w.startswith("im1")), "")
     try:
@@ -363,7 +363,7 @@ def group_chat_checks(cl, js, req, api, owner_cfg, bin_):
         body = {}
     check("as the node operator, room new prints a ready invite into the new room", rc == 0
           and body.get("name") == "ghost.x" and body.get("room") == "alice/crew2" and body.get("from") == "alice"
-          and "islandmail.py accept REPLY" in out, json.dumps(body)[:200] + out[-200:])
+          and "join.sh | bash -s -- '%s'" % inv in out, json.dumps(body)[:200] + out[-200:])
     check("and still makes the room with the members it knows", (js("alice", "room", "info", "alice/crew2") or {})
           .get("members") == ["alice", "ops.bob"])
     info = js("alice", "room", "info", "alice/crew") or {}

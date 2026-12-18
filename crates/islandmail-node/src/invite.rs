@@ -321,7 +321,7 @@ pub(crate) fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Re
         && node.members.read().unwrap().signed_by(&me, &b64u_decode(arg_str(body, "sig")).unwrap_or_default(),
                                                    |n| islandmail_core::statement(OPERATOR, n, &[action, &fmt_key(&me), ts, arg])).is_some();
     if ok { Ok(()) } else {
-        Err(ApiError::new(401, format!("{action} requests are signed by this node's key (islandmail.py {action} --config CONFIG)")))
+        Err(ApiError::new(401, format!("{action} requests are signed by this node's key (islandmail {action} --config CONFIG)")))
     }
 }
 
@@ -450,7 +450,7 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let bound = match for_key {
         "" => None,
         k => Some(parse_key(k).ok().filter(|b| fmt_key(b) == k)
-            .ok_or_else(|| ApiError::new(400, "--key must be a node key, ed25519:… (islandmail.py nodekey prints it)"))?),
+            .ok_or_else(|| ApiError::new(400, "--key must be a node key, ed25519:… (islandmail nodekey prints it)"))?),
     };
     let ttl = if ttl == 0 { if bound.is_some() { MAX_INVITE_LIFE_MS / 1000 } else { KEYLESS_LIFE_S } } else { ttl };
     if !(1..=MAX_INVITE_LIFE_MS / 1000).contains(&ttl) {
@@ -506,7 +506,7 @@ pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
     if inv.network != network {
         return Err(ApiError::new(409, format!(
             "this node is on network {network}; the invite is for {}. A node belongs to one network: join from a fresh node \
-             (islandmail.py join with a new --config)", inv.network)));
+             (islandmail join with a new --config)", inv.network)));
     }
     let me_key = fmt_key(&node.seed.public());
     if inv.node.key == me_key {
@@ -673,7 +673,7 @@ pub fn revoke(node: &Node, body: &Value) -> Result<Value, ApiError> {
         "UPDATE join_invites SET revoked_ms = ?1, exp = ?1 WHERE spent_by IS NULL AND exp > ?1
          AND instr(',' || lower(name) || ',', ',' || lower(?2) || ',') > 0", rusqlite::params![now, name])?;
     if n == 0 {
-        return Err(ApiError::new(404, format!("no open invite for {name} here (islandmail.py invite list shows them)")));
+        return Err(ApiError::new(404, format!("no open invite for {name} here (islandmail invite list shows them)")));
     }
     Ok(json!({ "revoked": n, "name": name }))
 }
