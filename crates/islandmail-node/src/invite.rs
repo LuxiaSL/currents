@@ -890,17 +890,17 @@ mod tests {
         assert!(answer(&a, &d, &reply_of(&d, &inv2, "carol"))["error"].as_str().unwrap().contains("already held"));
         // Key-bound: only that node may join, and the invite lasts a week (key-less: a day).
         let (e, f) = (fresh(), fresh());
-        let bound = issue(&a, "morel,skizy", "", "alice", 0, &fmt_key(&e.seed.public())).unwrap();
+        let bound = issue(&a, "birch,clove", "", "alice", 0, &fmt_key(&e.seed.public())).unwrap();
         let i = read_invite(&bound, now_millis()).unwrap();
         println!("key-bound invite for two names: {} chars", bound.len());
         assert!(bound.len() <= 280 && i.for_key == Some(e.seed.public()[..4].try_into().unwrap()), "{} chars", bound.len());
         assert!(i.exp - now_millis() > 6 * 24 * 3600 * 1000);
         assert!(read_invite(&inv2, now_millis()).unwrap().exp - now_millis() <= KEYLESS_LIFE_S * 1000 + 2000);
-        assert!(answer(&a, &f, &reply_of(&f, &bound, "morel,skizy"))["error"].as_str().unwrap().contains("bound to another"));
-        assert!(answer(&a, &e, &reply_of(&e, &bound, "morel"))["error"].as_str().unwrap().contains("not \"morel\""));
-        assert_eq!(answer(&a, &e, &reply_of(&e, &bound, "morel,skizy"))["ok"], true);
+        assert!(answer(&a, &f, &reply_of(&f, &bound, "birch,clove"))["error"].as_str().unwrap().contains("bound to another"));
+        assert!(answer(&a, &e, &reply_of(&e, &bound, "birch"))["error"].as_str().unwrap().contains("not \"birch\""));
+        assert_eq!(answer(&a, &e, &reply_of(&e, &bound, "birch,clove"))["ok"], true);
         let names = a.members.read().unwrap().node_by_key(&e.seed.public()).unwrap().names.clone();
-        assert_eq!(names, vec!["morel".to_string(), "skizy".to_string()]);
+        assert_eq!(names, vec!["birch".to_string(), "clove".to_string()]);
         assert!(["x,x", "a."].iter().all(|n| issue(&a, n, "", "alice", 0, "").is_err()) && issue(&a, "q", "", "alice", 0, "ed25519:no").is_err());
         // A flood from one key is cut off after a few tries.
         let d = fresh();
@@ -919,17 +919,17 @@ mod tests {
 
     #[test]
     fn a_join_is_scoped_unless_the_invite_says_full() {
-        let a = node_on([5u8; 32], &["hypha", "ops."]);
+        let a = node_on([5u8; 32], &["heron", "ops."]);
         let (b, c, d) = (node_on([5u8; 32], &[]), node_on([5u8; 32], &[]), node_on([5u8; 32], &[]));
         // Default: scoped, sharing the inviting agent.
-        let inv = make(&a, "kiley.setup", "");
-        assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "kiley.setup"))["scoped"], true);
+        let inv = make(&a, "robin.setup", "");
+        assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "robin.setup"))["scoped"], true);
         let scope = a.members.read().unwrap().scope(&b.seed.public()).unwrap();
-        assert_eq!((scope.names, scope.share), (vec!["kiley.setup".to_string()], vec!["alice".to_string()]));
+        assert_eq!((scope.names, scope.share), (vec!["robin.setup".to_string()], vec!["alice".to_string()]));
         // No inviting agent: this host's first exact name is shared.
         let inv = week(&a, "guest");
         assert_eq!(answer(&a, &c, &reply_of(&c, &inv, "guest"))["scoped"], true);
-        assert_eq!(a.members.read().unwrap().scope(&c.seed.public()).unwrap().share, vec!["hypha".to_string()]);
+        assert_eq!(a.members.read().unwrap().scope(&c.seed.public()).unwrap().share, vec!["heron".to_string()]);
         // --full, signed: a full peer.
         let (name, ttl) = ("lab", 0);
         let body = json!({ "name": name, "room": "", "from": "", "ttl_s": ttl, "key": "", "full": true });

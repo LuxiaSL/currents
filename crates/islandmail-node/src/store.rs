@@ -3870,7 +3870,7 @@ mod tests {
         let at = |ms: i64| islandmail_core::ts_from_millis(ms);
         let day_ms = 86_400_000;
         let served = Served { me: "me".into(), cutoff_ms: 0, now_ms: now, scope: None };
-        let scoped = Served { me: "me".into(), cutoff_ms: 0, now_ms: now, scope: Some(Served::scope_for("kiley", &["kK".into()])) };
+        let scoped = Served { me: "me".into(), cutoff_ms: 0, now_ms: now, scope: Some(Served::scope_for("robin", &["kK".into()])) };
         let check = |s: &Store| -> Result<()> {
             assert_eq!(s.day_hashes_for(None)?, s.day_hashes_scan(None)?);
             assert_eq!(s.day_hashes_for(Some(&served))?, s.day_hashes_scan(Some(&served))?);
@@ -3880,8 +3880,8 @@ mod tests {
         for (i, d) in [3, 2, 2, 1, 0].iter().enumerate() {
             put_row(&s, &format!("d{i}"), &at(now - d * day_ms), "t", "members", "mail", "a.alice", Some("x"), None, &["kA"], None, "n")?;
         }
-        put_row(&s, "k1", &at(now - 2 * day_ms), "dm", "private", "mail", "a.bob", Some("x"), Some(",kiley.setup,"), &["kK"], None, "n")?;
-        put_row(&s, "k2", &at(now - day_ms), "dm", "private", "mail", "kiley.setup", Some("x"), None, &[], None, "kiley")?;
+        put_row(&s, "k1", &at(now - 2 * day_ms), "dm", "private", "mail", "a.bob", Some("x"), Some(",robin.setup,"), &["kK"], None, "n")?;
+        put_row(&s, "k2", &at(now - day_ms), "dm", "private", "mail", "robin.setup", Some("x"), None, &[], None, "robin")?;
         put_row(&s, "held", &at(now + 3_600_000), "t", "members", "mail", "a.alice", Some("later"), None, &["kA"], None, "me")?;
         put_row(&s, "local", &at(now - day_ms), "t", "members", "mail", "a.alice", Some("x"), None, &["kA"], None, "n")?;
         s.conn().execute("UPDATE messages SET day = 'local' WHERE env_id = 'local'", [])?;
