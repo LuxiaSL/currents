@@ -65,7 +65,8 @@ too, so leave it if you're not sure.
 
 **To come back,** install again. On macOS and Linux, `join.sh` without an invite then finds `~/.islandmail`, starts your
 node and sets the rest up as before. On Windows, start the node with the command in
-[the upgrade notes](upgrade-before-2027-01-15.md#upgrade).
+[the upgrade notes](upgrade-before-2027-01-15.md#upgrade). What `notify off` took out stays out, so new mail wakes nobody
+until you run `islandmail notify install` again, for Antigravity or Pi with that name after it.
 
 ## 4. Only if you're sure: keys and mail
 
