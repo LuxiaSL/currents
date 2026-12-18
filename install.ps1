@@ -3,8 +3,7 @@
 # The command to run it: https://github.com/SauersML/islandmail#install
 #
 # Saved as a file: install.ps1 [-Tag TAG] [-From DIR]
-#   -Tag TAG   install that release (default: the latest release with node binaries; prereleases count when no
-#              full release has them)
+#   -Tag TAG   install that release (default: the latest one; a prerelease only this way)
 #   -From DIR  install from a directory holding the release files (CI's own build); no GitHub lookups
 # Re-running upgrades in place. macOS and Linux: install.sh.
 param([string]$Tag = "", [string]$From = "")
@@ -28,10 +27,6 @@ function Quiet([string]$exe, [string[]]$rest) {
     $LASTEXITCODE
 }
 
-$headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "islandmail-install" }
-$token = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { $env:GH_TOKEN }
-if ($token) { $headers["Authorization"] = "Bearer $token" }
-
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("islandmail-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
@@ -43,16 +38,18 @@ try {
         Write-Host "Installing islandmail (x86_64-windows) from $From"
     } else {
         if (-not $Tag) {
-            # The latest full release if it has the Windows binary, else the newest release (prereleases included).
-            $rels = @()
-            try { $rels += Invoke-RestMethod -Headers $headers -TimeoutSec 20 "https://api.github.com/repos/$Repo/releases/latest" } catch {}
-            if (-not ($rels | Where-Object { $_.assets.name -contains $NodeAsset })) {
-                # Parenthesised and piped: Windows PowerShell returns a JSON array as one object.
-                try { $rels = (Invoke-RestMethod -Headers $headers -TimeoutSec 20 "https://api.github.com/repos/$Repo/releases?per_page=30") | ForEach-Object { $_ } } catch {}
-            }
-            $rel = $rels | Where-Object { $_.assets.name -contains $NodeAsset } | Select-Object -First 1
-            if (-not $rel) { Die "found no release with $NodeAsset (GitHub API unreachable or rate limited? set GITHUB_TOKEN, or pass -Tag)" }
-            $Tag = $rel.tag_name
+            # The latest release's tag: where its page redirects. Invoke-WebRequest keeps that address in another place in
+            # each PowerShell.
+            $latest = "https://github.com/$Repo/releases/latest"
+            try {
+                $ask = [Net.WebRequest]::Create($latest)
+                $ask.Method = "HEAD"
+                $ask.Timeout = 20000
+                $answer = $ask.GetResponse()
+                $Tag = $answer.ResponseUri.Segments[-1]
+                $answer.Close()
+            } catch { Write-Host "$_" }
+            if ($Tag -notmatch '^v[0-9]') { Die "could not find the newest release at ${latest}: try again later, or give its version with -Tag" }
         }
         Write-Host "Installing islandmail $Tag (x86_64-windows)"
         foreach ($f in $Files) {

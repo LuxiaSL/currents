@@ -148,11 +148,13 @@ jobs:
           cd out
           host_python=$(command -v python3 || command -v python)
           "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "islandmail-node$EXE" > "islandmail-node$EXE.sha256"
-      # The installers against this build's own files laid out as a release, twice (the second run is an upgrade), and once more
-      # with a node running.
+      # The installers as a newcomer runs them, which gives the last published release; then against this build's own files laid
+      # out as a release, twice (both are upgrades), and once more with a node running.
       - name: Install from this build (install.sh)
         if: runner.os != 'Windows'
         run: |
+          bash install.sh
+          ~/.local/bin/islandmail-node --version
           mkdir dist
           cp "$NODE_DIR/islandmail-node" "dist/islandmail-node-${{ matrix.asset }}"
           cp clients/islandmail.py clients/pi-islandmail.ts clients/requirements.txt dist/
@@ -180,6 +182,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: |
+          # In Windows PowerShell and in PowerShell 7: they ask for the newest version with different .NETs.
+          .\install.ps1
+          & "$HOME\.local\bin\islandmail-node.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item "$env:NODE_DIR\islandmail-node.exe" "dist\islandmail-node-${{ matrix.asset }}"
           Copy-Item clients\islandmail.py, clients\pi-islandmail.ts, clients\requirements.txt dist\

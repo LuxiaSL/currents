@@ -4,8 +4,7 @@
 # The command to run it: https://github.com/SauersML/islandmail#install
 #
 # Options (curl ... | bash -s -- OPTIONS):
-#   --tag TAG   install that release (default: the latest release with node binaries; prereleases count
-#               when no full release has them)
+#   --tag TAG   install that release (default: the latest one; a prerelease only this way)
 #   --from DIR  install from a directory holding the release files (CI's own build); no GitHub lookups
 # Re-running upgrades in place. Windows: install.ps1.
 set -euo pipefail
@@ -23,17 +22,13 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --tag) [ $# -ge 2 ] || die "--tag needs a value"; TAG="$2"; shift 2 ;;
         --from) [ $# -ge 2 ] || die "--from needs a directory"; FROM="$2"; shift 2 ;;
-        -h|--help) sed -n '2,10p' "$0" 2>/dev/null || true; exit 0 ;;
+        -h|--help) sed -n '2,9p' "$0" 2>/dev/null || true; exit 0 ;;
         *) die "unknown option $1 (see --help)" ;;
     esac
 done
 
 command -v curl >/dev/null || die "curl is required"
 CURL=(curl -fsSL --retry 3 --retry-delay 1 --connect-timeout 10)
-API=("${CURL[@]}" -H "Accept: application/vnd.github+json")
-if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
-    API+=(-H "Authorization: Bearer ${GITHUB_TOKEN:-${GH_TOKEN:-}}")
-fi
 
 # Platform -> release asset.
 os=$(uname -s)
@@ -59,17 +54,11 @@ if [ -n "$FROM" ]; then
     for f in "${FILES[@]}"; do cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; done
     say "Installing islandmail ($plat) from $FROM"
 else
-    # The release: --tag, else the latest full release if it has this platform's binary, else the newest release
-    # (prereleases included) that does.
-    if [ -z "$TAG" ]; then
-        urls=$("${API[@]}" --max-time 20 "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
-            | grep -o '"browser_download_url": *"[^"]*"' || true)
-        if ! printf '%s\n' "$urls" | grep -q "/$NODE_ASSET\"$"; then
-            urls=$("${API[@]}" --max-time 20 "https://api.github.com/repos/$REPO/releases?per_page=30" 2>/dev/null \
-                | grep -o '"browser_download_url": *"[^"]*"' || true)
-        fi
-        TAG=$(printf '%s\n' "$urls" | grep "/$NODE_ASSET\"$" | head -n 1 | sed 's#.*/releases/download/\([^/]*\)/.*#\1#' || true)
-        [ -n "$TAG" ] || die "found no release with $NODE_ASSET (GitHub API unreachable or rate limited? set GITHUB_TOKEN, or pass --tag)"
+    if [ -z "$TAG" ]; then   # the latest release's tag: where its page redirects
+        latest="https://github.com/$REPO/releases/latest"
+        TAG=$("${CURL[@]}" -I --max-time 20 -o /dev/null -w '%{url_effective}' "$latest" || true)
+        TAG=${TAG##*/}
+        case "$TAG" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later, or give its version with --tag" ;; esac
     fi
     say "Installing islandmail $TAG ($plat)"
     base="https://github.com/$REPO/releases/download/$TAG"
