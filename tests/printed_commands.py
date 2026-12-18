@@ -82,7 +82,7 @@ def terminal(line, stays=False):
 
 def commands(text):
     """The commands in TEXT that name this home, however it is quoted. One begins a line or follows ": ", and three spaces end it."""
-    ours = re.compile(r"islandmail(-node)?(\.exe|\.cmd)?['\"\\]*\s+['\"]?(--as|%s)\b|^(cat|cp|export|mv|rm|tail) " % "|".join(words))
+    ours = re.compile(r"islandmail(-node)?(\.(?i:exe|cmd))?['\"\\]*\s+['\"]?(--as|%s)\b|^(cat|cp|export|mv|rm|tail) " % "|".join(words))
     lines = [l.strip() for l in text.splitlines()]
     for before, line in zip([""] + lines, lines):
         for part in re.split(r": | {3,}", line):

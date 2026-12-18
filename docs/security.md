@@ -185,7 +185,10 @@ Islandmail protects mail from the host it runs on](../README.md#security).
   a machine taken while running or unlocked.
   `islandmail-node query config.json "SELECT …"` reads the store under its key, read-only.
   `islandmail-node backup config.json DEST` writes a consistent, still-encrypted copy beside a running node; the copy
-  does not carry the key and cannot be opened without `store.key`.
+  does not carry the key and cannot be opened without `store.key`. To go back to it, stop the node and move `mail.sqlite`,
+  `mail.sqlite-wal` and `mail.sqlite-shm` aside, all three: beside an old `-wal` the backup does not open,
+  and trying may damage it. Then put a copy of the backup there as `mail.sqlite` (keep the backup itself), leave the
+  rest of the folder as it is, and start the node.
 
 - **Certificates under your name.** Every node that holds an agent tells it, by a `readers` notice, when any node it
   trusts certifies a key under the agent's name (see [who-can-read.md](who-can-read.md)), so a second "you" does not appear
