@@ -3,8 +3,11 @@ name: build
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['v*']  # a tag always runs: the paths below count only for branches
+    paths-ignore: ["**.md", "docs/**", "LICENSE*", "**.png", "**.webp"]
   pull_request:
+  schedule:
+    - cron: "23 8 * * *"
   workflow_dispatch:
 
 permissions:
@@ -19,13 +22,13 @@ concurrency:
 
 jobs:
   # What this run needs to build. A pull request that only touches docs skips the build (the job reports "skipped",
-  # which satisfies a required check). Pull requests build macOS on Apple silicon only: Intel macOS adds no coverage
-  # that the x86_64 Linux and Windows builds and the arm64 macOS build don't already give, on the scarcest runner.
-  # main and tags build every target.
+  # which satisfies a required check). A push to main and a pull request build on Linux. All five systems: tags, once a
+  # night if main has changed, and runs by hand (for a change that is about Windows or macOS).
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -45,8 +48,16 @@ jobs:
             {"os": "ubuntu-22.04-arm", "target": "aarch64-unknown-linux-gnu", "asset": "aarch64-linux"},
             {"os": "windows-latest", "target": "x86_64-pc-windows-msvc", "exe": ".exe", "asset": "x86_64-windows.exe"}
           ]'
+          case "$GITHUB_EVENT_NAME $GITHUB_REF" in
+            pull_request\ * | push\ refs/heads/*) all=$(jq -c 'map(select(.asset == "x86_64-linux"))' <<< "$all") ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            # Has this commit been green on all five already? If GitHub doesn't say, it is built.
+            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$GITHUB_SHA&status=success" \
+              --jq '[.workflow_runs[] | select(.event != "pull_request" and .head_branch != "main" or .event == "schedule" or .event == "workflow_dispatch")] | length') || green=0
+            if [ "$green" != 0 ]; then code=false; fi
+          fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            all=$(jq -c 'map(select(.os != "macos-15-intel"))' <<< "$all")
             # Any failure to list the files leaves code=true: the build runs.
             if files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename'); then
               code=false

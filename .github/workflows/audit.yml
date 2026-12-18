@@ -1,12 +1,13 @@
 name: audit
 
 # Supply chain: RustSec advisories (cargo audit) and licenses, bans, advisories and sources (cargo deny, deny.toml),
-# for the node's lock file and the fuzz crates' lock file. Daily too, since advisories appear without a push. A pull
-# request runs it only when it changes what is checked.
+# for the node's lock file and the fuzz crates' lock file. Daily too, since advisories appear without a push. A push or
+# a pull request runs it only when it changes what is checked.
 
 on:
   push:
     branches: [main]
+    paths: ["**/Cargo.toml", "**/Cargo.lock", deny.toml, .github/workflows/audit.yml]
   pull_request:
     paths: ["**/Cargo.toml", "**/Cargo.lock", deny.toml, .github/workflows/audit.yml]
   schedule:
