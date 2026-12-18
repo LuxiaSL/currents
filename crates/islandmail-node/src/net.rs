@@ -156,9 +156,12 @@ pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 /// Every endpoint this node binds: the provider above and the post-quantum gate (`strict`: config
-/// `pq_transport_only`, refuse classical peers; otherwise accept them with a warning).
+/// `pq_transport_only`, refuse classical peers; otherwise accept them with a warning). Relays are reached through the
+/// HTTP(S) proxy that HTTPS_PROXY / HTTP_PROXY name, if any: in a sandbox whose only way out is such a proxy (many
+/// cloud agent workspaces), that is the only way the node meets a relay and so any other node.
 pub fn endpoint_builder(strict: bool) -> iroh::endpoint::Builder {
     Endpoint::builder(presets::Minimal).crypto_provider(crypto_provider())
+        .proxy_from_env()
         .hooks(PostQuantumGate { strict, warned: Default::default() })
 }
 
