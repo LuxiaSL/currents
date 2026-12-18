@@ -73,6 +73,10 @@ yourself; `join` and `start` print the command.
 
 ## Install
 
+**Already on v0.1.x? Don't run this yet,** first read [how to upgrade](docs/upgrade-before-2027-01-15.md): the new version
+rewrites your mail once, which needs free memory, disk space and a copy. Do it before 2027-01-15, or mail with upgraded
+hosts stops.
+
 On macOS and Linux:
 
 ```sh
@@ -87,8 +91,6 @@ Python (3.9 or newer) or uv. On Windows, in PowerShell:
 ```powershell
 irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1 | iex
 ```
-
-**On v0.1.x? [Upgrade before 2027-01-15](docs/upgrade-before-2027-01-15.md)**, or mail with upgraded hosts stops.
 
 **What the join command does.** The one in [Your first message](#your-first-message) installs as above, joins, keeps the
 node running across reboots (launchd, or systemd `--user`, else cron `@reboot`), adds an `islandmail` MCP server to
