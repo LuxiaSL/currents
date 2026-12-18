@@ -42,9 +42,8 @@ impl EncryptionKeys {
             if unpublished || stored.is_some_and(|e| e <= cutoff) {
                 fs::remove_file(entry.path())?;
                 removed = true;
-            } else if stored.is_some_and(|e| e > epoch) {
-                anyhow::bail!("clock precedes a stored encryption key");
             }
+            // A seed of a later interval, made while the clock was ahead, waits for its time.
         }
         if removed { crate::private_fs::sync_dir(&self.dir)?; }
         let secret = crate::config::read_or_create_seed(&self.dir.join(format!("{epoch}.seed")))?;
@@ -86,7 +85,8 @@ mod tests {
         assert_ne!(first.0.x25519, second.0.x25519);
         assert_ne!(first.1.mlkem, second.1.mlkem);
         assert_eq!(first.0.x25519, first.1.x25519);
-        assert!(keys.rotate(&identity, "net", 0).is_err());
+        assert_eq!(keys.rotate(&identity, "net", 0)?, first, "a clock that was ahead: the key of this interval, and the later one stays");
+        assert_eq!(keys.rotate(&identity, "net", ROTATION_MS)?, second);
         let old = keys.dir.join("0.seed");
         fs::hard_link(&old, keys.dir.join(".islandmail-node-interrupted.tmp"))?;
         assert!(keys.retiring(RETENTION_EPOCHS * ROTATION_MS - 1)?.is_empty());
