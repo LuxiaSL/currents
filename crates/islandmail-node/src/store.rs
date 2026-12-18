@@ -2407,15 +2407,31 @@ fn readable(db: &Connection) -> bool {
 /// The store opened under its key (SQLCipher: pages, WAL and journal encrypted). A store from a build before this one
 /// is in the clear: it is encrypted into a new file once, which then replaces it.
 fn open_keyed(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Result<Connection> {
+    use rusqlite::{config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, OpenFlags};
+    // Closing the last connection writes the log into the store. Not before the store could be read: beside a copy put in
+    // the old store's place lies the old store's log, which would destroy it.
+    let open = || -> Result<Connection> {
+        let db = Connection::open_with_flags(full, flags)?;
+        db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        Ok(db)
+    };
     // Not tried on a store in the clear: it can only fail there, and SQLCipher logs three errors for it.
     if in_the_clear(full) != Some(true) {
-        let db = Connection::open_with_flags(full, flags)?;
+        let db = open()?;
         set_key(&db, keys)?;
         if readable(&db) {
+            db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
             return Ok(db);
         }
     }
-    let plain = Connection::open_with_flags(full, flags)?;
+    let plain = open()?;
+    if !readable(&plain) {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_URI;
+        let alone = Connection::open_with_flags(sqlite_file_uri(full, "immutable=1"), flags)?; // without the log
+        set_key(&alone, keys)?;
+        anyhow::ensure!(!readable(&alone), "{0}: the mail store opens only without the log beside it, which is another store's: \
+            move {0}-wal and {0}-shm aside and start again", full.display());
+    }
     anyhow::ensure!(readable(&plain), "{}: the mail store does not open with its key ({}): restore that store.key, or \
         move the store aside to start empty", full.display(), key_dir(full).join("store.key").display());
     let version: i64 = plain.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -3430,7 +3446,18 @@ mod tests {
         let next_id: i64 = reopened.conn().query_row("SELECT id FROM messages WHERE env_id = 'e43'", [], |r| r.get(0))?;
         assert!(next_id > 42, "sqlite_sequence must survive backup");
         drop(reopened);
+
+        // Put over the old store with that one's log still there: the error names the log, and neither is touched.
+        let old_log = std::fs::read(&wal)?;
         drop(store);
+        std::fs::copy(&copy, &path)?;
+        std::fs::write(&wal, &old_log)?;
+        let err = Store::open(&path).err().expect("opened with another store's log");
+        assert!(err.to_string().contains("mail.sqlite-wal and "), "{err:#}");
+        assert!(std::fs::read(&path)? == std::fs::read(&copy)?, "the copy was changed");
+        assert!(std::fs::read(&wal)? == old_log, "the log was changed");
+        std::fs::remove_file(&wal)?;
+        drop(Store::open(&path)?);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
