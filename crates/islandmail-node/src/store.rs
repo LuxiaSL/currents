@@ -2248,6 +2248,34 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
+    /// Rows of the next `limit` stored key grants after the mark (`grants_checked`), oldest first. Reads the index alone,
+    /// so that a damaged row fails by itself, in `unused_grant`.
+    pub fn grants_to_check(&self, limit: usize) -> Result<Vec<i64>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT id FROM messages INDEXED BY messages_kind WHERE kind = 'grant' AND id > \
+            COALESCE((SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_checked'), 0) ORDER BY id LIMIT ?")?;
+        let rows = st.query_map([limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// The envelope id of the key grant in `row`, if it names mail still sealed here, or mail not here for which no grant
+    /// is held.
+    pub fn unused_grant(&self, row: i64) -> Result<Option<String>> {
+        let db = self.read();
+        Ok(db.query_row(
+            "SELECT env_id FROM messages g WHERE id = ? AND EXISTS (SELECT 1 FROM json_each(g.meta, '$.grant') i \
+             LEFT JOIN messages s ON s.env_id = json_extract(i.value, '$.env') WHERE s.mode = 'sealed' OR \
+             (s.id IS NULL AND NOT EXISTS (SELECT 1 FROM grants WHERE env_id = json_extract(i.value, '$.env'))))",
+            [row], |r| r.get(0)).optional()?)
+    }
+
+    /// The grants up to this row have had their second look.
+    pub fn grants_checked(&self, row: i64) -> Result<()> {
+        self.conn().execute("INSERT INTO settings (k, v) VALUES ('grants_checked', ?) ON CONFLICT DO UPDATE SET v = excluded.v",
+                            [row.to_string()])?;
+        Ok(())
+    }
+
     /// Forget a grant whose key does not open its envelope (or names another room).
     pub fn drop_grant(&self, env_id: &str, ck: &str) -> Result<()> {
         let db = self.conn();

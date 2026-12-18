@@ -265,6 +265,8 @@ pub struct Node {
     pub outbound: mpsc::Sender<Envelope>,
     /// Wakes the periodic sync early: a newly trusted peer, or a key grant for envelopes not here yet.
     pub resync: tokio::sync::Notify,
+    /// Row of the key grant that failed last in `retake_grants`.
+    grant_failed: std::sync::atomic::AtomicI64,
     /// Held while a sync session stores what it fetched (`net::take_in_order`).
     pub storing: Mutex<()>,
     /// Set once the network is up: how `join` dials an inviting node that does not trust this one yet.
@@ -336,6 +338,8 @@ pub const RECEIPTS_THREAD: &str = "receipts";
 /// room id, fits).
 const GRANT_CHUNK: usize = 64;
 const GRANT_META_LEN: usize = 9 * 1024;
+/// Stored grants that get their second look in one round of upkeep (`retake_grants`).
+const GRANTS_PER_ROUND: usize = if cfg!(test) { 2 } else { 200 };
 /// The thread of the notices an agent gets when the set of who can read its mail grows (`check_audience`).
 pub const READERS_THREAD: &str = "readers";
 /// What `readers` (client, API, MCPL) says about its own limits, in one line.
@@ -380,6 +384,7 @@ impl Node {
             events,
             outbound,
             resync: tokio::sync::Notify::new(),
+            grant_failed: Default::default(),
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
             live: Mutex::default(),
@@ -2872,6 +2877,43 @@ impl Node {
         Ok(())
     }
 
+    /// A second look at stored key grants, each once and GRANTS_PER_ROUND a round: a crash or a full disk came between a
+    /// grant's letter and its keys, or mail arrived in the same moment as its grant and was kept sealed. Returns how many
+    /// it looked at.
+    pub fn retake_grants(&self) -> Result<usize> {
+        let next = self.store.grants_to_check(GRANTS_PER_ROUND)?;
+        let (mut done, mut failed) = (None, None);
+        for row in &next {
+            if let Err(e) = self.retake_grant(*row) {
+                // The first time it may be the disk, and the ones behind it would fail as well. The second time it is this
+                // one: passed, so that they get their turn.
+                if self.grant_failed.swap(*row, std::sync::atomic::Ordering::Relaxed) != *row {
+                    failed = Some(e);
+                    break;
+                }
+                tracing::error!("the key grant in row {row} failed twice, not tried again: {e:#}");
+            }
+            done = Some(*row);
+        }
+        if let Some(row) = done { self.store.grants_checked(row)?; }
+        failed.map_or(Ok(next.len()), Err)
+    }
+
+    /// Applies a stored grant to what it names that is not open here, if its sender still counts by the rule for stored
+    /// mail (`stored_cut`).
+    fn retake_grant(&self, row: i64) -> Result<()> {
+        let Some(id) = self.store.unused_grant(row)? else { return Ok(()) };
+        let Some(raw) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { return Ok(()) };
+        let Some(ck) = self.store.content_key(&id)? else { return Ok(()) };
+        let env: Envelope = serde_json::from_str(&raw)?;
+        let Ok(o) = env.open_with(&ck) else { return Ok(()) };
+        let members = self.members.read().unwrap().clone();
+        if self.verify_read(&env, &o, &members, self.stored_cut(&env)).is_err() { return Ok(()) }
+        let Ok(mut meta) = islandmail_core::room::Meta::parse(&o.body.meta) else { return Ok(()) };
+        meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _)))));
+        self.apply_grant(&env, &o.header, &meta, &self.agents())
+    }
+
     /// Content keys of a private room's messages the caller can read, to re-wrap for a new member (key grants).
     /// A since-join room grants only its membership events, so the new member's node knows the room.
     /// An open CREATOR/NAME room grants its membership events too (they are readable by every trusted host already).
@@ -5029,6 +5071,129 @@ pub(crate) mod tests {
             .map(|e| len(&e)).collect();
         assert_eq!(sizes.len(), 4, "a chunk per GRANT_CHUNK keys");
         assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
+    }
+
+    /// A private room of h.bob's with one letter in it, and the letter's id.
+    fn room_with_a_letter(mac: &Node, pod: &Node, bob: &Caller) -> String {
+        for r in pod.kem_records() { mac.store.put_identity_kem(&r, false).unwrap(); }
+        mac.new_room(bob, "plan", &[], "", false).unwrap();
+        mac.room_send(bob, "h.bob/plan", json!({ "text": "from before" }), None).unwrap().row.env_id
+    }
+
+    /// Everything `from` serves of today but `without`, taken by `to` in order. Returns how many it could not take.
+    fn offer(from: &Node, to: &Node, without: &str) -> usize {
+        let ids = from.store.ids_for_day(&now_ts()[..10], "", 1000, &from.served()).unwrap();
+        let mut all: Vec<Envelope> = from.store.envelopes(&ids).unwrap().iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+        all.sort_by(|a, b| (&a.ts, &a.id).cmp(&(&b.ts, &b.id)));
+        all.into_iter().filter(|e| e.id != without).filter(|e| to.ingest(e.clone()).is_err()).count()
+    }
+
+    /// While the disk is full no grant can be written.
+    fn full_disk(n: &Node, full: bool) {
+        n.store.conn().execute_batch(if full {
+            "CREATE TRIGGER full BEFORE INSERT ON grants BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        } else { "DROP TRIGGER full" }).unwrap();
+    }
+
+    /// The disk is full when a grant arrives, so its letter is here and its keys are not. Upkeep takes it again: mail that
+    /// was here opens, and so does mail that comes later.
+    #[test]
+    fn a_grant_that_was_cut_short_is_taken_again() {
+        for here in [true, false] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            let id = room_with_a_letter(&mac, &pod, &bob);
+            let without = if here { "" } else { id.as_str() };
+            assert_eq!(offer(&mac, &pod, without), 0);
+            mac.room_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+            full_disk(&pod, true);
+            assert!(offer(&mac, &pod, without) > 0);
+            full_disk(&pod, false);
+            while pod.retake_grants().unwrap() > 0 {}
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!(row.text.as_deref(), Some("from before"), "here before its grant: {here}");
+            assert!(row.readers.unwrap().contains(",dana,"));
+        }
+    }
+
+    /// h.bob sends dana the key `ck` for `id`, right or wrong.
+    fn grant(mac: &Node, bob: &Caller, id: &str, ck: &[u8; 32]) {
+        let ck = islandmail_core::b64u(ck);
+        let meta = json!({ "grant": [{ "env": id, "ck": ck }] }).to_string();
+        mac.post(bob, &json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private", "meta": meta, "text": format!("key {ck}") })).unwrap();
+    }
+
+    /// Grants that never open what they name are looked at once, a few each round, and the one behind them gets its turn.
+    #[test]
+    fn a_grant_that_opens_nothing_is_looked_at_only_once() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let id = room_with_a_letter(&mac, &pod, &bob);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        (0..3).for_each(|n| grant(&mac, &bob, &id, &[n; 32]));
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        grant(&mac, &bob, &id, &mac.store.content_key(&id).unwrap().unwrap());
+        full_disk(&pod, true);
+        assert_eq!(offer(&mac, &pod, ""), 1);
+        assert_eq!(pod.retake_grants().unwrap(), 2);
+        assert!(pod.retake_grants().is_err(), "the disk is still full");
+        full_disk(&pod, false);
+        let text = || pod.store.row_of(&id).unwrap().unwrap().text;
+        assert_eq!(text(), None);
+        assert_eq!(pod.retake_grants().unwrap(), 1, "only the one that failed");
+        assert_eq!(text().as_deref(), Some("from before"));
+        assert_eq!(pod.retake_grants().unwrap(), 0, "each had its look");
+    }
+
+    /// A grant whose row is damaged fails each time: tried twice, then passed, and the one behind it opens its mail.
+    #[test]
+    fn a_damaged_grant_does_not_hold_up_the_ones_behind_it() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let id = room_with_a_letter(&mac, &pod, &bob);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        grant(&mac, &bob, &id, &[7; 32]);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        pod.store.conn().execute("UPDATE messages SET meta = '{' WHERE kind = 'grant'", []).unwrap();
+        grant(&mac, &bob, &id, &mac.store.content_key(&id).unwrap().unwrap());
+        full_disk(&pod, true);
+        assert_eq!(offer(&mac, &pod, ""), 1);
+        full_disk(&pod, false);
+        let text = || pod.store.row_of(&id).unwrap().unwrap().text;
+        assert!(pod.retake_grants().is_err());
+        assert_eq!(text(), None);
+        assert_eq!(pod.retake_grants().unwrap(), 2, "the damaged one is passed");
+        assert_eq!(text().as_deref(), Some("from before"));
+        assert_eq!(pod.retake_grants().unwrap(), 0);
+    }
+
+    /// A sender revoked in the middle of a grant gives nobody access: the letter is refused, and nothing of it stays.
+    #[test]
+    fn a_sender_revoked_in_the_middle_of_a_grant_gives_nobody_access() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        for name in ["h.carol", "h.erin"] { hold(&mac, name, &Seed::generate()); }
+        mac.certify_identities();
+        let id = room_with_a_letter(&mac, &pod, &bob);
+        let ck = islandmail_core::b64u(&mac.store.content_key(&id).unwrap().unwrap());
+        let meta = json!({ "grant": [{ "env": id, "ck": ck }] }).to_string();
+        let grant = |to: &str| status(mac.post(&bob, &json!({ "to": to, "thread": "h.bob/plan", "mode": "private", "meta": meta,
+                                                              "text": "key grant" })));
+        let access = || (mac.store.grants_for(&id).unwrap(), mac.store.row_of(&id).unwrap().unwrap().readers);
+        let nobody = access();
+        assert_eq!(grant("h.erin"), 0);
+        let erin = access();
+        assert_ne!(erin, nobody, "a grant gives access");
+        std::thread::scope(|s| {
+            let slow = mac.refreshing.lock().unwrap();
+            let revoke = s.spawn(|| mac.revoke(&revoke_request(&mac, "h.bob")));
+            while mac.store.revoked_at(&fmt_key(&mac.me()), &bob.key).unwrap().is_none() {
+                assert!(!revoke.is_finished(), "nothing was revoked");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(mac.active(&bob), "the refresh is still held up");
+            assert_eq!(grant("h.carol"), 401);
+            assert_eq!(access(), erin, "refused, and access given all the same");
+            drop(slow);
+            revoke.join().unwrap().unwrap();
+        });
     }
 
     #[test]

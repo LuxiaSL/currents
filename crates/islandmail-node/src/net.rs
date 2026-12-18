@@ -1254,13 +1254,20 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
         }
     }));
 
-    // Mail for other hosts is kept relay_days, then dropped (first pass a minute after start, then hourly).
+    // Stored key grants get their second look, and mail for other hosts is kept relay_days, then dropped (first pass a
+    // minute after start, then hourly).
     let pruning = node.clone();
     tasks.push(tokio::spawn(async move {
         let mut wait = Duration::from_secs(60);
         loop {
             tokio::time::sleep(wait).await;
             wait = Duration::from_secs(3600);
+            let n = pruning.clone();
+            match tokio::task::spawn_blocking(move || n.retake_grants()).await {
+                Ok(Err(e)) => tracing::error!("taking key grants again: {e:#}"),
+                Err(e) => tracing::error!("taking key grants again: {e}"),
+                Ok(Ok(_)) => {}
+            }
             let n = pruning.clone();
             match tokio::task::spawn_blocking(move || n.prune_relayed()).await {
                 Ok(Err(e)) => tracing::error!("dropping old sealed envelopes: {e:#}"),
