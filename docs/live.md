@@ -106,6 +106,12 @@ Bob names the connection where his host expects a server's command:
 "tools": { "command": "islandmail", "args": ["--as", "bob", "mcpl", "alice/tools"] }
 ```
 
+In Claude Code that is one command:
+
+```sh
+claude mcp add --scope user tools -- islandmail --as bob mcpl alice/tools
+```
+
 Either may start first. After a break Bob's node connects again and greets the server anew. Meanwhile his host keeps the
 list of tools, and a call says that the server is away.
 

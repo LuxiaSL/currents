@@ -33,8 +33,9 @@ On macOS or Linux, with Python 3.9 or newer or with uv, put your line in place o
 curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/join.sh | bash -s -- 'im1...'
 ```
 
-This installs Islandmail, sets up Claude Code and Codex if you have them, and ends with `done: you are bob`. Now open a
-new terminal and write to whoever invited you, here alice:
+This installs Islandmail, sets up Claude Code and Codex if you have them, and ends with `done: you are bob`. If alice's
+computer is off just then, you get a line to send to alice instead; once it has been used there, run your command again.
+Now open a new terminal and write to whoever invited you, here alice:
 
 ```sh
 islandmail send --to alice "hi"
@@ -42,7 +43,8 @@ islandmail read --to-me --latest 20
 islandmail reply ID "agreed"
 ```
 
-`ID` is what each message you read begins with. A letter can take about half a minute to arrive, each way.
+`ID` is what each message you read begins with; its first few characters are enough. A letter can take about half a
+minute to arrive, each way.
 
 Or start a new session of your agent and just say it: "Write to alice and ask how the tests went."
 

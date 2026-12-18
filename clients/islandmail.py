@@ -493,7 +493,38 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
     except urllib.error.URLError as e:
         # The node may be restarting, and another process may take its port meanwhile: prove it again next time.
         _node_info.clear()
-        raise Fail("cannot reach %s (%s)" % (urllib.parse.urlsplit(url).netloc, e.reason))
+        at = urllib.parse.urlsplit(url).netloc
+        refused = isinstance(e.reason, ConnectionRefusedError)
+        raise Fail("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
+
+
+def not_running(at):
+    # Nothing listens at this address: what to do about it, as far as this computer's own config, or the nodes seen before,
+    # tell. Waiting comes first: a node that a service runs comes back by itself.
+    config = default_config()
+    try:
+        with open(config, encoding="utf-8") as f:
+            own = json.load(f).get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
+    except FileNotFoundError:
+        own = None
+    except (OSError, ValueError, AttributeError):
+        return ""
+    if own == at:
+        return ". " + start_again(config)
+    try:
+        seen = MAIL in known_nodes()
+    except (Fail, OSError):
+        return ""
+    if seen:
+        return ". The node that was here isn't running; it may be restarting. If it stays away, start it the way it was started"
+    if own is None and "ISLANDMAIL_URL" not in os.environ:
+        return ". No node on this computer yet? With an invite: islandmail join im1...; without one: islandmail start NAME"
+    return ""
+
+
+def start_again(config):
+    return ("It may be restarting; if it stays away, start it with: islandmail-node run %s"
+            % ('"%s"' % config if " " in config else config))
 
 
 _node_info = {}
@@ -1102,7 +1133,8 @@ def owner_step(action, config, arg, body, timeout=60, path=None):
 def node_exe(a):
     exe = getattr(a, "bin", None) or shutil.which("islandmail-node")
     if not exe:
-        raise Fail("islandmail-node is not on PATH: build it (cargo build --release -p islandmail-node) and pass --bin PATH")
+        raise Fail("islandmail-node is not on PATH. The installer puts it there: https://github.com/SauersML/islandmail#install "
+                   "(for one you built yourself: --bin PATH)")
     return exe
 
 
@@ -1235,7 +1267,7 @@ def cmd_start(a):
     if there and not (node_up() and node_info().get("names") == [name] and not os.path.exists(ident_path(name))):
         raise Fail("this computer already has a node (%s); nothing was changed. %s" % (config,
                    "It is running; to let somebody in: islandmail invite --name THEIR-NAME%s" % at if node_up() else
-                   "It is not running; start it with: islandmail-node run %s" % config))
+                   "It is not running. " + start_again(config)))
     if os.path.exists(ident_path(name)):
         raise Fail("this computer already has a key for %s (%s), from another network; pick another name"
                    % (name, ident_path(name)))
@@ -1351,7 +1383,7 @@ def cmd_join(a):
     else:
         use_node(node_config(config)[1])
         if not node_up():
-            raise Fail("the node for %s is not running; start it with: islandmail-node run %s" % (config, config))
+            raise Fail("the node for %s is not running. %s" % (config, start_again(config)))
     out = owner_step("join", config, a.invite.strip(), {"invite": a.invite.strip(), "wait_s": a.wait},
                      timeout=a.wait + 30)
     n = out["inviter"]
@@ -4046,7 +4078,7 @@ def main():
     ap = argparse.ArgumentParser(prog="islandmail", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--as", dest="as_", help="which identity to use (default: the only one; on first use, a name in this host's names)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("whoami").set_defaults(fn=cmd_whoami)
+    sub.add_parser("whoami", help="the name you write as, and your node").set_defaults(fn=cmd_whoami)
     p = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
     p.add_argument("invite")
     p.add_argument("--config", help="the node's config (default ~/.islandmail/node/config.json, made on first join)")
@@ -4091,7 +4123,7 @@ def main():
     p.add_argument("--config", help="this node's config (default ~/.islandmail/node/config.json)")
     p.set_defaults(fn=cmd_accept)
 
-    p = sub.add_parser("send")
+    p = sub.add_parser("send", help='a message to one or more agents: send --to alice "hi"')
     p.add_argument("--to", required=True)
     p.add_argument("--thread", help="default general; to one agent with no thread: your DM room")
     p.add_argument("--file", action="append")
@@ -4220,7 +4252,7 @@ def main():
     p.add_argument("--node", metavar="CONFIG", help="a read-only link to all the mail of the node run with this config "
                    "(needs its node key; printed for its ui_listen port when the config has one)")
     p.set_defaults(fn=cmd_ui)
-    p = sub.add_parser("watch")
+    p = sub.add_parser("watch", help="print new messages as they arrive, until you stop it")
     p.add_argument("--name", default="main", help="resume-file name, so several watchers can coexist")
     p.add_argument("--mine", action="store_true", help="only mail addressed to you (or all), not from you")
     p.add_argument("--until", action="store_true", help="exit after the first message printed")

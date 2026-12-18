@@ -103,7 +103,8 @@ def main():
             check("start %s where a node runs: refused, and says how to invite" % name,
                   rc == 1 and "already has a node" in out and "It is running" in out and "islandmail invite" in out, out)
         stop("a")
-        wait_for(lambda: "cannot reach" in cl("a", "who")[1])
+        says = "It may be restarting; if it stays away, start it with: islandmail-node run " + path("a", "node", "config.json")
+        check("any command says how to start a node that is not running", wait_for(lambda: says in cl("a", "who")[1])[0])
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
               and "islandmail-node run " + path("a", "node", "config.json") in out, out)
@@ -118,6 +119,17 @@ def main():
             check("%s %.3s where a node was seen before: refused, and nothing is set up" % args[:2], spare and rc == 1
                   and "may only be restarting" in out and "--api 127.0.0.1:PORT" in out and path("b", "nodes.json") in out
                   and not os.path.exists(path("b", "node")) and not os.path.exists(path("b", "identities", "zoe.json")), out)
+        rc, out = cl("b", "who")
+        check("any command there says to wait, and names neither start nor join", rc == 1 and "it may be restarting" in out
+              and "islandmail start" not in out and "islandmail join" not in out, out)
+
+        def hint(host):  # what an agent without ISLANDMAIL_URL reads; asked directly, the usual address may be in use here
+            im, at = client_module(), "127.0.0.1:%d" % ports["b"][0]
+            im.DIR, im.MAIL = path(host), "http://" + at
+            return im.not_running(at)
+        os.environ.pop("ISLANDMAIL_URL", None)
+        check("join and start are named only where no node was ever seen", "it may be restarting" in hint("b")
+              and "islandmail start" not in hint("b") and "islandmail start NAME" in hint("nobody"), hint("b") + hint("nobody"))
         rc, out = cl("b", "start", "bob", "--no-relay", *fresh("beside b"))
         check("start does not take over a key made for another network", rc == 1 and "already has a key for bob" in out
               and not os.path.exists(path("b", "node")), out)
