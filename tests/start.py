@@ -130,6 +130,12 @@ def main():
         os.environ.pop("ISLANDMAIL_URL", None)
         check("join and start are named only where no node was ever seen", "it may be restarting" in hint("b")
               and "islandmail start" not in hint("b") and "islandmail start NAME" in hint("nobody"), hint("b") + hint("nobody"))
+        rc, out = cl("b", "nodekey", "--bin", a.bin)
+        theirs = run(a.bin, "pubkey", path("b", "old-node", "node.seed"))
+        check("nodekey there prints the key of that node and makes none", rc == 0 and out == theirs
+              and not os.path.exists(path("b", "node")), out)
+        rc, out = cl("b", "nodekey", "--bin", a.bin, "--config", path("b", "second", "config.json"))
+        check("nodekey --config for a new folder still makes a new one", rc == 0 and out.startswith("ed25519:") and out != theirs, out)
         rc, out = cl("b", "start", "bob", "--no-relay", *fresh("beside b"))
         check("start does not take over a key made for another network", rc == 1 and "already has a key for bob" in out
               and not os.path.exists(path("b", "node")), out)

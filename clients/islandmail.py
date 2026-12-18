@@ -1173,6 +1173,10 @@ def cmd_nodekey(a):
     if os.path.exists(config):
         _, _, seed, _ = node_config(config)
         print("ed25519:" + b64u(ed25519_public(read_node_seed(seed))))
+    elif not a.config and MAIL.startswith("http://") and MAIL in known_nodes():
+        # Its config is elsewhere: the key this client checked at that address, also while the node is away. (Plain HTTP is
+        # always this computer; a node behind HTTPS may be on another.)
+        print(known_nodes()[MAIL])
     else:
         print(new_node_key(node_exe(a), os.path.dirname(config)))
 
