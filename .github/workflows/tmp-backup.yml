@@ -1,0 +1,31 @@
+# Temporary: `islandmail-node backup` on a large store. Deleted with this branch.
+name: tmp-backup
+on:
+  push:
+    branches: ['ci-tmp/backup2']
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: wal }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: plain, ref: 43f4d639d1ee0464a39d9bfd4d50214f39ffe1ed }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: old, ref: v0.1.1 }
+      - run: sudo python3 wal/tmp/trial.py room
+      - run: rustup default stable
+      - run: python3 -m venv venv && venv/bin/pip install psutil cryptography 'websockets>=15,<17'
+      - run: python3 wal/tmp/trial.py tests
+      - id: build
+        if: ${{ !cancelled() }}
+        run: python3 wal/tmp/trial.py build
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 120  # so that what it has by then is uploaded
+        run: venv/bin/python wal/tmp/trial.py trial
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: trial, path: trial.json, retention-days: 7, if-no-files-found: ignore }
