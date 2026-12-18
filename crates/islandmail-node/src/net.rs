@@ -706,7 +706,7 @@ struct Kept {
     compared: BTreeMap<String, Compared>,
 }
 
-/// Attachments a peer did not have: when it was asked last, and how long it is not asked again: 30 s, then each time twice
+/// Attachments a peer did not have, or had damaged: when it was asked last, and how long it is not asked again: 30 s, then each time twice
 /// as long, up to a day. One nobody holds any more would otherwise be asked for at every sync for good.
 #[derive(Default)]
 struct Lacking(HashMap<String, (std::time::Instant, Duration)>);
@@ -976,7 +976,10 @@ impl Ctx {
                         block_in_place(|| node.store.put_blob(&id, &data, islandmail_core::now_millis()))?;
                         tracing::info!("blob {} ({} bytes) from {}", &id[..12], data.len(), peer.fmt_short());
                     }
-                    None => tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short()),
+                    None => {
+                        tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short());
+                        kept.lacking.missed(id, std::time::Instant::now());
+                    }
                 }
             }
             if last_page {
@@ -2128,6 +2131,62 @@ mod tests {
         assert!(lacking.due("b", start));
         lacking.tidy(start + Duration::from_secs(5 * 86_400));
         assert!(lacking.0.is_empty());
+    }
+
+    /// A peer whose copy of an attachment is not what its id says, which can be 100 MiB, is not asked for it at every sync.
+    /// The other attachments it has still come.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attachment_that_does_not_match_its_id_is_not_fetched_at_every_sync() -> Result<()> {
+        const WHOLE: [u8; 40] = [7; 40];
+        /// Answers every question for an attachment with `WHOLE`, and tells what it is asked.
+        #[derive(Debug)]
+        struct Peer(mpsc::UnboundedSender<Req>);
+        impl ProtocolHandler for Peer {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let blob = matches!(req, Req::Blob { .. }).then(|| islandmail_core::b64u(&WHOLE));
+                    let _ = self.0.send(req);
+                    let resp = Resp { blob, ..Default::default() };
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (me, other) = (Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&me, &other], "olga");
+        let addr = list.nodes[1].addrs[0].clone();
+        let nodes = stopped(std::slice::from_ref(&list), std::slice::from_ref(&me), &[])?;
+        let node = nodes[0].0.clone();
+        let [whole, damaged] = [WHOLE, [8; 40]].map(|b| blake3::hash(&b).to_hex().to_string());
+        for id in [&whole, &damaged] {
+            node.store.conn().execute("INSERT INTO pending_blobs VALUES (?1)", [id])?;
+        }
+        let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx)).spawn();
+        let nodes = running(nodes).await?;
+        // The attachments three whole syncs ask for; a sync starts with the certificates.
+        let (mut begun, mut fetched) = (0, Vec::new());
+        while begun < 4 {
+            match tokio::time::timeout(Duration::from_secs(40), asked.recv()).await?.context("the peer stopped")? {
+                Req::Certs => begun += 1,
+                Req::Blob { id } => fetched.push(id),
+                _ => {}
+            }
+        }
+        assert!(node.store.holds_blob(&whole)?, "the whole one came");
+        assert!(!node.store.holds_blob(&damaged)?);
+        let times = fetched.iter().filter(|id| **id == damaged).count();
+        assert!((1..3).contains(&times), "three syncs fetched the damaged one {times} times");
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        router.shutdown().await?;
+        Ok(())
     }
 
     /// A day that stays different is compared id by id once, not at every sync: here a peer holds mail this node refuses,
