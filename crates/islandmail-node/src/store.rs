@@ -441,7 +441,7 @@ pub struct Store {
     /// Per-viewer content rules (config "withhold"): (normalized viewer name, pattern). A row whose text, thread or
     /// attachment names match is shown to that viewer only as a stub (`withheld_stub`).
     withhold: std::sync::RwLock<Vec<(String, regex_automata::meta::Regex)>>,
-    _exclusive: std::fs::File,
+    lock: std::fs::File,
 }
 
 /// The content rule a node applies until its config says otherwise (config "withhold"; `{}` turns it off).
@@ -664,7 +664,55 @@ fn live_rows(db: &Connection, me: &str, id: &str, other: &str) -> Result<Vec<Str
     Ok(keys)
 }
 
+/// Takes the store's lock and writes into it who has it. On a network disk the lock of a computer that went away can stay
+/// for hours: whoever finds it taken is told whose it is and when that node last gave a sign of life (`Store::alive`).
+fn lock_or_say_who(lock: &std::fs::File, path: &Path) -> Result<()> {
+    use std::io::Write;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", path.display())),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            // An older version wrote nothing, and Windows lets nobody else read a locked file.
+            let who = match std::fs::read_to_string(path) {
+                Ok(who) if !who.is_empty() => {
+                    let quiet = lock.metadata()?.modified()?.elapsed().unwrap_or_default().as_secs() / 60;
+                    format!("{who}, last sign of life {quiet} min ago")
+                }
+                _ => "another process".into(),
+            };
+            anyhow::bail!("the mail store is already in use by {who} ({}; if that computer is gone: docs/node.md, \
+                \"A store that stays locked\")", path.display());
+        }
+    }
+    lock.set_len(0)?;
+    let mut lock = lock;
+    write!(lock, "process {} on {} since {}", std::process::id(), computer(), islandmail_core::now_ts())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn computer() -> String {
+    let mut name = [0u8; 256];
+    // One byte less than there is, so that the name ends with a zero even if it was cut.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) } != 0 {
+        return "this computer".into();
+    }
+    String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
+}
+
+#[cfg(not(unix))]
+fn computer() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "this computer".into())
+}
+
 impl Store {
+    /// The lock file's time is this node's sign of life, for whoever finds the store taken.
+    pub fn alive(&self) {
+        if let Err(e) = self.lock.set_modified(std::time::SystemTime::now()) {
+            tracing::debug!("the lock file's time: {e}");
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Store> {
         use rusqlite::OpenFlags;
         use crate::private_fs;
@@ -679,9 +727,9 @@ impl Store {
         // Use a separate lock file so the process lock cannot contend with SQLite's own locks.
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let exclusive = options.clone().create(true).open(&lock_path)?;
-        secure(&exclusive, Path::new(&lock_path))?;
-        exclusive.try_lock().map_err(|e| anyhow::anyhow!("mail store already in use or cannot be locked: {e}"))?;
+        let lock = options.clone().create(true).open(&lock_path)?;
+        secure(&lock, Path::new(&lock_path))?;
+        lock_or_say_who(&lock, Path::new(&lock_path))?;
         let file = options.clone().create(true).open(path)?;
         secure(&file, path)?;
         drop(file);
@@ -792,7 +840,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -3628,7 +3676,11 @@ mod tests {
                     key: islandmail_core::keys::fmt_key(&key), addrs: vec![], names: vec![] }], relays: vec![] };
         let path = std::env::temp_dir().join(format!("islandmail-node-store-{}.sqlite", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         let store = Store::open(&path).unwrap();
-        assert!(Store::open(&path).is_err(), "a second live node must not share the same store");
+        store.alive();
+        let taken = Store::open(&path).err().expect("a second live node must not share the same store").to_string();
+        assert!(taken.contains("already in use by "), "{taken}");
+        #[cfg(unix)]
+        assert!(taken.contains(&format!("by process {} on ", std::process::id())) && taken.contains("last sign of life 0 min ago"), "{taken}");
         store.bind_roster(&key, &list).unwrap();
         list.seq += 1;
         store.bind_roster(&key, &list).unwrap();

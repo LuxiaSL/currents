@@ -187,6 +187,7 @@ async fn run(path: &Path) -> Result<()> {
             tick.tick().await;
             let n = kel_node.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                n.store.alive();
                 let due = n.kel_view().states.values().any(|s| s.pending_recovery.is_some_and(|t| t as i64 <= islandmail_core::now_millis()));
                 if due { n.refresh(); }
                 n.kel_duties();

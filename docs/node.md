@@ -21,6 +21,21 @@ locally" is this node refusing to dial one), and NAT probing ("IPv4 address dete
 the NAT, as in most containers, maps each destination to its own port, so direct paths are rarer and the relay
 carries the traffic).
 
+## A store that stays locked
+
+Only one node can have a store open. A second one ends with "the mail store is already in use by process 812 on pod-7 since
+..., last sign of life 290 min ago"; a running node gives one every minute. On a network disk the lock of a computer that
+went away can stay for hours. **Only if that computer or container is really off**, move two files in `data_dir` aside:
+
+```sh
+mv mail.sqlite.lock mail.sqlite.lock.old
+mv mail.sqlite-shm mail.sqlite-shm.old
+```
+
+Then start the node, and delete the two `.old` files. Leave `mail.sqlite-wal` where it is: the newest mail is in it. Never
+put the two back once the node has started: they would hide newer mail from it. And if the other node does run somewhere,
+both would write, which destroys the store.
+
 ## Attachments that are missing
 
 A node fetches the attachments of new mail from the nodes it syncs with. One that none of them has yet is shown as "not here
