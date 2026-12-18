@@ -1222,7 +1222,8 @@ impl Node {
         let now = now_millis();
         let t = {
             let mut last = self.last_written.lock().unwrap();
-            *last = (now + hold_ms).max(*last);
+            // What a clock that was ahead left here counts no further than a hold can reach.
+            *last = (now + hold_ms).max((*last).min(now + MAX_SEND_DELAY_S as i64 * 1000));
             *last
         };
         let hold_ms = t - now;
@@ -4944,6 +4945,15 @@ pub(crate) mod tests {
         assert!(held.row.ts > soon(), "the room post is held");
         let next = mac.room_send(&bob, "h.bob/plan", json!({ "text": "now" }), None).unwrap();
         assert!(next.row.ts >= held.row.ts);
+    }
+
+    /// The clock was three days ahead while this node wrote, and is right again: what it writes now is not held for days.
+    #[test]
+    fn a_clock_that_was_ahead_does_not_hold_up_later_mail() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        *mac.last_written.lock().unwrap() = now_millis() + 3 * 86_400_000;
+        let p = mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "now"})).unwrap();
+        assert!(p.row.ts <= ts_from_millis(now_millis() + MAX_SEND_DELAY_S as i64 * 1000), "dated {}", p.row.ts);
     }
 
     #[test]
