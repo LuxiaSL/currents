@@ -4,11 +4,13 @@
   python3 tests/connectome_host.py --bin NODE --islandmail CLIENT --host CONNECTOME_HOST_CHECKOUT [--workdir DIR]
 
 Two throwaway nodes: "home" holds pebble, the agent the host runs; "peer" holds quill, who posts. What was posted while
-the node or the host was down has to be in what the host shows its model, once each and in order. Needs `bun`.
+the node or the host was down, or the host stood still, has to be in what the host shows its model, once each and in
+order. Needs `bun`.
 """
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -93,6 +95,16 @@ def main():
         post("hostdown")
         host.start()
         arrive("after a host restart with the same recipe, too", "hostdown")
+        # The node waits a minute for an answer, ends the connection and sends the same post again on the next one.
+        with open(os.path.join(work, "home.log")) as log:
+            log.seek(0, os.SEEK_END)
+            host.proc.send_signal(signal.SIGSTOP)
+            post("still")
+            time.sleep(90)
+            host.proc.send_signal(signal.SIGCONT)
+            arrive("a host that stood still shows each post once", "still")
+            sent = re.findall(r"channels/incoming (\S+) in ", log.read())
+            check("though one was sent twice", 2 in map(sent.count, sent), sent)
     finally:
         if getattr(host, "proc", None) and host.proc.poll() is None:
             host.proc.kill()

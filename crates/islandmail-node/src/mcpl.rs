@@ -181,13 +181,17 @@ pub struct Host {
     pub mcpl: bool,
     version: Option<String>,
     grant: Option<Vec<String>>,
+    /// It knows a room's message it was sent before, by its `eventId` and `coalesce` (RFC-006).
+    coalesces: bool,
 }
 
 impl Host {
     /// By the PARAMS of its `initialize`.
     pub fn greets(params: &Value) -> Host {
         let host = &params["capabilities"]["experimental"]["mcpl"];
-        Host { mcpl: !host.is_null(), version: host["version"].as_str().map(|s| s.chars().take(16).collect()), grant: None }
+        let coalescing = &host["eventCoalescing"];
+        Host { mcpl: !host.is_null(), version: host["version"].as_str().map(|s| s.chars().take(16).collect()), grant: None,
+               coalesces: [coalescing, &coalescing["channelsIncoming"]].contains(&&json!(true)) }
     }
 
     /// Takes over the grant in the PARAMS of a `featureSets/update`; the answer to it, for FEATURES that need tools and
@@ -268,10 +272,11 @@ const REGISTER_WAIT: Duration = Duration::from_secs(300);
 /// The same once the host has refused: time for one that is stopping to close the connection, its rooms' messages unread.
 const REFUSED_WAIT: Duration = Duration::from_secs(30);
 
-/// How long the host has to answer something it was sent TIMES times before: a minute, then each time twice as long, up to an
-/// hour. After that it is sent again. A host on hold answers nothing, and finds every copy once it goes on.
+/// How long the host has to answer something it was sent TIMES times before: a minute, then each time twice as long, up to
+/// 45 minutes. After that it is sent again. A host on hold answers nothing, and finds every copy once it goes on; one that
+/// coalesces knows them for copies, for an hour after the first.
 pub(crate) fn patience(times: u32) -> Duration {
-    Duration::from_secs((60u64 << times.min(6)).min(3600))
+    Duration::from_secs((60u64 << times.min(6)).min(45 * 60))
 }
 
 /// Bytes of frames read ahead of the step that runs, each counted with `FRAME` more: at least one of the largest fits.
@@ -477,7 +482,8 @@ impl Conn {
             let r = &msg["result"];
             let incoming = rpc.starts_with("incoming-");
             if incoming {
-                if msg.get("error").is_some() {
+                // Any other refusal is about the message or its room, and would be the same next time.
+                if msg.get("error").is_some() || r["results"][0]["reason"] == json!("host is stopping") {
                     return self.close(4008, "channel message declined; reconnect to retry");
                 }
             } else if r["accepted"] != json!(true) && r["reason"] != json!("duplicate") {
@@ -941,9 +947,15 @@ impl Conn {
 
     fn incoming_message(&self, r: &Row) -> Value {
         let (tags, meta) = self.tags(r);
-        json!({ "channelId": format!("room:{}", r.thread), "messageId": islandmail_core::short_id(&r.env_id),
+        let id = islandmail_core::short_id(&r.env_id);
+        let mut m = json!({ "channelId": format!("room:{}", r.thread), "messageId": id,
                 "author": { "id": r.sender_sub, "name": r.sender }, "timestamp": r.ts,
-                "content": [{ "type": "text", "text": self.node.fmt_one(r, PUSH_TEXT, &self.who.name) }], "metadata": meta, "tags": tags })
+                "content": [{ "type": "text", "text": self.node.fmt_one(r, PUSH_TEXT, &self.who.name) }], "metadata": meta, "tags": tags });
+        if self.host.coalesces {
+            m["eventId"] = json!(format!("mail-{}", r.id));
+            m["coalesce"] = json!({ "key": id });
+        }
+        m
     }
 
     /// Deliver the next message after the cursor: on a channel the host has open, every room message (ambient
@@ -1335,7 +1347,34 @@ mod tests {
             c.on_tick();
             assert_eq!(c.closed, closes, "mail {mail} after {waited} s");
         }
-        assert_eq!([0, 1, 2, 3, 4, 5, 6, 99].map(|n| patience(n).as_secs() / 60), [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 99].map(|n| patience(n).as_secs() / 60), [1, 2, 4, 8, 16, 32, 45, 45]);
+    }
+
+    /// Without it the host shows a room's message as often as it was sent.
+    #[test]
+    fn a_host_that_coalesces_can_tell_a_repeat() {
+        let (node, who, mut c) = registered_conn();
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        for (can, told) in [(json!(null), false), (json!(false), false), (json!({ "pushEvents": true }), false),
+                            (json!(true), true), (json!({ "channelsIncoming": true }), true)] {
+            c.host = Host::greets(&json!({ "capabilities": { "experimental": { "mcpl": { "eventCoalescing": can } } } }));
+            let (first, again) = (c.incoming_message(&p.row), c.incoming_message(&p.row));
+            assert_eq!(first["eventId"].is_string() && first["coalesce"]["key"] == first["messageId"], told, "{can}");
+            assert_eq!(first, again);
+        }
+    }
+
+    #[test]
+    fn a_host_that_is_stopping_gets_the_message_next_time() {
+        let (node, who, mut c) = registered_conn();
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        for (reason, closes) in [("host is stopping", true), ("coalesce_invalid", false)] {
+            c.closed = false;
+            c.pending = Some(("incoming-x".into(), p.row.id, std::time::Instant::now()));
+            c.frame(&json!({ "jsonrpc": "2.0", "id": "incoming-x", "result": { "results": [{ "accepted": false, "reason": reason }] } }).to_string());
+            assert_eq!(c.closed, closes, "{reason}");
+            assert_eq!(node.store.cursor(&c.who.key).unwrap() < p.row.id, closes, "{reason}");
+        }
     }
 
     /// Review of #154: a channel-changing row while channels/register is in flight keeps the read owed, and
