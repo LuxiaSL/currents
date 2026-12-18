@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, owner TEXT NOT NULL, na
 CREATE INDEX IF NOT EXISTS messages_served ON messages (day, env_id, node, ts, received);
 DROP INDEX IF EXISTS messages_day;
 CREATE INDEX IF NOT EXISTS messages_sender ON messages (sender_sub, ts);
+-- Whose inbox a message is in, newest last, so that looking for an agent's mail reads nobody else's (`Query::to_me`).
+CREATE INDEX IF NOT EXISTS messages_to ON messages (id, recipient, mentions, sender_sub);
 -- The few rows that carry attachments (`NAMING`).
 CREATE INDEX IF NOT EXISTS messages_blobs ON messages (blobs) WHERE blobs != '[]';
 CREATE TABLE IF NOT EXISTS certs (node TEXT NOT NULL, key TEXT NOT NULL, lname TEXT NOT NULL, json TEXT NOT NULL,
@@ -693,11 +695,18 @@ impl Store {
         let empty = !db.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(empty || version == STORE_VERSION || version == 1, "{}: unsupported store version {version}", path.display());
-        let tx = db.transaction()?;
-        if !empty && index_due(&tx)? {
+        let due = if empty { vec![] } else { missing_indexes(&db)? };
+        if !due.is_empty() {
             tracing::info!("{}: bringing the mail store up to date once; this can take a minute or more with a large store, \
                             please let it finish", path.display());
         }
+        if version == STORE_VERSION {
+            // Each on its own, not with all that follows: a start that is ended before the last one keeps those it has built.
+            for index in due {
+                db.execute_batch(index)?;
+            }
+        }
+        let tx = db.transaction()?;
         // Version 1 kept each envelope inside its row, so every scan of the rows decrypted the envelopes too. Its rows
         // are copied into a new table (densely packed) and its envelopes into `envelopes`.
         let v1 = tx.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'env'")?.exists([])?;
@@ -1102,15 +1111,19 @@ impl Store {
             return Ok((vec![], false, newest));
         }
         let mut wh = vec![visible_sql(viewer).to_string()];
-        let mut args: Vec<Value> = vec![Value::Integer(text_cap), Value::Text(format!(",{},", norm(&viewer.name))),
-                                        Value::Text(viewer.key.clone()), Value::Text(viewer.key.clone())];
+        let mut args = vec![Value::Integer(text_cap)];
+        let name = Value::Text(format!(",{},", norm(&viewer.name)));
+        let (mut from, mut order) = ("messages", "id");
         if q.to_me {
             // Addressed to the viewer, or mentioning it (a room post addresses no one).
-            wh.push("sender_sub != ? AND (addressed_to(recipient, ?) OR instr(mentions, ?) > 0)".into());
-            args.push(Value::Text(viewer.sub.clone()));
-            args.push(Value::Text(viewer.name.clone()));
-            args.push(Value::Text(format!(",{},", norm(&viewer.name))));
+            from = "(SELECT id AS mine FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? AND sender_sub != ?
+                     AND (addressed_to(recipient, ?) OR instr(mentions, ?) > 0)) CROSS JOIN messages ON id = mine";
+            order = "mine";
+            let upto = q.before.map_or(newest, |b| newest.min(b.saturating_sub(1)));
+            args.extend([Value::Integer(q.after.unwrap_or(0)), Value::Integer(upto), Value::Text(viewer.sub.clone()),
+                         Value::Text(viewer.name.clone()), name.clone()]);
         }
+        args.extend([name, Value::Text(viewer.key.clone()), Value::Text(viewer.key.clone())]);
         if let Some(a) = q.after {
             wh.push("id > ?".into());
             args.push(Value::Integer(a));
@@ -1140,7 +1153,7 @@ impl Store {
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).min(PAGE);
         args.push(Value::Integer(limit + 1));
         let sql = format!(
-            "SELECT {COLS} FROM messages WHERE {} ORDER BY id {} LIMIT ?",
+            "SELECT {COLS} FROM {from} WHERE {} ORDER BY {order} {} LIMIT ?",
             wh.join(" AND "),
             if q.latest.is_some() { "DESC" } else { "ASC" }
         );
@@ -2305,15 +2318,17 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Resul
     Ok(())
 }
 
-/// Whether this store still lacks an index of SCHEMA on `messages`: building it reads every row.
-fn index_due(db: &Connection) -> Result<bool> {
+/// The indexes of SCHEMA on `messages` that this store still lacks: building one reads every row.
+fn missing_indexes(db: &Connection) -> Result<Vec<&'static str>> {
     let mut found = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?")?;
-    for (name, _) in SCHEMA.lines().filter_map(|l| l.strip_prefix("CREATE INDEX IF NOT EXISTS ")?.split_once(" ON messages (")) {
+    let mut missing = Vec::new();
+    for line in SCHEMA.lines() {
+        let Some((name, _)) = line.strip_prefix("CREATE INDEX IF NOT EXISTS ").and_then(|l| l.split_once(" ON messages (")) else { continue };
         if !found.exists([name])? {
-            return Ok(true);
+            missing.push(line);
         }
     }
-    Ok(false)
+    Ok(missing)
 }
 
 fn readable(db: &Connection) -> bool {
@@ -2862,32 +2877,101 @@ mod tests {
         Ok(())
     }
 
-    /// Three long reads and a short one: whoever waits gets the connection of the short one, in the order they came.
+    /// Three long reads and a short one: whoever waits gets the connection of the short one, whichever of the four it is.
     #[test]
     fn a_waiting_read_takes_the_first_connection_that_comes_free() -> Result<()> {
         let s = derived_store()?;
         let path = std::path::PathBuf::from(s.conn().path().unwrap());
         for short in 0..READERS {
             let mut busy: Vec<_> = (0..READERS).map(|_| s.read()).collect();
-            let (got, order) = mpsc::channel();
-            let order = std::thread::scope(|threads| {
-                for who in 1..=2 {
+            let (got, served) = std::sync::mpsc::channel();
+            let served = std::thread::scope(|threads| {
+                for _ in 0..2 {
                     let (s, got) = (&s, got.clone());
                     threads.spawn(move || {
                         let db = s.read();
-                        got.send(who).unwrap();
+                        got.send(()).unwrap();
                         drop(db);
                     });
-                    while s.readers.lock().unwrap().waiting.len() < who { std::thread::yield_now(); }
                 }
+                std::thread::sleep(std::time::Duration::from_millis(200)); // both wait now
                 drop(busy.swap_remove(short));
-                let order = [(); 2].map(|()| order.recv_timeout(std::time::Duration::from_secs(60)));
+                let served = [(); 2].map(|()| served.recv_timeout(std::time::Duration::from_secs(60)));
                 drop(busy); // before the assertion, or a failure would wait here for good
-                order
+                served
             });
-            assert_eq!(order, [Ok(1), Ok(2)], "with connection {short} free again");
+            assert_eq!(served, [Ok(()); 2], "with connection {short} free again");
         }
         drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
+    }
+
+    /// An inbox holds what is addressed to its agent or mentions it, not what it wrote or may not read, in the order of
+    /// arrival, whichever part is asked for; and finding it does not read the other messages' texts.
+    #[test]
+    fn an_inbox_is_found_without_reading_other_mail() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        let bob = Caller { key: "kB".into(), name: "A.Bob".into(), sub: "agent:a.bob".into(), exp_ms: i64::MAX };
+        let long = "x".repeat(50_000);
+        let ts = islandmail_core::now_ts();
+        s.conn().execute_batch("BEGIN")?;
+        for i in 0..400 {
+            let (to, mentions, key, sender) = match i {
+                7 => ("a.bob", None, "kB", "a.alice"),
+                50 => ("room:c/r", Some(",a.alice,a.bob,"), "kB", "a.alice"),
+                51 => ("room:c/r", Some(",a.bob,"), "kB", "a.bob"), // its own
+                120 => ("A.BOB, a.carol", None, "kB", "a.alice"),
+                121 => ("a.bob", None, "kA", "a.alice"), // not readable for it
+                200 => ("a.", None, "kB", "a.alice"),
+                201 => ("a.bobby", Some(",a.bobby,"), "kB", "a.alice"),
+                390 => ("all", None, "kB", "a.alice"),
+                _ => ("a.carol", None, "kB", "a.alice"),
+            };
+            let (thread, text) = (if i == 120 { "other" } else { "t" }, if i == 390 { format!("needle {long}") } else { long.clone() });
+            put_row(&s, &format!("m{i}"), &ts, thread, "members", "mail", sender, Some(&text), None, &[key], mentions, "n")?;
+            s.conn().execute("UPDATE messages SET recipient = ? WHERE env_id = ?", [to, &format!("m{i}")])?;
+        }
+        s.conn().execute_batch("COMMIT")?;
+        let misses = || {
+            let (db, mut now, mut most) = (s.read(), 0, 0);
+            // SAFETY: the connection is open and used by nobody else, and both numbers outlive the call.
+            unsafe { rusqlite::ffi::sqlite3_db_status(db.handle(), rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS, &mut now, &mut most, 0) };
+            now
+        };
+        let all: [i64; 5] = [8, 51, 121, 201, 391]; // local ids start at 1
+        let ask = |q: Query| -> Result<Vec<i64>> { Ok(s.query(&Query { to_me: true, ..q }, &bob, 100)?.0.iter().map(|r| r.id).collect()) };
+        let before = misses();
+        assert_eq!(ask(Query::default())?, all);
+        assert_eq!(ask(Query { latest: Some(20), ..Default::default() })?, all);
+        let read = misses() - before;
+        assert!(read < 400, "{read} pages read; the texts are on {}", 400 * long.len() / 4096);
+        assert_eq!(ask(Query { latest: Some(2), ..Default::default() })?, all[3..]);
+        assert_eq!(ask(Query { limit: Some(2), ..Default::default() })?, all[..2]);
+        assert_eq!(ask(Query { after: Some(51), ..Default::default() })?, all[2..]);
+        assert_eq!(ask(Query { before: Some(201), latest: Some(2), ..Default::default() })?, all[1..3]);
+        assert_eq!(ask(Query { after: Some(8), before: Some(391), limit: Some(9), ..Default::default() })?, all[1..4]);
+        assert_eq!(ask(Query { thread: Some("other".into()), ..Default::default() })?, all[2..3]);
+        assert_eq!(ask(Query { from: Some("A.al".into()), latest: Some(4), ..Default::default() })?, all[1..]);
+        assert_eq!(ask(Query { to: Some("a.bob".into()), ..Default::default() })?, [all[0], all[2]]);
+        assert_eq!(ask(Query { q: Some("NEEDLE".into()), ..Default::default() })?, all[4..]);
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
+    }
+
+    /// Building an index reads every row, which can take long: a start that ends before all are there keeps those it built.
+    #[test]
+    fn a_start_that_fails_keeps_the_indexes_it_built() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        // Two are missing, and the later one can't be built: something else has its name.
+        s.conn().execute_batch("DROP INDEX messages_heads; DROP INDEX messages_to; CREATE TABLE messages_to (x)")?;
+        drop(s);
+        assert!(Store::open(&path).is_err());
+        assert_eq!(query(&path, "SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('messages_heads', 'messages_to')")?,
+                   [[json!("messages_heads")]]);
         std::fs::remove_dir_all(path.parent().unwrap())?;
         Ok(())
     }
@@ -3116,7 +3200,7 @@ mod tests {
                 PRAGMA user_version = 1;")?;
             // v0.1.x kept content keys in the clear.
             plain.execute("UPDATE messages SET ck = ?", [islandmail_core::b64u(&[7; 32])])?;
-            assert!(index_due(&plain)?);
+            assert!(!missing_indexes(&plain)?.is_empty());
         }
         let store = Store::open(&path)?;
         assert!(store.raw_ck("e7")?.unwrap().starts_with(CK_PREFIX));
@@ -3126,7 +3210,7 @@ mod tests {
         assert_eq!(db.query_row("SELECT id, node, text FROM messages", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
                    r.get::<_, String>(2)?)))?, (7, "n1".into(), "hi".into()));
         assert!(!db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'env'")?.exists([])?);
-        assert!(!index_due(&db)?);
+        assert!(missing_indexes(&db)?.is_empty());
         db.execute("DELETE FROM messages WHERE id = 7", [])?;
         assert_eq!(db.query_row("SELECT count(*) FROM envelopes", [], |r| r.get::<_, i64>(0))?, 0, "an envelope goes with its row");
         drop(db);

@@ -1271,7 +1271,7 @@ mod tests {
         c.out.drain(..).filter_map(|m| match m { Message::Text(t) => serde_json::from_str(&t).ok(), _ => None }).collect()
     }
 
-    /// Neon's review of #154: a room-adding row within RESCAN_EVERY of the last read defers the read; the backlog
+    /// Review of #154: a room-adding row within RESCAN_EVERY of the last read defers the read; the backlog
     /// must wait for it, or a post in the new (open) room is passed over as one in no open room and never delivered.
     #[test]
     fn a_post_in_a_room_added_by_a_deferred_read_is_delivered_after_it() {
@@ -1303,7 +1303,7 @@ mod tests {
         assert_eq!(delivered.last(), Some(&post.row.id), "{delivered:?}");
     }
 
-    /// Neon's review of #154: an owed read does not starve the push acknowledgement timeout.
+    /// Review of #154: an owed read does not starve the push acknowledgement timeout.
     #[test]
     fn a_tick_with_a_read_owed_still_times_out_a_stale_push() {
         let (_node, _who, mut c) = registered_conn();
@@ -1313,7 +1313,7 @@ mod tests {
         assert!(c.closed, "the 60 s acknowledgement timeout still closes the connection");
     }
 
-    /// Neon's review of #154: a channel-changing row while channels/register is in flight keeps the read owed, and
+    /// Review of #154: a channel-changing row while channels/register is in flight keeps the read owed, and
     /// the registration's answer does it.
     #[test]
     fn a_read_owed_during_registration_happens_when_it_is_answered() {
@@ -1482,7 +1482,7 @@ mod tests {
         let _ = miss;
     }
 
-    /// Neon's review of #156: the rule's own reach. Its default pattern covers serotypes, plurals and compound
+    /// Review of #156: the rule's own reach. Its default pattern covers serotypes, plurals and compound
     /// names; a matching thread name, room topic or attachment never reaches the viewer either, nor does a search
     /// hit on withheld text; and a room post's header does not repeat its room.
     #[test]
