@@ -379,6 +379,25 @@ pub async fn dial_join(node: &Node, to: &islandmail_core::NodeEntry, reply: &str
 #[derive(Debug, Clone)]
 struct SyncProto {
     node: Arc<Node>,
+    /// Answers other nodes get at once; the rest wait here in turn. So however many ask, some of the store's reading
+    /// connections stay free for the agents of this node.
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+const PEER_ANSWERS: usize = crate::store::READERS / 2;
+
+impl SyncProto {
+    fn new(node: Arc<Node>) -> Self {
+        SyncProto { node, slots: Arc::new(tokio::sync::Semaphore::new(PEER_ANSWERS)) }
+    }
+
+    async fn answer(&self, peer: [u8; 32], req: Vec<u8>) -> Result<Vec<u8>> {
+        let (node, slot) = (self.node.clone(), self.slots.clone().acquire_owned().await?);
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot; // held until the store is done, even if the peer has gone
+            answer(&node, &peer, &req)
+        }).await?
+    }
 }
 
 impl ProtocolHandler for SyncProto {
@@ -396,10 +415,7 @@ impl ProtocolHandler for SyncProto {
             }
             let req = tokio::time::timeout(Duration::from_secs(30), recv.read_to_end(MAX_REQ)).await
                 .map_err(AcceptError::from_err)?.map_err(AcceptError::from_err)?;
-            let resp = tokio::task::spawn_blocking(move || answer(&node, &peer, &req))
-                .await
-                .map_err(AcceptError::from_err)?
-                .map_err(|e| AcceptError::from_boxed(e.into()))?;
+            let resp = self.answer(peer, req).await.map_err(|e| AcceptError::from_boxed(e.into()))?;
             send.write_all(&resp).await.map_err(AcceptError::from_err)?;
             send.finish().map_err(AcceptError::from_err)?;
         }
@@ -1181,7 +1197,7 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
     services.clear();
     services.add(lookup.clone());
     let router = Router::builder(endpoint.clone()).accept(GOSSIP_ALPN, gossip.clone())
-        .accept(SYNC_ALPN, SyncProto { node: node.clone() })
+        .accept(SYNC_ALPN, SyncProto::new(node.clone()))
         .accept(JOIN_ALPN, JoinProto::new(node.clone()))
         .accept(crate::live::LIVE_ALPN, crate::live::LiveProto::new(node.clone()))
         .spawn();
@@ -1398,6 +1414,41 @@ mod tests {
             !node.refused_now(&id)
         });
         assert!((0..5).any(|_| asked_again()), "skipped until trust changes once more");
+    }
+
+    /// However many answers other nodes wait for, a read for an agent of this node waits for `PEER_ANSWERS` at most.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn other_nodes_do_not_take_every_reading_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (node, _, peer, list, _rx) = crate::node::tests::setup();
+        let (proto, done) = (SyncProto::new(Arc::new(node)), Arc::new(AtomicUsize::new(0)));
+        let mut busy: Vec<_> = (0..crate::store::READERS).map(|_| proto.node.store.read()).collect();
+        let req = serde_json::to_vec(&(&list.network, Req::Ids { day: "2026-12-18".into(), after: String::new() })).unwrap();
+        let asked: Vec<_> = (0..5 * crate::store::READERS).map(|_| {
+            let (proto, done, peer, req) = (proto.clone(), done.clone(), peer.public(), req.clone());
+            tokio::spawn(async move {
+                proto.answer(peer, req).await.unwrap();
+                done.fetch_add(1, Ordering::SeqCst);
+            })
+        }).collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // One connection goes round: whoever waited before this node's own read has it first.
+        let one = busy.pop();
+        let own = std::thread::scope(|s| {
+            let own = s.spawn(|| {
+                let _own = proto.node.store.read();
+                std::thread::sleep(Duration::from_millis(100));
+                done.load(Ordering::SeqCst)
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(one);
+            own.join().unwrap()
+        });
+        assert!(own <= PEER_ANSWERS, "{own} answers to other nodes came first");
+        drop(busy);
+        for a in asked {
+            a.await.unwrap();
+        }
     }
 
     /// A copy that is damaged or forged, from one peer, does not keep out the letter itself from another.
