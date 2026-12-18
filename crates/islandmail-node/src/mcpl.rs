@@ -268,6 +268,12 @@ const REGISTER_WAIT: Duration = Duration::from_secs(300);
 /// The same once the host has refused: time for one that is stopping to close the connection, its rooms' messages unread.
 const REFUSED_WAIT: Duration = Duration::from_secs(30);
 
+/// How long the host has to answer something it was sent TIMES times before: a minute, then each time twice as long, up to an
+/// hour. After that it is sent again. A host on hold answers nothing, and finds every copy once it goes on.
+pub(crate) fn patience(times: u32) -> Duration {
+    Duration::from_secs((60u64 << times.min(6)).min(3600))
+}
+
 /// Bytes of frames read ahead of the step that runs, each counted with `FRAME` more: at least one of the largest fits.
 const READ_AHEAD: usize = MAX_WS_FRAME * 2 + FRAME;
 const FRAME: usize = 256;
@@ -843,8 +849,14 @@ impl Conn {
         if self.rooms_by.is_some() && !self.registered {
             self.flush_backlog(); // the wait may be over
         }
-        if !self.closed && self.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
-            self.close(4008, "push acknowledgement timed out");
+        if let Some((_, mail, since)) = self.pending.as_ref().filter(|_| !self.closed) {
+            let mut unanswered = self.node.unanswered.lock().unwrap();
+            let times = unanswered.get(&self.who.key).filter(|(m, _)| m == mail).map_or(0, |(_, n)| *n);
+            if since.elapsed() >= patience(times) {
+                unanswered.insert(self.who.key.clone(), (*mail, times + 1));
+                drop(unanswered);
+                self.close(4008, "push acknowledgement timed out");
+            }
         }
     }
 
@@ -1311,6 +1323,19 @@ mod tests {
         c.pending = Some(("incoming-1-x".into(), 1, std::time::Instant::now() - Duration::from_secs(61)));
         c.on_tick();
         assert!(c.closed, "the 60 s acknowledgement timeout still closes the connection");
+    }
+
+    /// A host that was on hold for hours found a copy of the same mail for every minute of it.
+    #[test]
+    fn an_unanswered_push_is_sent_again_less_and_less_often() {
+        let (_node, _who, mut c) = registered_conn();
+        for (mail, waited, closes) in [(7, 61, true), (7, 61, false), (7, 121, true), (7, 121, false), (8, 61, true)] {
+            c.closed = false;
+            c.pending = Some(("incoming-x".into(), mail, std::time::Instant::now() - Duration::from_secs(waited)));
+            c.on_tick();
+            assert_eq!(c.closed, closes, "mail {mail} after {waited} s");
+        }
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 99].map(|n| patience(n).as_secs() / 60), [1, 2, 4, 8, 16, 32, 60, 60]);
     }
 
     /// Review of #154: a channel-changing row while channels/register is in flight keeps the read owed, and

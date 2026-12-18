@@ -255,6 +255,8 @@ pub struct Node {
     pub live: Mutex<Vec<std::sync::Arc<crate::live::End>>>,
     /// Changes when one of them has something to tell its agent's host sooner than before.
     pub live_news: watch::Sender<u64>,
+    /// The mail an agent's host last left unanswered, by the agent's key, and how many times (`mcpl::patience`).
+    pub unanswered: Mutex<HashMap<String, (i64, u32)>>,
     rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
     touched: Mutex<HashMap<String, i64>>,
     auth_seen: Mutex<HashSet<String>>,
@@ -364,6 +366,7 @@ impl Node {
             dialer: Mutex::new(None),
             live: Mutex::default(),
             live_news: watch::channel(0).0,
+            unanswered: Mutex::default(),
             rates: Mutex::new(HashMap::new()),
             touched: Mutex::new(HashMap::new()),
             auth_seen: Mutex::new(HashSet::new()),

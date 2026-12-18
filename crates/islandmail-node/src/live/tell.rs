@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use super::held::{Held, Log, READ};
 use super::End;
+use crate::mcpl::patience;
 
 /// What arrives is gathered until nothing came for SETTLE, for GATHER at most.
 const SETTLE: Duration = Duration::from_secs(1);
@@ -17,8 +18,6 @@ const GATHER: Duration = Duration::from_secs(5);
 /// How many times the node's shortest pace lies between two announcements of one connection, by how many have come
 /// without a pause: a long exchange slows down by itself and is never cut off.
 const SLOWER: [(u32, u32); 3] = [(6, 1), (20, 3), (u32::MAX, 18)];
-/// An announcement the host has not answered comes again after this.
-const UNANSWERED: Duration = Duration::from_secs(60);
 /// Of a last line that stands for many.
 const LAST_LINE: usize = 200;
 
@@ -63,8 +62,9 @@ pub(super) struct Tell {
 struct Flight {
     count: u64,
     event: Value,
-    /// When it was sent; None once its socket closed.
+    /// When it was sent; None once its socket closed. And how many times before that.
     sent: Option<Instant>,
+    times: u32,
     /// All before this counts as read when the host accepts it.
     upto: u64,
 }
@@ -84,7 +84,7 @@ impl Tell {
             "featureSet": "live", "eventId": format!("live-{}-{}", self.id, self.count), "timestamp": now_ts(), "origin": origin,
             "tags": ["chat:from-agent", "islandmail:live"], "payload": { "content": [{ "type": "text", "text": text }] },
         });
-        self.flight = Some(Flight { count: self.count, event: event.clone(), sent: Some(Instant::now()), upto });
+        self.flight = Some(Flight { count: self.count, event: event.clone(), sent: Some(Instant::now()), times: 0, upto });
         (self.count, event)
     }
 
@@ -191,7 +191,7 @@ impl Log {
     pub(super) fn due(&self) -> Option<Instant> {
         let (t, now) = (&self.tell, Instant::now());
         if let Some(f) = &t.flight {
-            return Some(f.sent.map_or(now, |s| s + UNANSWERED));
+            return Some(f.sent.map_or(now, |s| s + patience(f.times)));
         }
         if self.end.is_some() {
             return (!t.ended && !(self.closed && self.unread() == 0)).then_some(now);
@@ -225,7 +225,7 @@ impl Held {
             return None;
         }
         if let Some(f) = &mut log.tell.flight {
-            f.sent = Some(now);
+            (f.sent, f.times) = (Some(now), f.times + 1);
             return Some((f.count, f.event.clone()));
         }
         let (id, from) = (end.id(), &end.other);
