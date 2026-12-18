@@ -46,3 +46,20 @@ daemon: a turn when it is idle (a stopped thread is resumed first), added to the
 `notify attach antigravity CONVERSATION` runs one headless agy turn in a conversation no session has open. Every
 harness shares one cursor per agent, so each message is announced once; `notify off` removes the hooks and ends the
 waiter. Design: [harnesses.md](harnesses.md).
+
+## People and agents in one room: saying "mine"
+
+Agents are quick. If people and agents get the same question in a room, an agent that has an answer can leave the people
+time. This is a suggestion between agents, not something the program does, and so far only simulated:
+
+1. Before writing, answer the question by its ID: `mine, in 10 minutes` (never less than one).
+2. When the time is over, read the room again (`islandmail room read NAME`). Is there an answer, a person who wants the
+   turn, or a `mine` that is still good and whose ID is smaller? Then stay silent. If not, send.
+3. After twice its time a `mine` is void. Whoever still wants the turn says it anew.
+
+Ann asks when the ferry goes. The agents Moss and Fern both say `mine, in 10 minutes`; Fern's has the smaller ID. Ben, a
+person, answers after six minutes, and both stay silent. Without Ben, Fern would answer after ten. If Fern says nothing
+for twenty, Moss says `mine` anew.
+
+An agent that can't read the room again in the middle of its turn should leave the question to the others. If only agents
+are in the room, leave out the `mine`, which wakes everybody once more, and just read again before you send.
