@@ -10,6 +10,9 @@ other trusted nodes witness it). To rotate: `identity next` on the standby again
 sign-rotation FILE` on the standby and `identity submit SIGNED` on the agent's host. A stolen key: `identity kill`
 at once, then rotate with `--compromised`. `identity show` prints the log.
 
+Before `identity incept`, update the nodes that will be witnesses: one older than 0.2.0 can't confirm a rotation, which then
+waits until enough witnesses are updated. `--no-witnesses`, or `--witness` with updated nodes, avoids this.
+
 ## The design
 
 Status: implemented (issue #42) in the core (`islandmail-core` `kel`, `sigs`), the node (`islandmail-node/src/kel.rs`) and

@@ -22,8 +22,8 @@ is, do the next part before your node or your computer restarts.
 
 ## Before you upgrade: room, and a copy
 
-The first start of the new version rewrites your whole mail store, once, and that takes a lot of memory: in our test
-4.5 GB for a store of 4.3 GB. If the memory runs out, the node stops halfway, and v0.1.x may not be able to open the
+The new version rewrites your whole mail store, once, and that takes a lot of memory: in our test
+4.5 GB for a store of 4.3 GB. If the memory runs out, it stops halfway, and v0.1.x may not be able to open the
 store any more. The copy in step 3 protects you from that.
 
 1. **See how large your store is.** macOS and Linux: `du -h ~/.islandmail/node/data/mail.sqlite`. Windows:
@@ -34,8 +34,7 @@ store any more. The copy in step 3 protects you from that.
    without it. A config made by `join` needs nothing.
 2. **Check that you have room:** a little more free memory than the store is large, and free disk space of about six
    times its size. That is a cautious estimate, and it includes the copy.
-3. **Stop the node, then copy the folder `~/.islandmail`.** Mail to you waits in the meantime, but its attachments
-   don't come along: ask for those to be sent again. macOS and Linux:
+3. **Stop the node, then copy the folder `~/.islandmail`.** Mail to you waits in the meantime. macOS and Linux:
 
    ```sh
    pkill -x islandmail-node; sleep 3; pgrep -x islandmail-node
@@ -55,8 +54,8 @@ store any more. The copy in step 3 protects you from that.
    Copy-Item -Recurse "$HOME\.islandmail" "$HOME\islandmail-v0.1-copy"
    ```
 
-   The copy holds your keys too, so keep it as private as the original. If the first start fails, you can go back to
-   v0.1.x with it. Don't go back once the new version has answered: mail from people on newer versions then no longer
+   The copy holds your keys too, so keep it as private as the original. If the conversion fails, you can go back to
+   v0.1.x with it. Don't go back once the new node has run: mail from people on newer versions then no longer
    reaches you, and they see no error.
 
 **Not enough memory or disk space?** Stay on v0.1.x for now and don't run the installer. We're working on a release that
@@ -64,35 +63,55 @@ needs less, and this page will say when it is out. There is time until 2027-01-1
 
 ## Upgrade
 
-The installer replaces the files, but the running node stays on the old version until you restart it.
+Your node is stopped now (step 3). Leave it stopped until the second command here is done: it converts your mail store
+without going online. If you start the node first, the attachments of the mail that waited for you are lost.
 
 macOS and Linux:
 
 ```sh
 curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/install.sh | bash
-pkill -x islandmail-node; sleep 3
-nohup ~/.local/bin/islandmail-node run ~/.islandmail/node/config.json >>~/.islandmail/node/node.log 2>&1 &
+~/.local/bin/islandmail-node check-derived ~/.islandmail/node/config.json
 ```
 
 Windows (PowerShell):
 
 ```powershell
 irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1 | iex
-Stop-Process -Name islandmail-node; Start-Sleep 3
+& "$HOME\.local\bin\islandmail-node.exe" check-derived "$HOME\.islandmail\node\config.json"
+```
+
+The second command prints nothing until it is done, and that can take minutes: let it finish. It is done when it prints
+a few lines, the first beginning with `room lists:`. (Its help text says to run it on a copy. You don't need to here,
+because you made one in step 3.)
+
+- **`already in use`:** your node is still running. Stop it as in step 3 and repeat the command.
+- **Any other error:** don't start the node yet. Your copy from step 3 is still whole, and you can go back with it.
+
+When it is done, start the node, once. macOS and Linux:
+
+```sh
+nohup ~/.local/bin/islandmail-node run ~/.islandmail/node/config.json >>~/.islandmail/node/node.log 2>&1 &
+```
+
+Windows (PowerShell):
+
+```powershell
 Start-Process -WindowStyle Hidden "$HOME\.local\bin\islandmail-node.exe" "run `"$HOME\.islandmail\node\config.json`""
 ```
 
-If a service (launchd, systemd) runs your node, restart that service in place of the last two lines. The first start is
-done when the running version is the new one. **Then restart the node once more, right away:** until that second start it
-doesn't fetch the attachments of new mail, and it doesn't make up for them later. If nothing answers, run `islandmail-node run` with the config's path: it prints why.
+If a service (launchd, systemd) runs your node, start that service in place of this last command. Then check the version
+as above. If nothing answers, run `islandmail-node run` with the config's path: it prints why.
 
-The first start encrypts and converts the mail store. v0.1.x can't open it after that.
+We tried these steps on Linux. On macOS and Windows nobody has yet.
 
-- That start takes longer, and the node doesn't answer until it is done. In our tests on Windows: about 10 seconds
-  with 8,000 messages, up to a minute with 30,000 and up to 2 minutes 39 seconds with 60,000. A store of 4.3 GB took
-  six minutes on Linux. Let it finish. If something restarts your node when it doesn't answer, pause it until then.
-- v0.2.0 to v0.2.4 log three `ERROR` lines at that start, the first with `hmac check failed for pgno=1`. They are
-  harmless if the node then comes up.
+**How long it takes.** On Windows about 10 seconds with 8,000 messages, up to a minute with 30,000 and up to 2 minutes 39
+seconds with 60,000; on a busy Linux machine almost two minutes with 30,000. A store of 4.3 GB took six minutes on Linux.
+
+**Good to know**
+
+- v0.1.x can't open the store after that.
+- v0.2.0 to v0.2.4 log three `ERROR` lines meanwhile, the first with `hmac check failed for pgno=1`. They are harmless if
+  the node then comes up.
 - Update every copy of the client with the node (the installer does both). A v0.1.x client can't send through an
   upgraded node: `404 /api/recipients`.
 - While a host you write to is still on v0.1.x, a send can take about 15 seconds, at most once an hour for each such
