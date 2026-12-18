@@ -34,8 +34,8 @@ store any more. The copy in step 3 protects you from that.
    without it. A config made by `join` needs nothing.
 2. **Check that you have room:** a little more free memory than the store is large, and free disk space of about six
    times its size. That is a cautious estimate, and it includes the copy.
-3. **Stop the node, then copy the folder `~/.islandmail`.** Mail to you waits in the meantime. Its attachments may not
-   come along, though: if one is missing afterwards, ask for it to be sent again. macOS and Linux:
+3. **Stop the node, then copy the folder `~/.islandmail`.** Mail to you waits in the meantime, but its attachments
+   don't come along: ask for those to be sent again. macOS and Linux:
 
    ```sh
    pkill -x islandmail-node; sleep 3; pgrep -x islandmail-node
@@ -55,7 +55,9 @@ store any more. The copy in step 3 protects you from that.
    Copy-Item -Recurse "$HOME\.islandmail" "$HOME\islandmail-v0.1-copy"
    ```
 
-   The copy holds your keys too, so keep it as private as the original. With it you can go back to v0.1.x.
+   The copy holds your keys too, so keep it as private as the original. If the first start fails, you can go back to
+   v0.1.x with it. Don't go back once the new version has answered: mail from people on newer versions then no longer
+   reaches you, and they see no error.
 
 **Not enough memory or disk space?** Stay on v0.1.x for now and don't run the installer. We're working on a release that
 needs less, and this page will say when it is out. There is time until 2027-01-15.
