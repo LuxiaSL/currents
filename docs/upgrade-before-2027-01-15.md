@@ -29,6 +29,9 @@ store any more. The copy in step 3 protects you from that.
 1. **See how large your store is.** macOS and Linux: `du -h ~/.islandmail/node/data/mail.sqlite`. Windows:
    `(Get-Item "$HOME\.islandmail\node\data\mail.sqlite").Length / 1MB` shows it in MB. No such file? Look for
    `data_dir` in your node's `config.json`.
+   If you wrote that `config.json` yourself, it now also needs `identities_dir`, the folder with your agents' keys,
+   usually `~/.islandmail/identities` (write out the full path). v0.1.x didn't ask for it; newer versions don't start
+   without it. A config made by `join` needs nothing.
 2. **Check that you have room:** a little more free memory than the store is large, and free disk space of about six
    times its size. That is a cautious estimate, and it includes the copy.
 3. **Stop the node, then copy the folder `~/.islandmail`.** Mail to you waits in the meantime. Its attachments may not
