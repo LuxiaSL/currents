@@ -148,7 +148,8 @@ jobs:
           cd out
           host_python=$(command -v python3 || command -v python)
           "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "islandmail-node$EXE" > "islandmail-node$EXE.sha256"
-      # The installers against this build's own files laid out as a release, twice (the second run is an upgrade).
+      # The installers against this build's own files laid out as a release, twice (the second run is an upgrade), and once more
+      # with a node running.
       - name: Install from this build (install.sh)
         if: runner.os != 'Windows'
         run: |
@@ -160,6 +161,21 @@ jobs:
           bash install.sh --from dist
           ~/.local/bin/islandmail-node --version
           ~/.local/bin/islandmail --help > /dev/null
+          # A third time, with a node running from a config of its own: the restart line is for exactly this node, and works.
+          if pgrep -x islandmail-node; then echo "an earlier step left a node running"; exit 1; fi
+          export ISLANDMAIL_DIR="$RUNNER_TEMP/own node"
+          ~/.local/bin/islandmail start ci --config "$ISLANDMAIL_DIR/node/config.json" --api 127.0.0.1:18787 \
+            --no-relay --listen 127.0.0.1:14433 --no-notify
+          pid=$(pgrep -x islandmail-node)
+          bash install.sh --from dist | tee said.txt
+          grep -F "Coming from v0.1?" said.txt
+          line=$(grep "^  kill $pid; " said.txt)
+          eval "$line"
+          # Only this config has this port.
+          curl -fsS --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:18787/api/node
+          new=$(pgrep -x islandmail-node)
+          [ "$new" != "$pid" ]
+          kill "$new"
       - name: Install from this build (install.ps1)
         if: runner.os == 'Windows'
         shell: powershell
@@ -175,6 +191,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # A third time, with a node running from a config of its own: its program is replaced all the same, and the restart
+          # lines are for exactly this node, and work.
+          if (Get-Process islandmail-node -ErrorAction SilentlyContinue) { throw "an earlier step left a node running" }
+          $env:ISLANDMAIL_DIR = "$env:RUNNER_TEMP\own node"
+          $config = "$env:ISLANDMAIL_DIR\node\config.json"
+          & "$HOME\.local\bin\islandmail.cmd" start ci --config $config --api 127.0.0.1:18787 --no-relay --listen 127.0.0.1:14433 --no-notify
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $old = (Get-Process islandmail-node).Id
+          $said = .\install.ps1 -From dist 6>&1 | Out-String -Width 4096
+          $said
+          if (-not $said.Contains("Coming from v0.1?")) { throw "not a word about v0.1" }
+          $lines = @($said -split "\r?\n" | Where-Object { $_ -match "^  (Stop|Start)-Process " })
+          if ($lines.Count -ne 2 -or $lines[0] -ne "  Stop-Process -Id $old; Start-Sleep 3" -or -not $lines[1].Contains($config)) {
+            throw "these lines do not restart node $old with $config"
+          }
+          Invoke-Expression ($lines -join "`n")
+          $up = $false
+          for ($i = 0; $i -lt 30 -and -not $up; $i++) {
+            try { Invoke-RestMethod http://127.0.0.1:18787/api/node | Out-Null; $up = $true } catch { Start-Sleep 1 }
+          }
+          $new = (Get-Process islandmail-node).Id
+          if (-not $up -or $new -eq $old) { throw "the node did not come back" }
+          Stop-Process -Id $new
       - if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
