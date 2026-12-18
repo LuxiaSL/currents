@@ -1668,10 +1668,11 @@ impl Store {
                       params![r.node, r.key, r.ts_ms(), serde_json::to_string(r)?])? > 0)
     }
 
-    /// Consume the owner's signed timestamp and revoke this generation in one durable transaction.
+    /// Consume the owner's signed timestamp and revoke this generation in one durable transaction. `current`, the key
+    /// the name's log signs with now, goes only when no other key of the name still counts.
     /// Returning None means the same or a newer request has already been applied to this name.
-    pub fn revoke_local(&self, seed: &islandmail_core::keys::Seed, network: Option<&str>, name: &str, signed_ms: i64)
-                        -> Result<Option<Vec<islandmail_core::Revocation>>> {
+    pub fn revoke_local(&self, seed: &islandmail_core::keys::Seed, network: Option<&str>, name: &str, signed_ms: i64,
+                        current: Option<&str>) -> Result<Option<Vec<islandmail_core::Revocation>>> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         let name = norm(name);
@@ -1681,17 +1682,25 @@ impl Store {
             return Ok(None);
         }
         let node = islandmail_core::keys::fmt_key(&seed.public());
+        let now_ms = islandmail_core::now_millis();
         let certs = {
+            // A revocation dated later (a replaced key's, at the end of its relay window) is brought forward.
             let mut st = tx.prepare("SELECT c.json FROM certs c LEFT JOIN revocations r USING(node,key)
-                                     WHERE c.node=? AND c.lname=? AND r.key IS NULL")?;
-            let rows = st.query_map(params![node, name], |r| r.get::<_, String>(0))?;
+                                     WHERE c.node=? AND c.lname=? AND (r.key IS NULL OR r.ts > ?)")?;
+            let rows = st.query_map(params![node, name, now_ms], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut out = Vec::new();
-        let now = islandmail_core::now_ts();
+        let mut live = Vec::new();
         for raw in certs {
             let c: islandmail_core::Cert = serde_json::from_str(&raw)?;
-            if islandmail_core::parse_ts(&c.issued).context("invalid stored issuance time")? > signed_ms { continue; }
+            if islandmail_core::parse_ts(&c.issued).context("invalid stored issuance time")? <= signed_ms { live.push(c); }
+        }
+        if live.iter().any(|c| current != Some(c.key.as_str())) {
+            live.retain(|c| current != Some(c.key.as_str()));
+        }
+        let mut out = Vec::new();
+        let now = islandmail_core::ts_from_millis(now_ms);
+        for c in live {
             let r = islandmail_core::Revocation::sign(seed, network, &c.name, &c.agent_key()?, &now);
             Self::insert_revocation(&tx, &r)?;
             out.push(r);
@@ -3549,14 +3558,14 @@ mod tests {
         let path = std::env::temp_dir().join(format!("revoke-{}.sqlite", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         let now = islandmail_core::now_millis();
         let store = Store::open(&path)?;
-        assert!(store.revoke_local(&node, None, "x", now)?.unwrap().is_empty());
+        assert!(store.revoke_local(&node, None, "x", now, None)?.unwrap().is_empty());
         drop(store);
         let store = Store::open(&path)?;
         let cert = islandmail_core::Cert::issue(&node, None, "x", &key.public(), &islandmail_core::ts_from_millis(now + 2));
         store.put_cert(&cert)?;
-        assert!(store.revoke_local(&node, None, "X", now)?.is_none());
-        assert!(store.revoke_local(&node, None, "x", now + 1)?.unwrap().is_empty());
-        assert_eq!(store.revoke_local(&node, None, "x", now + 2)?.unwrap().len(), 1);
+        assert!(store.revoke_local(&node, None, "X", now, None)?.is_none());
+        assert!(store.revoke_local(&node, None, "x", now + 1, None)?.unwrap().is_empty());
+        assert_eq!(store.revoke_local(&node, None, "x", now + 2, None)?.unwrap().len(), 1);
         drop(store);
         std::fs::remove_file(path)?;
         Ok(())

@@ -871,7 +871,15 @@ impl Node {
     }
 
 
-    /// POST /api/revocations: the host owner (holding the node key) revokes this node's certificates for a name.
+    /// The key `name`'s log signs with now, if this node certifies it.
+    pub fn certified_current(&self, name: &str) -> Result<Option<String>> {
+        let Some(Some(key)) = self.kel_view().signing_key(name) else { return Ok(None) };
+        let (me, key) = (fmt_key(&self.me()), fmt_key(&key));
+        Ok((self.store.cert(&me, &key)?.is_some() && self.store.revoked_at(&me, &key)?.is_none()).then_some(key))
+    }
+
+    /// POST /api/revocations: the host owner (holding the node key) revokes this node's certificates for a name. After
+    /// a change of key in its log that means the earlier keys, and the current one only once those are revoked.
     /// Body {name, ts, sig}: sig is the node key's statement `REVOKE_REQUEST` over name, node key, ts.
     pub fn revoke(&self, body: &Value) -> Result<Vec<Revocation>, ApiError> {
         let f = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
@@ -885,7 +893,8 @@ impl Node {
             return Err(ApiError::new(401, "revocation requests are signed by this node's key (islandmail-node revoke CONFIG NAME)"));
         }
         let _guard = self.issuance.lock().unwrap();
-        let out = self.store.revoke_local(&self.seed, self.bound_network(&list).as_deref(), name, t)?
+        let current = self.certified_current(name)?;
+        let out = self.store.revoke_local(&self.seed, self.bound_network(&list).as_deref(), name, t, current.as_deref())?
             .ok_or_else(|| ApiError::new(409, "revocation request already used or superseded"))?;
         for r in &out {
             let _ = self.trust_out.send(json!({ "revocation": r }).to_string());
@@ -3898,7 +3907,7 @@ pub(crate) mod tests {
         islandmail_core::agent_token::mint(agent, None, name, &format!("agent:{name}"), &node.seed.public(), now_millis(), 600)
     }
 
-    fn revoke_request(node: &Node, name: &str) -> Value {
+    pub(crate) fn revoke_request(node: &Node, name: &str) -> Value {
         let ts = now_ts();
         let net = node.members.read().unwrap().network.clone();
         let st = islandmail_core::statement(REVOKE_REQUEST, Some(&net), &[name, &fmt_key(&node.seed.public()), &ts]);

@@ -98,11 +98,15 @@ fn revoke(path: &Path, name: &str) -> Result<()> {
     anyhow::ensure!(head.starts_with("HTTP/1.1 200"), "node refused: {}", json.trim());
     let v: serde_json::Value = serde_json::from_str(json.trim()).context("node answer is not JSON")?;
     let revoked = v["revoked"].as_array().cloned().unwrap_or_default();
-    if revoked.is_empty() {
+    let current = v["current"].as_str();
+    if revoked.is_empty() && current.is_none() {
         println!("this node has no live certificate for {name}");
     }
     for r in revoked {
         println!("revoked {} {}", r["name"].as_str().unwrap_or(""), r["key"].as_str().unwrap_or(""));
+    }
+    if let Some(key) = current {
+        println!("{name} goes on with {key}; to revoke that key too, run this again");
     }
     Ok(())
 }

@@ -3909,6 +3909,9 @@ def cmd_identity_rotate(a):
     save_identity(ident)
     if path:
         print("next rotation key: %s\nmove it off this host" % path)
+    if not a.compromised:
+        print("the old key still counts for a while (relay_days, normally 14); to end it sooner, once the new key stands: "
+              "islandmail-node revoke CONFIG %s, on its home node" % ident["name"])
     if a.rotation_key:
         ev = sign_rotation(a, ev, a.rotation_key)
         return submit_rotation(ident, ev, a.wait)
