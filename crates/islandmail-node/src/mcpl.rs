@@ -1367,7 +1367,7 @@ mod tests {
     #[test]
     fn a_host_that_is_stopping_gets_the_message_next_time() {
         let (node, who, mut c) = registered_conn();
-        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "two" })).unwrap();
         for (reason, closes) in [("host is stopping", true), ("coalesce_invalid", false)] {
             c.closed = false;
             c.pending = Some(("incoming-x".into(), p.row.id, std::time::Instant::now()));
