@@ -195,13 +195,31 @@ pub const BURST: f64 = 8.0;
 pub const MAX_SLOTS: usize = islandmail_core::envelope::MAX_KEYS.next_power_of_two();
 pub const MAX_BLOB: usize = islandmail_core::crypto::blob_len(MAX_FILE);
 
-/// Over the writer's share (`meter`): taken when offered again at or after this time (Unix ms).
+/// Why a refusal is about one peer's copy and says nothing about another's under the same id.
+#[derive(Debug)]
+pub(crate) enum OneCopy {
+    /// Its own frame does not hold, so it is not proven to be the envelope of that id.
+    Unproven,
+    /// A v1 id covers only the ciphertext: another node can sign the same with another date or other keys.
+    V1,
+}
+
+impl std::fmt::Display for OneCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self { OneCopy::Unproven => "not a whole envelope", OneCopy::V1 => "this copy of a v1 envelope" })
+    }
+}
+
+/// A peer's copy that is not whole is looked at again after this: that peer may be the only one that has the letter.
+const UNPROVEN_MS: i64 = 86_400_000;
+
+/// Over the writer's share (`meter`), or dated ahead: taken when offered again at or after this time (Unix ms).
 #[derive(Debug)]
 pub struct Deferred(pub i64);
 
 impl std::fmt::Display for Deferred {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "over its writer's share; skipped until {}", islandmail_core::ts_from_millis(self.0))
+        write!(f, "over its writer's share or dated ahead; skipped until {}", islandmail_core::ts_from_millis(self.0))
     }
 }
 
@@ -263,9 +281,9 @@ pub struct Node {
     /// Agent keys a post-capable /ui session lent this node (in memory only, until the session expires): agent key ->
     /// (seed, expiry ms).
     lent: Mutex<HashMap<String, (Seed, i64)>>,
-    /// Envelopes and attachments refused, with the trust generation (`trust`) they were refused at and, if deferred
-    /// (`Deferred`), until when: sync skips a deferred one until then and a refused one until trust, certificates,
-    /// held identities or a room vouch change. Each is logged once.
+    /// Envelopes and attachments refused, by id or (`OneCopy`) by peer and id, with the trust generation (`trust`) they
+    /// were refused at and, if deferred (`Deferred`), until when: sync skips a deferred one until then and a refused one
+    /// until trust, certificates, held identities or a room vouch change. Each is logged once.
     refused: Mutex<HashMap<String, (u64, i64)>>,
     meter: Mutex<crate::meter::Meter>,
     /// Writing nodes whose sealed envelopes were logged (`note_sealed`).
@@ -418,10 +436,22 @@ impl Node {
         self.trust.send_modify(|g| *g += 1);
     }
 
-    /// Whether `id` was refused and nothing that could change the answer has happened since.
+    /// Whether `id`, or the copy of it that `from` has, was refused and nothing that could change the answer has happened
+    /// since.
+    pub fn refused_from(&self, from: &str, id: &str) -> bool {
+        self.still_refused(id) || self.still_refused(&format!("{from} {id}"))
+    }
+
+    /// Whether `id` was refused from anyone.
+    #[cfg(test)]
     pub fn refused_now(&self, id: &str) -> bool {
+        let keys: Vec<String> = self.refused.lock().unwrap().keys().filter(|k| k.ends_with(id)).cloned().collect();
+        keys.iter().any(|k| self.still_refused(k))
+    }
+
+    fn still_refused(&self, key: &str) -> bool {
         let generation = *self.trust.borrow();
-        self.refused.lock().unwrap().get(id).is_some_and(|&(g, until)| if until < i64::MAX { now_millis() < until } else { g == generation })
+        self.refused.lock().unwrap().get(key).is_some_and(|&(g, until)| if until < i64::MAX { now_millis() < until } else { g == generation })
     }
 
     /// Remember a refused envelope (retried after the next trust change) and log it the first time only. `generation` is
@@ -431,12 +461,18 @@ impl Node {
             // A local database failure says nothing about the envelope: fetch it again next time.
             return tracing::warn!("{from}: could not store envelope {}: {e:#}", id.get(..12).unwrap_or(id));
         }
-        let until = e.downcast_ref::<Deferred>().map_or(i64::MAX, |d| d.0);
+        if !islandmail_core::envelope::is_id(id) {
+            return tracing::debug!("{from}: refused an envelope without an id: {e:#}");
+        }
+        let copy = e.downcast_ref::<OneCopy>();
+        let until = if matches!(copy, Some(OneCopy::Unproven)) { now_millis() + UNPROVEN_MS }
+                    else { e.downcast_ref::<Deferred>().map_or(i64::MAX, |d| d.0) };
+        let key = if copy.is_some() { format!("{from} {id}") } else { id.to_string() };
         let mut refused = self.refused.lock().unwrap();
         if refused.len() >= 100_000 {
             refused.clear();
         }
-        let first = refused.insert(id.to_string(), (generation, until)).is_none();
+        let first = refused.insert(key, (generation, until)).is_none();
         drop(refused);
         let short = id.get(..12).unwrap_or(id);
         if first {
@@ -1569,7 +1605,12 @@ impl Node {
             return Ok(None);
         }
         let members = self.members.read().unwrap().clone();
-        env.check_frame(&members, now_millis())?;
+        // Its own frame first: only what is proven may be put off for every peer, a date still to come included.
+        env.check_frame(&members, now_millis().max(env.ts_ms())).map_err(|e| e.context(OneCopy::Unproven))?;
+        let due = env.ts_ms() - islandmail_core::envelope::FUTURE_SKEW_MS;
+        if due > now_millis() {
+            return Err(Deferred(due).into());
+        }
         let standing = self.standing(&env)?;
         let writer = parse_key(&env.node)?;
         let bytes = env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>();
@@ -3608,13 +3649,13 @@ pub(crate) mod tests {
     }
 
     /// A v2 envelope from `writer` wrapped to `targets` (none of them a key this node opens with).
-    fn junk(writer: &Seed, targets: &[Target], blobs: Vec<String>) -> Envelope {
+    pub(crate) fn junk(writer: &Seed, targets: &[Target], blobs: Vec<String>) -> Envelope {
         let attest = Attest { key: String::new(), digest: String::new(), sig: String::new(), cert: None };
         Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts: now_ts(), from: "a", to: "a", mode: Mode::Private,
             body: &Body::default(), blobs, attest, recipients: &[] }, writer, targets).unwrap()
     }
 
-    fn throwaway(n: usize) -> Vec<Target> {
+    pub(crate) fn throwaway(n: usize) -> Vec<Target> {
         (0..n).map(|_| OpeningKey::identity(&Seed::generate()).target()).collect()
     }
 
@@ -3643,6 +3684,27 @@ pub(crate) mod tests {
         node.refresh();
         assert!(node.refused_now(&over.id), "a trust change does not lift a deferral");
         assert_eq!(node.store.count().unwrap(), 1);
+    }
+
+    /// The only peer that has a letter sent it damaged once: not fetched again at every sync, but a day later.
+    #[test]
+    fn a_damaged_copy_is_asked_for_again_after_a_day() {
+        let (node, agent, node_b, list, _rx) = setup();
+        let whole = envelope(&node_b, &list, &agent, "whole");
+        let damaged = Envelope { sig: islandmail_core::b64u(&[7; 64]), ..whole.clone() };
+        take(&node, damaged).unwrap_err();
+        assert!(node.refused_now(&whole.id));
+        node.refused.lock().unwrap().values_mut().filter(|r| r.1 < i64::MAX).for_each(|r| r.1 -= UNPROVEN_MS);
+        assert!(!node.refused_now(&whole.id));
+    }
+
+    /// Refusals are remembered by id, up to 100,000 of them, and an id is what the sender of a broken envelope says it is.
+    #[test]
+    fn a_refused_envelope_without_an_id_is_not_remembered() {
+        let (node, agent, node_b, list, _rx) = setup();
+        let long = Envelope { id: "x".repeat(100_000), ..envelope(&node_b, &list, &agent, "x") };
+        take(&node, long).unwrap_err();
+        assert!(node.refused.lock().unwrap().is_empty());
     }
 
     #[test]

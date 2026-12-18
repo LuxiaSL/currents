@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::block_in_place;
 
 use crate::config::Config;
-use crate::node::Node;
+use crate::node::{Node, OneCopy};
 
 pub const SYNC_ALPN: &[u8] = islandmail_core::versions::SYNC;
 /// The one protocol a key that is not on the trust file may use: present a reply to this node's invite (invite.rs).
@@ -634,10 +634,14 @@ fn gossip_received(node: &Node, content: &[u8]) {
 
 /// Stores `env` from `source` unless it was refused and nothing changed since; remembers a refusal.
 fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Row>> {
-    let id = env.id.clone();
+    let (id, v1) = (env.id.clone(), env.v == islandmail_core::envelope::V1);
     let trust = *node.trust.borrow();
-    if node.refused_now(&id) { return None; }
-    node.ingest(env).unwrap_or_else(|e| { node.note_refused(&id, source, trust, &e); None })
+    if node.refused_from(source, &id) { return None; }
+    node.ingest(env).unwrap_or_else(|e| {
+        let e = if v1 && e.downcast_ref::<OneCopy>().is_none() { e.context(OneCopy::V1) } else { e };
+        node.note_refused(&id, source, trust, &e);
+        None
+    })
 }
 
 /// Stores envelopes oldest first, those of the same millisecond by id. Returns how many were new here. One session at a
@@ -891,7 +895,7 @@ impl Ctx {
                         anyhow::ensure!(islandmail_core::envelope::is_id(id) && id > &after, "invalid peer id page");
                         after.clone_from(id);
                     }
-                    let (n, ids) = (node.clone(), page.clone());
+                    let (n, ids, from) = (node.clone(), page.clone(), source.clone());
                     let (lacking, missing) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Vec<String>)> {
                         let mut lacking = Vec::new();
                         for id in ids {
@@ -899,7 +903,7 @@ impl Ctx {
                                 lacking.push(id);
                             }
                         }
-                        let missing = lacking.iter().filter(|id| !n.refused_now(id)).cloned().collect();
+                        let missing = lacking.iter().filter(|id| !n.refused_from(&from, id)).cloned().collect();
                         Ok((lacking, missing))
                     }).await??;
                     if left.len() <= COMPARED_IDS { left.extend(lacking); } // more is not kept below
@@ -953,7 +957,7 @@ impl Ctx {
             for id in pending {
                 // Remember the attempt even if this connection times out. Retry misses after wrapping around.
                 blob_after.clone_from(&id);
-                if !kept.lacking.due(&id, std::time::Instant::now()) || node.refused_now(&id) { continue; }
+                if !kept.lacking.due(&id, std::time::Instant::now()) || node.refused_from(&source, &id) { continue; }
                 let (full, trust) = (crate::node::MAX_BLOB as f64, *node.trust.borrow());
                 if let Err(e) = block_in_place(|| node.charge_blob(&id, full)) {
                     node.note_refused(&id, &source, trust, &e);
@@ -1381,6 +1385,66 @@ mod tests {
             !node.refused_now(&id)
         });
         assert!((0..5).any(|_| asked_again()), "skipped until trust changes once more");
+    }
+
+    /// A copy that is damaged or forged, from one peer, does not keep out the letter itself from another.
+    #[test]
+    fn a_damaged_copy_does_not_keep_the_letter_out() {
+        let (node, agent, writer, list, _rx) = crate::node::tests::setup();
+        let whole = crate::node::tests::envelope_at(&writer, &list, &agent, "whole", islandmail_core::now_ts(), "");
+        let damaged = Envelope { sig: islandmail_core::b64u(&[7; 64]), ..whole.clone() };
+        assert!(take(&node, damaged, "sync from one").is_none());
+        assert!(node.refused_from("sync from one", &whole.id), "not fetched there again at every sync");
+        assert!(take(&node, whole, "sync from another").is_some());
+    }
+
+    /// A date far ahead, from one peer, does not keep out the letter itself from another: neither one written into a copy
+    /// nor, as a v1 id allows, one that another trusted node signed.
+    #[test]
+    fn a_forged_date_does_not_keep_the_letter_out() {
+        use crate::node::tests::{envelope_at, junk, setup, throwaway};
+        let (node, agent, writer, mut list, _rx) = setup();
+        let other = Seed::generate();
+        list.nodes.push(NodeEntry { name: "n2".into(), key: fmt_key(&other.public()), addrs: vec![], names: vec![] });
+        *node.members.write().unwrap() = list.clone();
+        let day = 86_400_000;
+        let ahead = |days: i64| islandmail_core::ts_from_millis(islandmail_core::now_millis() + days * day);
+        let v1 = |text: &str| envelope_at(&writer, &list, &agent, text, islandmail_core::now_ts(), "");
+        let (a, b, c) = (v1("a"), v1("b"), junk(&writer, &throwaway(1), vec![]));
+        let mut signed = Envelope { ts: ahead(1), node: fmt_key(&other.public()), ..b.clone() };
+        signed.sign(&other, None);
+        for (what, forged, whole) in [("v1", Envelope { ts: ahead(2000), ..a.clone() }, a), ("v1, signed", signed, b),
+                                      ("v2", Envelope { ts: ahead(2000), ..c.clone() }, c)] {
+            assert_eq!(forged.id, whole.id);
+            assert!(take(&node, forged, "sync from one").is_none(), "{what}");
+            assert!(node.refused_from("sync from one", &whole.id), "{what}");
+            assert!(take(&node, whole, "sync from another").is_some(), "{what}");
+        }
+    }
+
+    /// Every peer has the same proven letter: put off or refused from one, it is not asked for from the next.
+    #[test]
+    fn a_proven_letter_refused_from_one_peer_is_not_asked_for_from_the_next() {
+        use crate::node::tests::{junk, setup, throwaway};
+        let (node, _agent, writer, list, _rx) = setup();
+        while node.charge(&writer.public(), [crate::node::MAX_SLOTS as f64, 0.0], &list).is_ok() {}
+        for (what, by) in [("over its writer's share", writer), ("from a writer nobody trusts", Seed::generate())] {
+            let e = junk(&by, &throwaway(1), vec![]);
+            assert!(take(&node, e.clone(), "sync from one").is_none(), "{what}");
+            assert!(node.refused_from("sync from another", &e.id), "{what}");
+        }
+    }
+
+    /// Nothing but time has to pass: no change of trust, no restart.
+    #[test]
+    fn a_letter_dated_ahead_is_taken_when_its_time_has_come() {
+        let (node, agent, writer, list, _rx) = crate::node::tests::setup();
+        let due = islandmail_core::now_millis() + 5_000;
+        let ts = islandmail_core::ts_from_millis(due + islandmail_core::envelope::FUTURE_SKEW_MS);
+        let early = crate::node::tests::envelope_at(&writer, &list, &agent, "early", ts, "");
+        assert!(take(&node, early.clone(), "test").is_none());
+        while islandmail_core::now_millis() <= due { std::thread::sleep(Duration::from_millis(100)); }
+        assert!(take(&node, early, "test").is_some());
     }
 
     /// Capabilities travel as one list; a peer of a build before it, which sends booleans, is read the same, and is
