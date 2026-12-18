@@ -135,6 +135,11 @@ def main():
         check("join.sh runs", code == 0 and said.splitlines()[-1:] == ["done: you are jane"], code)
         try_all(said)
     stop()
+    if WINDOWS:  # the installer ends by trying what it has installed
+        other = HOME.replace("Jane", "Jos\u00e9")
+        os.mkdir(other)
+        ENV.update(USERPROFILE=other, HOMEPATH=os.path.splitdrive(other)[1])
+        check("the installer runs in a home with an accent", terminal(install)[0] == 0)
     # Fewer than on the day this was written: they are no longer printed, or no longer found.
     check("all of them were found", len(done) >= (5 if WINDOWS else 7), done)
     print("%d printed commands, failed: %s" % (len(done), failed))

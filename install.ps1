@@ -113,8 +113,10 @@ try {
         if ((Quiet $vpy @("-m", "pip", "install", "-q", "--disable-pip-version-check", "-r", $req)) -ne 0) { Die "pip install failed" }
     }
 
+    # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
     $wrapper = "@echo off`r`nrem Islandmail client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
-        "set `"PATH=%~dp0;%PATH%`"`r`n`"$vpy`" `"$(Join-Path $Share 'islandmail.py')`" %*`r`n"
+        "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\islandmail`") do set `"ISLANDMAIL_SHARE=%%~fI`"`r`n" +
+        "`"%ISLANDMAIL_SHARE%\venv\Scripts\python.exe`" `"%ISLANDMAIL_SHARE%\islandmail.py`" %*`r`n"
     [IO.File]::WriteAllText((Join-Path $BinDir "islandmail.cmd"), $wrapper)
 
     & $node --version
