@@ -1,4 +1,4 @@
-"""An update from v0.2.4 to 0.4.0 while a host is connected: does old mail come again? Made-up agents and mail, loopback only.
+"""An update from v0.2.4 to 0.4.1 while a host is connected: does old mail come again? Made-up agents and mail, loopback only.
 
   python3 tmp/restart_trial.py --bin NEW --old-bin OLD --islandmail CLIENT --workdir DIR
 
@@ -27,6 +27,7 @@ class Host(threading.Thread):
         super().__init__(daemon=True)
         self.net, self.agent, self.caps = net, agent, caps
         self.seen, self.holding, self.sign_ins, self.lanes = [], False, 0, set()
+        self.names = collections.defaultdict(set)  # what each mail called itself, by copy
 
     def run(self):
         while True:
@@ -43,7 +44,7 @@ class Host(threading.Thread):
                      additional_headers={"Authorization": "Bearer " + self.net.token("home", self.agent)}) as ws:
             send = lambda **m: ws.send(json.dumps({"jsonrpc": "2.0", **m}))  # noqa: E731
             send(id=1, method="initialize", params={"protocolVersion": "2024-11-05", "clientInfo": {"name": "trial", "version": "0"},
-                 "capabilities": {"experimental": {"mcpl": {"version": "0.5"}}}})
+                 "capabilities": {"experimental": {"mcpl": {"version": "0.5", "eventCoalescing": True}}}})
             send(method="notifications/initialized")
             send(id=2, method="featureSets/update", params={"effectiveCapabilities": self.caps})
             self.sign_ins += 1
@@ -59,6 +60,10 @@ class Host(threading.Thread):
                     elif m.get("method") in ("channels/incoming", "push/event"):
                         self.lanes.add(m["method"])
                         self.seen += dict.fromkeys(re.findall(r"m_\w+?_\d+", json.dumps(m["params"])))
+                        p = m["params"]
+                        for x in p.get("messages", [p]):
+                            for tag in set(re.findall(r"m_\w+?_\d+", json.dumps(x))):
+                                self.names[tag].add((x.get("eventId"), x.get("coalesce", {}).get("key")))
                         owed.append(m)
                 while owed and not self.holding:
                     m = owed.pop(0)
@@ -129,6 +134,9 @@ def trial(name, a, work, silent, first, then):
             ok("both hosts sign in again", wait_for(lambda: all(h.sign_ins > b for h, b in zip(hosts, before)), 90)[0])
             time.sleep(AFTER)
         ok("no mail from before comes again", counts(old) == [[1] * len(old)] * 2, counts(old))
+        if silent:  # v0.2.4 gives no name, the new one always the same
+            named = hosts[0].names[asleep[0]] - {(None, None)}
+            ok("every copy in a room has the same name", len(named) == (a.bin in (first, then)) and all(all(x) for x in named), hosts[0].names[asleep[0]])
         new = post("new", 2)
         ok("new mail arrives", wait_for(have(new), 60)[0], counts(new))
         time.sleep(AFTER)

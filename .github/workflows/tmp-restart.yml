@@ -1,4 +1,4 @@
-# Temporary: an update from v0.2.4 to v0.4.0 while a host is connected. Deleted with this branch.
+# Temporary: an update from v0.2.4 to v0.4.1 while a host is connected. Deleted with this branch.
 name: tmp-restart
 on:
   push:
@@ -15,7 +15,7 @@ jobs:
       - run: |
           get() { curl -fsSL -o "$1" "https://github.com/$GITHUB_REPOSITORY/releases/download/$2/islandmail-node-x86_64-linux"; echo "$3  $1" | sha256sum -c -; chmod 755 "$1"; }
           get "$RUNNER_TEMP/old-node" v0.2.4 3339c7c26c2b583345a7784d5c32436efdf80d64218806cf4d26551a4efc69f0
-          get "$RUNNER_TEMP/new-node" v0.4.0 305bede9a1cdc8e46dd181a377cb99c919fb7dc2eaece190aa94d8b49a02d95f
+          get "$RUNNER_TEMP/new-node" v0.4.1 1e2f11effdc209948b7af2a218d87c6f77a1f04dde2eabcb17f167a9c4f7c69f
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt 'websockets>=15,<17'
           "$RUNNER_TEMP/venv/bin/python" -u tmp/restart_trial.py --bin "$RUNNER_TEMP/new-node" --old-bin "$RUNNER_TEMP/old-node" \
