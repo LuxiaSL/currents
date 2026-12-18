@@ -154,6 +154,8 @@ Islandmail protects mail from the host it runs on](../README.md#security).
 - **Revocation.** `islandmail-node revoke CONFIG NAME` revokes this node's certificates for NAME on every peer. Once a
   host has the revocation, it refuses mail under that certificate that arrives later, whatever its date, unless the
   mail was already in a day a majority of nodes had fixed before the revocation; the node certifies that key no more.
+  After `identity rotate` it ends the earlier key, which otherwise still counts for `relay_days`, and leaves the current
+  one. When no earlier key counts any more (run again, or after `rotate --compromised`), it ends the current one.
 - **Day anchors.** Each node signs (Ed25519 + ML-DSA-65) the hash of every closed day's envelope ids. Once a majority of
   the trust file's nodes signed the same hash, the day is fixed: mail that turns up for it later is marked late (kept,
   relayed and shown with `late`). A trusted node holding a revoked key can no longer backdate, and if Ed25519 is ever

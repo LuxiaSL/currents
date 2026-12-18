@@ -781,7 +781,7 @@ pub fn command(input: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::tests::{agent_token, envelope_at, homes, hold, setup, token};
+    use crate::node::tests::{agent_token, envelope_at, homes, hold, revoke_request, setup, token};
     use islandmail_core::kel::{commitment, Kill, Witnesses, ROLE_KEY, ROLE_PRIOR, ROLE_REVEAL};
     use islandmail_core::sigs::KeyPair;
 
@@ -1048,6 +1048,51 @@ mod tests {
         let at = now();
         mac.take_kel(&Kill::sign(&KeyPair::ed25519(k1.clone()), &rot, at, at).unwrap().encode(), true).unwrap();
         assert!(mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&k1.public())).unwrap().is_some());
+    }
+
+    /// `islandmail-node revoke NAME` after a change of key ends the earlier key at once, here and where the revocation
+    /// arrives, and the agent goes on with its new one. Asked again it ends that one too, as for a key never changed.
+    #[test]
+    fn revoking_a_name_ends_its_earlier_key_before_the_current_one() {
+        let (mac, pod, _ops, list) = homes();
+        let (dana, r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let (me, old, new) = (fmt_key(&mac.me()), fmt_key(&dana.public()), fmt_key(&k1.public()));
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&me, &old).unwrap().unwrap()).unwrap();
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &r1, Witnesses::default());
+        hold(&mac, "dana", &k1);
+        let t0 = now();
+        let rot = rotate(&icp, Some(&dana), &r1, &k1, &r2, Witnesses::default(), t0);
+        for n in [&mac, &pod] {
+            n.take_kel(&icp.encode(), true).unwrap();
+            n.take_kel(&rot.encode(), true).unwrap();
+        }
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&me, &new).unwrap().expect("certified the new key")).unwrap();
+        for r in mac.store.sync_trust(Some(&me), 10).unwrap().1 {
+            pod.take_revocation(&r).unwrap();
+        }
+        // Whether mail by `key`, dated `ts` and arriving now, counts at `n`.
+        let counts = |n: &Node, key: &Seed, ts: i64| {
+            let cut = now() as i64;
+            let certs = n.store.certs_at(Some("dana"), cut).unwrap();
+            n.kel_agents_at(&list, list.agents(&certs, &|_| None, ts), &certs, ts, cut).iter().any(|a| a.key == key.public())
+        };
+        let before = t0 as i64 - 1;
+        assert!(counts(&mac, &dana, before) && counts(&pod, &dana, before), "the relay window of a co-signed rotation");
+
+        let ended = mac.revoke(&revoke_request(&mac, "dana")).unwrap();
+        assert_eq!(ended.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), [old.as_str()]);
+        assert!(pod.take_revocation(&ended[0]).unwrap(), "earlier than the one it holds");
+        assert!(!counts(&mac, &dana, before) && !counts(&pod, &dana, before));
+        mac.verify(&token(&k1, "dana", &mac)).unwrap();
+        assert!(counts(&mac, &k1, now() as i64) && counts(&pod, &k1, now() as i64));
+
+        std::thread::sleep(std::time::Duration::from_millis(5)); // each request has a later time than the one before
+        let ended = mac.revoke(&revoke_request(&mac, "dana")).unwrap();
+        assert_eq!(ended.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), [new.as_str()]);
+        assert!(mac.verify(&token(&k1, "dana", &mac)).is_err());
     }
 
     #[test]

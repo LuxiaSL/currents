@@ -395,11 +395,15 @@ async fn agents(State(s): State<AppState>, _: Caller) -> Result<Response, ApiErr
     Ok(json_resp(json!({ "agents": out }), 200))
 }
 
-/// POST /api/revocations {name, ts, sig}, signed with the node key (`islandmail-node revoke`).
+/// POST /api/revocations {name, ts, sig}, signed with the node key (`islandmail-node revoke`). `current` in the answer:
+/// the key the name goes on with, if any.
 async fn revoke(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = local_json(&headers, &body)?;
-    let revoked = blocking(&s.node, move |n| n.revoke(&v)).await?;
-    Ok(json_resp(json!({ "revoked": revoked }), 200))
+    let out = blocking(&s.node, move |n| {
+        let revoked = n.revoke(&v)?;
+        Ok(json!({ "revoked": revoked, "current": n.certified_current(v["name"].as_str().unwrap_or(""))? }))
+    }).await?;
+    Ok(json_resp(out, 200))
 }
 
 /// POST /api/kel {objects: [base64url]}: key event log objects for this node to take and pass on (they carry their own

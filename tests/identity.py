@@ -6,7 +6,7 @@ ISLANDMAIL_DIR, no node) holding alice's rotation keys.
   proposed by default are the other trusted nodes, b and c.
 - Rotation, standby flow: a builds the rotation (K, P) with the revealed key the standby names; the standby adds R
   (sign-rotation) and refuses a second, different rotation at the same sn; a submits it, b and c receipt it, and
-  alice's client moves to the new key. Mail she then sends reaches bob at b.
+  alice's client moves to the new key. Mail she then sends reaches bob at b, also once a's owner has revoked the old key.
 - Offline-file flow: the rotation key file at hand (--rotation-key), the following one written to --next-out.
 - A kill ends the key at once; a --compromised rotation brings her back.
 - Recovery: the witnesses' operators vouch (identity vouch); a node that is no witness refuses; it is pending 72 h.
@@ -104,6 +104,8 @@ def main():
         unsigned = os.path.join(work, "rot1.event")
         rc, out, err = cl("a", "identity", "rotate", "--reveal=" + reveal, "--next=" + c2, "--out", unsigned)
         check("alice builds the rotation for the standby", rc == 0 and os.path.exists(unsigned), out + err)
+        check("and is told that the old key still counts for a while, and how to end it", "still counts" in out
+              and "islandmail-node revoke CONFIG alice" in out, out)
         rc, signed, err = cl("standby", "identity", "sign-rotation", unsigned)
         check("the standby adds the rotation key's signature", rc == 0 and len(signed) > 100, err[-300:])
         rc, again, err = cl("standby", "identity", "sign-rotation", unsigned)
@@ -130,6 +132,15 @@ def main():
             return rc == 0 and any(m.get("text") == "rotated hello" for m in json.loads(out))
         ok, took = wait_for(bob_got, timeout=40, every=0.5)
         check("bob reads it at b", ok, "%.1fs" % took)
+
+        # The owner of a's node ends the old key now, before its window is over; alice goes on with the new one.
+        p = subprocess.run([a.bin, "revoke", os.path.join(net.dir("a"), "node", "config.json"), "alice"], capture_output=True, text=True)
+        check("islandmail-node revoke ends the old key and names the one she goes on with", p.returncode == 0
+              and "revoked alice " + old_id in p.stdout and "alice goes on with " + i["id"] in p.stdout, p.stdout + p.stderr)
+        rc, out, err = cl("a", "send", "--to", "bob", "after the revocation")
+        check("alice still writes", rc == 0, err[-200:])
+        check("and bob reads it", wait_for(lambda: "after the revocation" in cl("b", "read", "--json", "--latest", "10")[1],
+                                           timeout=40, every=0.5)[0])
 
         # Offline-file flow: the standby's key file is brought to alice's host for this one rotation.
         keyfile = [os.path.join(work, "client-standby", "next", f) for f in os.listdir(os.path.join(work, "client-standby", "next"))]
@@ -184,7 +195,7 @@ def main():
         check("b has the kill", ok)
         rc, out, err = cl("a", "identity", "rotate", "--rotation-key", next3, "--next-out", os.path.join(offhost, "n4.json"),
                           "--compromised", "--wait", "60")
-        check("a compromised rotation brings alice back", rc == 0 and "rotated to" in out, out + err)
+        check("a compromised rotation brings alice back", rc == 0 and "rotated to" in out and "still counts" not in out, out + err)
         check("alice signs in again with the newest key", cl("a", "whoami")[0] == 0)
 
         time.sleep(12)  # past alice's readers baseline (taken after the first trust sync; what precedes it is not news)
