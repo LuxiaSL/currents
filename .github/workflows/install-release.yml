@@ -33,6 +33,9 @@ jobs:
           bash install.sh --tag "$TAG"
           ~/.local/bin/islandmail-node --version
           ~/.local/bin/islandmail --help > /dev/null
+      - name: The README's first steps
+        if: matrix.os == 'ubuntu-22.04' && !github.event.release.prerelease
+        run: bash tests/first_steps.sh
       - name: install.ps1
         if: runner.os == 'Windows'
         shell: powershell
