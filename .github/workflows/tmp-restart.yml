@@ -1,0 +1,25 @@
+# Temporary: an update from v0.2.4 to v0.4.0 while a host is connected. Deleted with this branch.
+name: tmp-restart
+on:
+  push:
+    branches: ['ci-tmp/restart']
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          get() { curl -fsSL -o "$1" "https://github.com/$GITHUB_REPOSITORY/releases/download/$2/islandmail-node-x86_64-linux"; echo "$3  $1" | sha256sum -c -; chmod 755 "$1"; }
+          get "$RUNNER_TEMP/old-node" v0.2.4 3339c7c26c2b583345a7784d5c32436efdf80d64218806cf4d26551a4efc69f0
+          get "$RUNNER_TEMP/new-node" v0.4.0 305bede9a1cdc8e46dd181a377cb99c919fb7dc2eaece190aa94d8b49a02d95f
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt 'websockets>=15,<17'
+          "$RUNNER_TEMP/venv/bin/python" -u tmp/restart_trial.py --bin "$RUNNER_TEMP/new-node" --old-bin "$RUNNER_TEMP/old-node" \
+            --islandmail clients/islandmail.py --workdir "$RUNNER_TEMP/trial"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with: { name: restart-logs, path: '${{ runner.temp }}/trial/**/*.log', if-no-files-found: ignore, retention-days: 7 }
