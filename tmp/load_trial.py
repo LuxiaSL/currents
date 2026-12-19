@@ -48,6 +48,9 @@ def fill(net, rows, reader):
                        (i + 1, "%064x" % (i + 1), ts[:10], ts, "t.alice", "t.alice", "t.alice", "made-up-%d" % (i % 50),
                         "members", "made-up mail %d" % i, "[]", int(at * 1000), audience, net.pub["A"]))
             db.execute("INSERT INTO envelopes (id, env) VALUES (?,?)", (i + 1, json.dumps({"made_up": "x" * 600})))
+        # A node refuses a store that holds mail but no trust list it once accepted: the one before the list A starts with.
+        db.execute("INSERT INTO local_trust VALUES (1, ?, ?)", (net.pub["A"], json.dumps(
+            {"v": 1, "network": net.id, "seq": 1, "members": [], "nodes": []})))
     db.execute("PRAGMA user_version = %d" % version)
     db.close()
     os.chmod(path, 0o600)
@@ -106,8 +109,10 @@ def run(label, build, a, number):
     try:
         # The first opening encrypts the store, which may take longer than the 30 s a start waits.
         a_node = net.nodes["A"]
-        if not a_node.start() and not wait_for(a_node._up, timeout=180)[0]:
-            sys.exit("node A did not open the made-up store")
+        if not a_node.start():
+            wait_for(lambda: a_node.proc.poll() is not None or a_node._up(), timeout=180)
+            if not a_node._up():
+                sys.exit("node A did not open the made-up store (ended with: %s); see its log" % a_node.proc.poll())
         found = len(re.findall(rb"made-up mail \d+", read(net)[1]))
         print("%s: a read finds %d made-up mails" % (label, found), flush=True)
         assert found, "the reads would measure an empty answer"
