@@ -656,6 +656,10 @@ pub struct State {
     pub status: Status,
     /// Every key the log has set, oldest first; the last is the current one.
     pub eras: Vec<Era>,
+    /// Keys that sign nothing, whatever a certificate says: those of events the log does not stand on (a fork, what
+    /// followed it, a rotation or recovery that lost) and, frozen or dead, its last key. Not those of events that
+    /// follow the state and wait for receipts, and none at a fork without witnesses: nothing could settle it.
+    pub void: Vec<KeySpec>,
     /// A vouched recovery at `sn + 1` that is not effective yet: when it takes effect.
     pub pending_recovery: Option<u64>,
 }
@@ -701,7 +705,7 @@ impl State {
         eras.push(Era { sn: e.sn, digest: e.digest(), key: e.key().clone(), from_ms: e.ts, until: None, killed: None });
         State { net: self.net, aid: self.aid, name: self.name.clone(), sub: self.sub.clone(), sn: e.sn, digest: e.digest(),
                 key: e.key().clone(), next: *e.next(), witnesses: e.witnesses().clone(), status: Status::Live, eras,
-                pending_recovery: None }
+                void: vec![], pending_recovery: None }
     }
 }
 
@@ -871,7 +875,7 @@ impl Log {
                             next: *icp.next(), witnesses: icp.witnesses().clone(), status: Status::Live,
                             eras: vec![Era { sn: 0, digest: *aid, key: icp.key().clone(), from_ms: icp.ts, until: None,
                                              killed: None }],
-                            pending_recovery: None };
+                            void: vec![], pending_recovery: None };
         loop {
             let (revealed, rots, recs) = self.candidates(&s);
             let vouched: Vec<&Event> = recs.iter().copied().filter(|e| self.vouched(&s, e)).collect();
@@ -941,6 +945,20 @@ impl Log {
             match chosen {
                 Some(e) => s = s.after(e),
                 None => break,
+            }
+        }
+        // Void keys: of every event that is neither one the state stands on nor waiting to follow it (see `State::void`).
+        let open = s.status == Status::Live || s.witnesses.nodes.is_empty();
+        let standing: BTreeSet<PublicKey> = s.eras.iter().filter(|e| open || e.digest != s.digest).map(|e| e.key.id()).collect();
+        let mut waiting = BTreeSet::from([s.digest]);
+        let mut events: Vec<(&Digest, &Event)> = self.events.iter().map(|(d, copies)| (d, &copies[0]))
+            .filter(|(_, e)| e.aid == s.aid && e.net == s.net).collect();
+        events.sort_by_key(|(_, e)| e.sn);
+        for (d, e) in events {
+            if open && waiting.contains(&e.prev) {
+                waiting.insert(*d);
+            } else if !standing.contains(&e.key().id()) && self.signed(d, ROLE_KEY, e.key()) {
+                s.void.push(e.key().clone());
             }
         }
         // Kills: a grow-only set, each against the key of the event it names.

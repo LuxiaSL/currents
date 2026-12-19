@@ -9,6 +9,7 @@ ISLANDMAIL_DIR, no node) holding alice's rotation keys.
   alice's client moves to the new key. Mail she then sends reaches bob at b, also once a's owner has revoked the old key.
 - Offline-file flow: the rotation key file at hand (--rotation-key), the following one written to --next-out.
 - A kill ends the key at once; a --compromised rotation brings her back.
+- The spent rotation key signs a second rotation: her key signs nothing, and her next rotation settles it.
 - Recovery: the witnesses' operators vouch (identity vouch); a node that is no witness refuses; it is pending 72 h.
 - Refusals: a rotation key file in the identities folder; a node behind the identity's log (rollback).
 
@@ -193,10 +194,49 @@ def main():
         check("the killed key no longer signs in, and the client says why", rc != 0 and "its key was killed" in err, err[-300:])
         ok, _ = wait_for(lambda: (state("b") or {}).get("signing", "x") is None, timeout=30)
         check("b has the kill", ok)
+        with open(next3) as f:
+            copied = json.load(f)["seed"]  # what someone has who copied this rotation key before it was spent
+        before_it = state("a")["head"]
         rc, out, err = cl("a", "identity", "rotate", "--rotation-key", next3, "--next-out", os.path.join(offhost, "n4.json"),
                           "--compromised", "--wait", "60")
         check("a compromised rotation brings alice back", rc == 0 and "rotated to" in out and "still counts" not in out, out + err)
         check("alice signs in again with the newest key", cl("a", "whoami")[0] == 0)
+
+        # The spent key signs a second rotation: the log is frozen. Alice's has the witnesses' receipts, so her next
+        # rotation settles it, and the other branch cannot go on.
+        def tool(**request):
+            return json.loads(subprocess.run([a.bin, "kel"], input=json.dumps(request), capture_output=True, text=True, check=True).stdout)
+
+        def other_branch(what, head, rotation_seed, taken):
+            # A rotation after HEAD, sent to b: the event, its key and the seed that signs the next one.
+            seed, following = os.urandom(32).hex(), os.urandom(32).hex()
+            event = tool(op="rotate", head=head, seed=seed, suite="hyb65", reveal=tool(op="key", seed=rotation_seed)["key"],
+                         next=tool(op="key", seed=following)["commitment"], witnesses=[net.pub["b"], net.pub["c"]])["event"]
+            event = tool(op="sign-rotation", event=event, seed=rotation_seed)["event"]
+            code, body = req("POST", net.api["b"], "/api/kel", body={"objects": [event]})
+            check(what, code == 200 and (body["results"] == ["new"]) == taken, body)
+            return event, tool(op="key", seed=seed, suite="hyb65")["id"], following
+        ok, _ = wait_for(lambda: all((state(h) or {}).get("signing_id") == ident()["id"] for h in hosts), timeout=30)
+        check("every node follows that rotation", ok)
+        fork, other1, following = other_branch("b takes a second rotation by the spent key", before_it, copied, True)
+        ok, _ = wait_for(lambda: all((state(h) or {}).get("status") == "frozen" for h in hosts), timeout=30)
+        check("a second rotation by the spent key freezes the log everywhere", ok)
+        rc, out, err = cl("a", "whoami")
+        check("alice's key signs nothing now, and the client says why", rc != 0 and "it is frozen" in err, out + err)
+        _, other2, _ = other_branch("b takes nothing that follows it", fork, following, False)
+        rc, out, err = cl("a", "identity", "rotate", "--rotation-key", os.path.join(offhost, "n4.json"),
+                          "--next-out", os.path.join(offhost, "n4b.json"), "--wait", "60")
+        check("alice's next rotation settles it", rc == 0 and "rotated to" in out, out + err)
+        rc, out, err = cl("a", "whoami")
+        check("alice signs in with it", rc == 0, out + err)
+        rc, out, err = cl("a", "send", "--to", "bob", "past the fork")
+        check("alice writes", rc == 0, err[-300:])
+        check("and bob reads it at b", wait_for(lambda: bob_reads("past the fork"), timeout=40, every=0.5)[0])
+
+        def alices(h):
+            return [x["key"] for x in req("GET", net.api[h], "/api/agents", token=net.token(h))[1].get("agents", []) if x["name"] == "alice"]
+        ok, _ = wait_for(lambda: all(alices(h) == [ident()["id"]] for h in ("b", "c")), timeout=30)
+        check("b and c know alice by that key only", ok and not {other1, other2} & set(alices("b") + alices("c")), [alices(h) for h in ("b", "c")])
 
         time.sleep(12)  # past alice's readers baseline (taken after the first trust sync; what precedes it is not news)
         # Recovery: alice lost both keys. Her new key, vouched by b's and c's operators, takes effect in 72 hours.

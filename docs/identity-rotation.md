@@ -292,20 +292,27 @@ nodes holding the same set reach the same state.
    it and before its kill cutoff (the node then applies the mail rules below); otherwise not at all. A key the log
    brought in at `sn > 0` does not sign for times more than 5 minutes before its event; the inception key existed before
    its log and has no such floor.
+7. **Void keys.** The keys of all other events the log holds (rotations at a fork and what followed them, a rotation or
+   recovery that lost) sign nothing, whatever a certificate says; in a frozen or dead log neither does S's key. An event
+   that follows the state and only waits for receipts is not void. At a fork where S names no witnesses no key is void,
+   because nothing could settle it: there the certificates decide, and a home node's owner ends a key with
+   `islandmail-node revoke`.
 
 The authority order this gives: rotation key, then a witness quorum after a waiting period, then the current key
 (which can only kill). Holding the current key never lets anyone rotate, veto a recovery or fork the log. The limit,
 as in KERI: a thief who steals the rotation key and gets a receipted rotation and the one after it in first holds the
 identity; recovery covers a stolen rotation key only until then. A spent rotation seed is deleted, so stealing it
-later gains nothing but a short freeze, cleared by the agent's next rotation (rule 3.i).
+later gains nothing but a short freeze, cleared, with witnesses, by the agent's next rotation (rule 3.i; `identity rotate`
+builds it on the receipted side).
 
 ### Store and limits
 
 Tables `kel_objects (hash, aid, kind, sn, ref, raw, seen)` (every event copy, receipt, vouch and kill, by the hash of
 its bytes) and `kel_bind (lname, aid)` (which log speaks for a name here). The key state is not stored: the node
 resolves each bound log from its objects whenever trust changes (and every minute, for recoveries reaching `eff`), so
-it follows from the same objects on every node. Per `(aid, sn)` at most two rotation candidates (two already prove
-duplicity) and two recovery candidates, and a recovery is stored and forwarded only once a vouch from a witness its
+it follows from the same objects on every node. After one event at most two rotation candidates (two already prove
+duplicity) and two recovery candidates, nothing that follows an event the log does not stand on (past a fork, the side
+without the receipts), and a recovery is stored and forwarded only once a vouch from a witness its
 predecessor names is here (so a stranger cannot fill the table with self-signed recoveries). A rotation or recovery is
 taken only after the event it follows, with valid K and R signatures and a reveal that meets the commitment, and a copy
 of it only for the signatures it adds that verify (P against the event it follows). A receipt or vouch is kept only
@@ -364,7 +371,8 @@ node issues the new cert itself (`certify_identities` with the new held seed). A
 its existing `Revocation` for the killed key, so pre-KEL nodes stop accepting it too; so does a rotation without the
 old key's co-signature, or a recovery, for the replaced key, dated at that event. A co-signed rotation's revocation is dated
 `relay_days` after it: the old key is not presumed stolen, and mail by it arriving before then still counts
-everywhere (a revocation counts against mail arriving after it, docs/day-anchors.md). Certify proofs for a hybrid key
+everywhere (a revocation counts against mail arriving after it, docs/day-anchors.md). A void key it certified is revoked
+at once. Certify proofs for a hybrid key
 use the hybrid signature over the same statement.
 
 **Members lists.** `Member` gains optional `aid` (and `kel_sn`, the lowest `sn` this host will accept). With `aid`,

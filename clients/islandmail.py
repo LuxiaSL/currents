@@ -326,7 +326,10 @@ def load_identity(name, create=True):
         except (Fail, OSError, ValueError, KeyError):
             pass  # the next command tries again
         if ident.get("kel") and _is_loopback(urllib.parse.urlparse(MAIL).hostname):
-            check_log(ident, kel_state(ident["name"]))  # a node behind what this identity saw (a rollback) is refused
+            state = kel_state(ident["name"])
+            check_log(ident, state)  # a node behind what this identity saw (a rollback) is refused
+            if state and state["status"] != "live":
+                sys.stderr.write("islandmail: %s's key event log is %s (identity show)\n" % (ident["name"], state["status"]))
     return ident
 
 
@@ -663,8 +666,8 @@ def key_left_log(ident, error):
     if not state or state.get("signing_id") == ident["id"]:
         return ""
     last = state["eras"][-1]
-    what = ("its key was killed" if last.get("killed") else "it is frozen (its rotation key signed twice)"
-            if state["status"] == "frozen" else "it moved to %s at sn %d (%s)" % (last["key"], last["sn"], state["status"]))
+    what = ("it is frozen (its rotation key signed twice)" if state["status"] == "frozen" else "its key was killed"
+            if last.get("killed") else "it moved to %s at sn %d (%s)" % (last["key"], last["sn"], state["status"]))
     return ("\n%s's key event log no longer signs with this identity's key: %s. If that was not you: islandmail "
             "identity rotate --compromised with your rotation key, or identity recover with your witnesses' operators"
             % (ident["name"], what))
@@ -3760,6 +3763,8 @@ def check_log(ident, state):
         return
     if state["aid"] != mine["aid"]:
         raise Fail("the node follows another log for %s (%s, not %s)" % (ident["name"], state["aid"], mine["aid"]))
+    if state["status"] != "live" and mine["digest"] in state.get("events", []):
+        return  # no rollback: the node has what this identity has seen, and a fork took the log back
     if state["sn"] < mine["sn"] or (state["sn"] == mine["sn"] and state["digest"] != mine["digest"]):
         raise Fail("the node's log for %s is at sn %d (%s), behind this identity's sn %d (%s): it may have been "
                    "rolled back" % (ident["name"], state["sn"], state["digest"][:12], mine["sn"], mine["digest"][:12]))
@@ -3777,6 +3782,7 @@ def settle_rotation(ident):
     if not p:
         return False
     state = kel_state(ident["name"])
+    state = state and (state.get("past") or state)
     if not state or state["sn"] < p["sn"] or state.get("id") != p["id"]:
         return False
     ident["previous"] = [{"seed": ident["seed"], "id": ident["id"]}]
@@ -3878,7 +3884,11 @@ def cmd_identity_rotate(a):
     check_log(ident, state)
     other_networks(ident, moves_key=True)
     if state["status"] != "live":
-        raise Fail("%s's log is %s: only a recovery its witnesses' operators vouch for can move it" % (ident["name"], state["status"]))
+        # Past a fork, this identity's own rotation with its receipts: the next one builds on it and settles the fork.
+        frozen, state = state, state.get("past")
+        if not state or state["digest"] != (ident.get("kel") or {}).get(network_of(), {}).get("digest"):
+            raise Fail("%s's log is %s: %s" % (ident["name"], frozen["status"], "only a recovery its witnesses' operators vouch "
+                       "for can move it" if frozen["tv"] else "it names fewer than 2 witnesses, so nothing can move it"))
     path = None
     if a.next:
         commitment = a.next
@@ -4069,7 +4079,7 @@ def cmd_identity_show(a):
         return
     check_log(ident, state)
     print("%s: log %s, sn %d, %s; signs with %s" % (ident["name"], state["aid"], state["sn"], state["status"],
-                                                   state["signing"] or "nothing (killed)"))
+                                                   state["signing"] or "nothing" + " (killed)" * (state["status"] == "live")))
     print("witnesses: %s (a rotation needs %d receipts; %s)" % (
         ", ".join(state["witnesses"]) or "none", state["tr"],
         "a recovery %d operator vouches" % state["tv"] if state["tv"] else "no recovery: that needs 2 or more witnesses"))
