@@ -19,11 +19,13 @@ use tokio::task::{block_in_place, JoinSet};
 use crate::api::{bearer, blocking, AppState};
 use crate::live;
 use crate::node::{ApiError, Caller, Node};
-use crate::store::{Query, Row};
+use crate::store::{in_lane, Lane, Query, Row};
 
 /// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
 /// to `get` the message for all of it (`format_message`).
 const PUSH_TEXT: usize = 4_000;
+/// New rows a connection takes in one step (`Conn::on_rows`).
+const MAX_ROWS_AT_ONCE: usize = 1_000;
 pub const EXPIRED: &str = "session expired or membership changed";
 const MAX_WS_FRAME: usize = 1_000_000;
 const MAX_RPCS_PER_FRAME: usize = 20;
@@ -320,13 +322,25 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
         tokio::select! {
             m = frames.recv() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Some((m, _taken)) => block_in_place(|| c.message(&m)),
+                // The host's calls (tools, answers to pushes) are requests: the store serves them before background work.
+                Some((m, _taken)) => block_in_place(|| in_lane(Lane::Request, || c.message(&m))),
                 None => break,
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Ok(id) => block_in_place(|| c.on_row(Some(id))),
-                Err(broadcast::error::RecvError::Lagged(_)) => block_in_place(|| c.on_row(None)),
+                Ok(id) => {
+                    // Rows stored together (a sync, gossip catching up): one look at them all and one flush, not one each.
+                    let mut ids = vec![Some(id)];
+                    while ids.len() < MAX_ROWS_AT_ONCE {
+                        match events.try_recv() {
+                            Ok(id) => ids.push(Some(id)),
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => ids.push(None),
+                            Err(_) => break,
+                        }
+                    }
+                    block_in_place(|| c.on_rows(&ids))
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => block_in_place(|| c.on_rows(&[None])),
                 Err(_) => break,
             },
             _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, EXPIRED) },
@@ -835,13 +849,21 @@ impl Conn {
         }
     }
 
-    /// A new row (None: some were missed, the receiver lagged). Most rows (receipts, mail in a room the agent has
+    /// New rows (None: some were missed, the receiver lagged). Most rows (receipts, mail in a room the agent has
     /// as a channel, from a sender already in it, mail it cannot read) change no channel: the room list, a read of
-    /// every row the agent can see, is not read again for them.
+    /// every row the agent can see, is not read again for them. It is read once for all the rows that do.
+    #[cfg(test)]
     fn on_row(&mut self, id: Option<i64>) {
-        match id.and_then(|id| self.node.store.row_by_id(id).ok().flatten()) {
-            Some(r) if !self.changes_channels(&r) => {}
-            _ => self.rescan_soon(),
+        self.on_rows(&[id])
+    }
+
+    fn on_rows(&mut self, ids: &[Option<i64>]) {
+        let rescan = ids.iter().any(|id| match id.and_then(|id| self.node.store.row_by_id(id).ok().flatten()) {
+            Some(r) => self.changes_channels(&r),
+            None => true,
+        });
+        if rescan {
+            self.rescan_soon();
         }
         self.flush_backlog();
     }
@@ -970,8 +992,8 @@ impl Conn {
             return;
         }
         // A room-list read is owed: a row in a room it would add (and open) must not be passed over as one in no
-        // open room, so the backlog waits for that read.
-        if self.rescan_due && self.registered && self.channels_allowed() { return; }
+        // open room. Rows that are delivered go out now, in order; the cursor stops at the first one it would pass.
+        let owed = self.rescan_due && self.registered && self.channels_allowed();
         let pushing = self.host.takes_pushes();
         let incoming = self.registered && self.channels_allowed();
         if !pushing && !incoming { return; }
@@ -984,20 +1006,40 @@ impl Conn {
                 Ok(x) => x,
                 Err(_) => return self.close(1011, "cannot read delivery cursor"),
             };
+            // The cursor passes the rows that are not pushed in one write, before a push or the next page.
+            let mut passed = None;
             for row in &rows {
                 let own = row.sender_sub == self.who.sub;
                 let (addressed, mention, dm, reply) = self.address(row);
-                if !own && incoming && row.room().is_some_and(|t| self.open.contains(t)) {
+                let deliver = !own && incoming && row.room().is_some_and(|t| self.open.contains(t));
+                let tell = !own && pushing && (addressed || mention || dm || reply);
+                if (deliver || tell) && !self.pass(passed) {
+                    return;
+                }
+                if deliver {
                     return self.push_incoming(row);
                 }
-                if !own && pushing && (addressed || mention || dm || reply) {
+                if tell {
                     return self.push(row);
                 }
-                if self.node.store.advance_cursor(&self.who.key, row.id).is_err() {
-                    return self.close(1011, "cannot save delivery cursor");
+                if owed && !own {
+                    self.pass(passed);
+                    return;
                 }
+                passed = Some(row.id);
             }
-            if !more { return; }
+            if !self.pass(passed) || !more { return; }
+        }
+    }
+
+    /// Moves the delivery cursor past PASSED; false when that could not be saved (the connection ends).
+    fn pass(&mut self, passed: Option<i64>) -> bool {
+        match passed.map(|id| self.node.store.advance_cursor(&self.who.key, id)) {
+            Some(Err(_)) => {
+                self.close(1011, "cannot save delivery cursor");
+                false
+            }
+            _ => true,
         }
     }
 

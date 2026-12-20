@@ -219,7 +219,10 @@ const STORE_VERSION: i64 = islandmail_core::versions::STORE;
 const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b WHERE m.blobs != '[]'";
 
 /// Read-only connections (`Store::read`).
-pub(crate) const READERS: usize = 4;
+pub(crate) const READERS: usize = 8;
+/// Of them, the most that background work (`Lane::Background`: pushes, sync, receipts, alarms) holds at once. The rest
+/// are for requests, so an agent's read or send never waits for a queue of pushes and syncs to read first.
+pub(crate) const BACKGROUND_READERS: usize = 5;
 /// The WAL's size from which a write empties it first (`empty_wal`). SQLite's own checkpoints wait for no read, so busy
 /// readers would let it grow without end.
 const WAL_MAX: u64 = 64 << 20;
@@ -229,8 +232,8 @@ const WAL_STEP: u64 = 1 << 20;
 const PRUNE_ROWS: usize = 200;
 const PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// Default MiB of decrypted store pages kept in memory (config "cache_mb").
-pub const CACHE_MB: u64 = 64;
+/// Default MiB of decrypted store pages kept in memory (config "cache_mb"), shared among the connections.
+pub const CACHE_MB: u64 = 128;
 
 /// What a reader sees of a row it may read; `text` is None only for rows this node cannot decrypt (never shown).
 #[derive(Clone, Debug)]
@@ -386,17 +389,65 @@ pub struct Query {
     pub q: Option<String>,
 }
 
-/// The connections to read with. When all are busy, the next that comes free goes to whoever has waited longest.
+/// Whom a read is for (`Store::read`): an agent waiting for an answer (an API request, an MCPL tool call), or work in
+/// the background (pushes, sync, receipts, alarms), which every thread does unless `in_lane` says otherwise. A request
+/// gets the next connection that comes free before any background read, and background reads hold at most
+/// BACKGROUND_READERS of them at once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lane {
+    Request,
+    Background,
+}
+
+thread_local! {
+    static LANE: std::cell::Cell<Lane> = const { std::cell::Cell::new(Lane::Background) };
+    /// Reading connections this thread holds. A read inside another one is never held back for background's share:
+    /// it could be waiting for itself.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// F with this thread's reads in LANE, and the lane it had before after.
+pub fn in_lane<T>(lane: Lane, f: impl FnOnce() -> T) -> T {
+    struct Back(Lane);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LANE.with(|l| l.set(self.0));
+        }
+    }
+    let _back = Back(LANE.with(|l| l.replace(lane)));
+    f()
+}
+
+/// The connections to read with. When all are busy, the next that comes free goes to the request that has waited
+/// longest, else to the background read that has, while background reads hold fewer than BACKGROUND_READERS.
 #[derive(Default)]
 struct Readers {
     free: Vec<Connection>,
-    waiting: VecDeque<mpsc::SyncSender<Connection>>,
+    requests: VecDeque<mpsc::SyncSender<Connection>>,
+    background: VecDeque<mpsc::SyncSender<Connection>>,
+    /// Connections that background reads hold now.
+    in_background: usize,
+}
+
+impl Readers {
+    fn hand_on(&mut self, db: Connection) {
+        let next = match self.requests.pop_front() {
+            Some(next) => next,
+            None if self.in_background < BACKGROUND_READERS && !self.background.is_empty() => {
+                self.in_background += 1;
+                self.background.pop_front().expect("not empty")
+            }
+            None => return self.free.push(db),
+        };
+        next.send(db).expect("it waits until it is given one");
+    }
 }
 
 /// One of them, in use until this is dropped.
 pub(crate) struct Reader<'a> {
     db: Option<Connection>,
     readers: &'a Mutex<Readers>,
+    background: bool,
 }
 
 impl std::ops::Deref for Reader<'_> {
@@ -409,11 +460,12 @@ impl std::ops::Deref for Reader<'_> {
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         let Some(db) = self.db.take() else { return };
+        HELD.with(|h| h.set(h.get().saturating_sub(1)));
         let mut readers = self.readers.lock().unwrap();
-        match readers.waiting.pop_front() {
-            Some(next) => next.send(db).expect("it waits until it is given one"),
-            None => readers.free.push(db),
+        if self.background {
+            readers.in_background -= 1;
         }
+        readers.hand_on(db);
     }
 }
 
@@ -855,17 +907,26 @@ impl Store {
         Ok(())
     }
 
-    /// A connection to read with (`Readers`).
+    /// A connection to read with (`Readers`), in this thread's lane (`Lane`).
     pub(crate) fn read(&self) -> Reader<'_> {
         off_the_workers();
+        let background = LANE.with(|l| l.get()) == Lane::Background && HELD.with(|h| h.get()) == 0;
         let mut readers = self.readers.lock().unwrap();
-        let db = readers.free.pop().unwrap_or_else(|| {
-            let (give, given) = mpsc::sync_channel(1);
-            readers.waiting.push_back(give);
-            drop(readers);
-            given.recv().expect("a reader is handed on, never lost")
-        });
-        Reader { db: Some(db), readers: &self.readers }
+        let free = if background && readers.in_background >= BACKGROUND_READERS { None } else { readers.free.pop() };
+        let db = match free {
+            Some(db) => {
+                readers.in_background += background as usize;
+                db
+            }
+            None => {
+                let (give, given) = mpsc::sync_channel(1);
+                if background { readers.background.push_back(give) } else { readers.requests.push_back(give) }
+                drop(readers);
+                given.recv().expect("a reader is handed on, never lost")
+            }
+        };
+        HELD.with(|h| h.set(h.get() + 1));
+        Reader { db: Some(db), readers: &self.readers, background }
     }
 
     /// The connection for what a refresh reads. No search takes it.
@@ -1179,6 +1240,14 @@ impl Store {
     }
 
     fn query_unscreened(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool, i64)> {
+        self.query_rows(q, viewer, text_cap, true)
+    }
+
+    /// `query_unscreened`. BY_KEYS: an agent's rows (no thread, not to_me) found through `row_keys`, as they are unless a
+    /// test compares that with a read of every row.
+    fn query_rows(&self, q: &Query, viewer: &Caller, text_cap: i64, by_keys: bool) -> Result<(Vec<Row>, bool, i64)> {
+        // Only a row sealed or granted to one of the viewer's keys can be visible to it (`visible_sql`, `row_keys`).
+        let keys = (by_keys && !viewer.is_node_view() && !q.to_me && q.thread.is_none()).then(|| self.viewer_keys(viewer));
         let db = self.read();
         // The rows there are now: the query reads up to this id, so `upto` is exact even as rows arrive meanwhile.
         let newest: i64 = db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
@@ -1189,16 +1258,29 @@ impl Store {
         let mut args = vec![Value::Integer(text_cap)];
         let name = Value::Text(format!(",{},", norm(&viewer.name)));
         let (mut from, mut order) = ("messages", "id");
+        let upto = q.before.map_or(newest, |b| newest.min(b.saturating_sub(1)));
         if q.to_me {
             // Addressed to the viewer, or mentioning it (a room post addresses no one).
             from = "(SELECT id AS mine FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? AND sender_sub != ?
                      AND (addressed_to(recipient, ?) OR instr(mentions, ?) > 0)) CROSS JOIN messages ON id = mine";
             order = "mine";
-            let upto = q.before.map_or(newest, |b| newest.min(b.saturating_sub(1)));
             args.extend([Value::Integer(q.after.unwrap_or(0)), Value::Integer(upto), Value::Text(viewer.sub.clone()),
                          Value::Text(viewer.name.clone()), name.clone()]);
         }
+        // Most agents see a small part of the rows: theirs come from `row_keys` in id order, not from every row read
+        // newest first (or after a cursor) until enough are visible. One key: that table's index, read as far as needed.
+        let after = q.after.unwrap_or(i64::MIN);
+        if let Some([key]) = keys.as_deref() {
+            from = "(SELECT id AS mine FROM row_keys WHERE key = ? AND id > ? AND id <= ?) CROSS JOIN messages ON id = mine";
+            order = "mine";
+            args.extend([Value::Text(key.clone()), Value::Integer(after), Value::Integer(upto)]);
+        }
         args.extend([name, Value::Text(viewer.key.clone()), Value::Text(viewer.key.clone())]);
+        // Several keys (a key event log's earlier ones): their rows, each once.
+        if let Some(keys) = keys.filter(|k| k.len() > 1) {
+            wh.push("id IN (SELECT id FROM row_keys WHERE key IN (SELECT value FROM json_each(?)) AND id > ? AND id <= ?)".into());
+            args.extend([Value::Text(serde_json::to_string(&keys)?), Value::Integer(after), Value::Integer(upto)]);
+        }
         if let Some(a) = q.after {
             wh.push("id > ?".into());
             args.push(Value::Integer(a));
@@ -1785,6 +1867,11 @@ impl Store {
     }
 
     pub fn cursor(&self, sub: &str) -> Result<i64> {
+        // Nearly always there: read it, rather than wait for the connection that writes.
+        let got = self.read().query_row("SELECT last_id FROM cursors WHERE sub = ?", [sub], |r| r.get(0)).optional()?;
+        if let Some(last) = got {
+            return Ok(last);
+        }
         let db = self.conn();
         db.execute("INSERT OR IGNORE INTO cursors (sub, last_id) SELECT ?, COALESCE(MAX(id), 0) FROM messages", [sub])?;
         Ok(db.query_row("SELECT last_id FROM cursors WHERE sub = ?", [sub], |r| r.get(0))?)
@@ -2032,6 +2119,14 @@ impl Store {
     }
 
     /// The viewer's key and the keys its key event log replaced (`reads_as`), as JSON.
+    /// The keys whose rows `viewer` reads (`reads_as`): its own and those its key event log replaced.
+    fn viewer_keys(&self, viewer: &Caller) -> Vec<String> {
+        let aliases = self.aliases.read().unwrap();
+        let mut keys: Vec<String> = aliases.get(&viewer.key).into_iter().flatten().filter(|k| **k != viewer.key).cloned().collect();
+        keys.push(viewer.key.clone());
+        keys
+    }
+
     fn keys_of(&self, viewer: &Caller) -> Result<String> {
         let aliases = self.aliases.read().unwrap();
         Ok(serde_json::to_string(&aliases.get(&viewer.key).into_iter().flatten().chain([&viewer.key]).collect::<Vec<_>>())?)
@@ -3147,6 +3242,52 @@ mod tests {
         Ok(())
     }
 
+    /// Background reads hold at most their share of the connections, even with others free; a request takes those at
+    /// once, and the next connection that comes free goes to a waiting request before a background read that waited
+    /// longer.
+    #[test]
+    fn requests_go_before_background_reads() -> Result<()> {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        use std::time::Duration;
+        let s = derived_store()?;
+        let (soon, never) = (Duration::from_secs(20), Duration::from_millis(300));
+        std::thread::scope(|threads| {
+            // A thread that reads in LANE: it says when it has a connection, and keeps it until told or dropped.
+            let hold = |lane: Lane| -> (Receiver<()>, Sender<()>) {
+                let ((has, got), (go, let_go)) = (channel(), channel::<()>());
+                let s = &s;
+                threads.spawn(move || in_lane(lane, || {
+                    let _db = s.read();
+                    has.send(()).unwrap();
+                    let _ = let_go.recv();
+                }));
+                (got, go)
+            };
+            let background: Vec<_> = (0..BACKGROUND_READERS).map(|_| hold(Lane::Background)).collect();
+            for (got, _) in &background {
+                got.recv_timeout(soon).expect("background reads take their share");
+            }
+            let (late_background, release_it) = hold(Lane::Background);
+            assert!(late_background.recv_timeout(never).is_err(), "no more than their share, though connections are free");
+            let requests: Vec<_> = (BACKGROUND_READERS..READERS).map(|_| hold(Lane::Request)).collect();
+            for (got, _) in &requests {
+                got.recv_timeout(soon).expect("requests take the rest at once");
+            }
+            let (late_request, release_request) = hold(Lane::Request);
+            assert!(late_request.recv_timeout(never).is_err(), "every connection is taken");
+            background[0].1.send(()).unwrap();
+            late_request.recv_timeout(soon).expect("the request waiting goes first");
+            assert!(late_background.recv_timeout(never).is_err(), "the background read that waited longer waits on");
+            release_request.send(()).unwrap();
+            late_background.recv_timeout(soon).expect("then the background read");
+            release_it.send(()).unwrap();
+            for (_, go) in background.iter().skip(1).chain(&requests) {
+                go.send(()).unwrap();
+            }
+        });
+        Ok(())
+    }
+
     /// Three long reads and a short one: whoever waits gets the connection of the short one, whichever of the four it is.
     #[test]
     fn a_waiting_read_takes_the_first_connection_that_comes_free() -> Result<()> {
@@ -3793,6 +3934,30 @@ mod tests {
             assert_eq!(new, old, "room list of {}", v.name);
             let threads = |scan| s.thread_rows_unscreened(v, 500, scan);
             assert_eq!(threads(v.is_node_view())?, threads(true)?, "thread list of {}", v.name);
+            assert_lists_match(s, v)?;
+        }
+        Ok(())
+    }
+
+    /// A list of an agent's rows found through `row_keys` is the one a read of every row gives: the same rows in the
+    /// same order, `more` and `upto`, for every kind of list.
+    fn assert_lists_match(s: &Store, v: &Caller) -> Result<()> {
+        let newest = s.last_id()?;
+        let mut lists = vec![Query::default()];
+        for n in 0..=newest + 1 {
+            lists.extend([Query { after: Some(n), ..Default::default() }, Query { before: Some(n), ..Default::default() },
+                          Query { latest: Some(n), ..Default::default() }, Query { limit: Some(n), ..Default::default() },
+                          Query { after: Some(n), limit: Some(1), ..Default::default() },
+                          Query { before: Some(n + 1), latest: Some(2), ..Default::default() },
+                          Query { after: Some(n / 2), before: Some(n + 2), limit: Some(2), ..Default::default() }]);
+        }
+        for who in ["a.alice", "a.b", "a.dora", "x"] {
+            lists.extend([Query { from: Some(who.into()), ..Default::default() }, Query { to: Some(who.into()), ..Default::default() }]);
+        }
+        lists.extend(["o", "TO", "zz"].map(|t| Query { q: Some(t.into()), latest: Some(3), ..Default::default() }));
+        let shown = |(rows, more, upto): (Vec<Row>, bool, i64)| (rows.iter().map(|r| (r.id, r.text.clone())).collect::<Vec<_>>(), more, upto);
+        for q in lists {
+            assert_eq!(shown(s.query_rows(&q, v, 100, true)?), shown(s.query_rows(&q, v, 100, false)?), "{} {q:?}", v.name);
         }
         Ok(())
     }
