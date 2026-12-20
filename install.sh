@@ -54,17 +54,14 @@ if [ -n "$FROM" ]; then
     for f in "${FILES[@]}"; do cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; done
     say "Installing islandmail ($plat) from $FROM"
 else
-    if [ -z "$TAG" ]; then   # the latest release's tag: where its page redirects (asked with HEAD, then GET: some proxies refuse HEAD)
+    if [ -z "$TAG" ]; then   # the latest release's tag: where its page redirects
         latest="https://github.com/$REPO/releases/latest"
         TAG=$("${CURL[@]}" -I --max-time 20 -o /dev/null -w '%{url_effective}' "$latest" || true)
-        case "${TAG##*/}" in v[0-9]*) ;; *) TAG=$("${CURL[@]}" --max-time 30 -o /dev/null -w '%{url_effective}' "$latest" || true) ;; esac
         TAG=${TAG##*/}
+        case "$TAG" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later, or give its version with --tag" ;; esac
     fi
-    case "$TAG" in
-        v[0-9]*) base="https://github.com/$REPO/releases/download/$TAG" ;;
-        *) TAG=latest; base="https://github.com/$REPO/releases/latest/download" ;;   # no tag found: each file through the latest release's own redirect
-    esac
     say "Installing islandmail $TAG ($plat)"
+    base="https://github.com/$REPO/releases/download/$TAG"
     dl=()
     for f in "${FILES[@]}"; do dl+=(-o "$tmp/$f" "$base/$f"); done
     "${CURL[@]}" --max-time 300 "${dl[@]}" || die "download from $base failed"

@@ -12,9 +12,7 @@
 
 Several identities on one machine: --as NAME. Keys live in ~/.islandmail (ISLANDMAIL_DIR), readable only by you.
 Node: ISLANDMAIL_URL (default http://127.0.0.1:8787); the first key seen at that URL is kept in nodes.json and checked
-on every later use. A command finds this computer's node (~/.islandmail/node/config.json) not running: it starts it,
-and waits for it to sync with the other nodes (ISLANDMAIL_NO_START=1: it only says how). send, reply, dm and room
-send return once another node has the message (--no-wait: once yours has it); read syncs first.
+on every later use.
 """
 import argparse
 import base64
@@ -51,11 +49,6 @@ STREAM_TTL = 3600
 MAX_TTL = 86400
 MAX_FILE = 100 * 1024 * 1024  # the nodes' attachment limit
 MAX_EVENT_LINE = 1024 * 1024
-# Seconds: a node this client started gets this long to sync with another node first; a read syncs for at most
-# PULL_WAIT; a message must reach another node within DELIVERY_WAIT, or the command fails.
-FIRST_SYNC_WAIT = 90
-PULL_WAIT = 15
-DELIVERY_WAIT = 120
 
 try:
     from cryptography.hazmat.primitives import serialization
@@ -464,9 +457,7 @@ def http_error(e):
             msg = json.loads(e.read(8192)).get("error") or e.reason
         except (ValueError, AttributeError, HTTPException):
             msg = e.reason
-    f = Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, msg))
-    f.code = e.code
-    return f
+    return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, msg))
 
 
 def http(method, url, body=None, headers=None, raw=False, timeout=60):
@@ -647,15 +638,7 @@ def token_for(ident, ttl=REQUEST_TTL):
     return agent_token(ident, node_key(), ttl, bound_network(node_info()))
 
 
-# Set by main: before its first request, the command syncs with the other nodes for this many seconds (0: not at all).
-_SYNC_FIRST = [0, False]
-
-
 def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
-    if _SYNC_FIRST[0]:
-        wait, started = _SYNC_FIRST
-        _SYNC_FIRST[:] = [0, False]
-        sync_first(ident, wait, started)
     for attempt in (0, 1):
         h = {"Authorization": "Bearer " + token_for(ident), **(headers or {})}
         try:
@@ -666,44 +649,7 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
             except Fail as e2:
                 e, again = e2, False
             if not again:
-                f = Fail("%s%s" % (e, key_left_log(ident, e)))
-                f.code = getattr(e, "code", None)
-                raise f from None
-
-
-def sync_first(ident, wait, started):
-    # Mail sent to this node while it was away, or that another node has not passed on yet, comes now.
-    try:
-        r = api(ident, "POST", "/api/sync?wait=%d" % wait, timeout=wait + 30)
-    except Fail as e:
-        if getattr(e, "code", None) == 404:  # a node from before v0.4.4
-            return
-        raise
-    if started and r.get("peers") and not r.get("synced"):
-        sys.stderr.write("islandmail: no other node answered within %d s; going on with what your node has\n" % wait)
-
-
-def delivered(ident, m):
-    # Returns once another node holds message M, so it no longer depends on this node running; Fail after DELIVERY_WAIT s.
-    end = time.monotonic() + DELIVERY_WAIT
-    while True:
-        wait = max(1, min(60, int(end - time.monotonic())))
-        try:
-            r = api(ident, "GET", "/api/delivered?" + urllib.parse.urlencode({"id": m.get("env") or m["id"], "wait": wait}),
-                    timeout=wait + 40)
-        except Fail as e:
-            if getattr(e, "code", None) == 404 and "no message" not in str(e):  # a node from before v0.4.4
-                return
-            raise
-        if r.get("nodes"):
-            print("reached %s" % name_list(["node " + n for n in r["nodes"]]), flush=True)
-            return
-        if not r.get("peers"):
-            return  # this node is the only one
-        if time.monotonic() >= end:
-            why = "; ".join((r.get("why") or [])[:3]) or "no answer"
-            raise Fail("%s has not reached another node within %d s (%s). It waits on your node, which sends it once "
-                       "another node can be reached" % (m["id"], DELIVERY_WAIT, why))
+                raise Fail("%s%s" % (e, key_left_log(ident, e))) from None
 
 
 def key_left_log(ident, error):
@@ -875,18 +821,11 @@ def cmd_send(a):
     if a.thread is None and mode == "private" and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*(@[a-z0-9.-]+)?", a.to.strip()) \
             and not a.to.endswith(".") and _addr(a.to) not in ("all", "*"):
         # Private mail to one agent with no thread named is the DM room of the two of you.
-        return confirm(ident, room_post(ident, dm_id(ident["name"], a.to), text, a.file), a)
+        return room_post(ident, dm_id(ident["name"], a.to), text, a.file)
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
     print("sent %s to %s in thread \"%s\"%s" % (m["id"], m["to"], m["thread"], send_note(r.get("reaches"), m["to"])), flush=True)
     sealed_note(r)
-    confirm(ident, m, a)
-
-
-def confirm(ident, m, a):
-    # The message is stored on this node; unless --no-wait, wait until another node has it too.
-    if not getattr(a, "no_wait", True) and MAIL not in _LEGACY_POST:
-        delivered(ident, m)
 
 
 def sealing_time(files):
@@ -1228,65 +1167,6 @@ def node_up():
         return False
 
 
-def find_node_exe(a=None):
-    # The node binary join and start run: --bin, PATH, then where the installers put it.
-    exe = getattr(a, "bin", None) or shutil.which("islandmail-node")
-    name = "islandmail-node.exe" if os.name == "nt" else "islandmail-node"
-    for folder in (os.path.join(os.path.expanduser("~"), ".local", "bin"), os.path.dirname(os.path.abspath(sys.argv[0]))):
-        if not exe and os.path.isfile(os.path.join(folder, name)) and os.access(os.path.join(folder, name), os.X_OK):
-            exe = os.path.join(folder, name)
-    return exe
-
-
-def spawn_node(exe, config):
-    # The node for CONFIG, in its own session (it outlives this command), logging to node.log beside the config.
-    folder = os.path.dirname(config)
-    log = open(os.path.join(folder, "node.log"), "ab")
-    kw = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
-          else {"start_new_session": True})
-    proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **kw)
-    log.close()
-    with open(os.path.join(folder, "node.pid"), "w") as f:
-        f.write("%d\n" % proc.pid)
-    return proc
-
-
-def node_log_error(folder):
-    # The reason the node gave for stopping: the last "Error: " in its log.
-    with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
-        return " ".join(f.read()[-2000:].rpartition("Error: ")[2].split())[-300:]
-
-
-def start_if_down(a):
-    # Before a command that talks to this computer's own node (its config's api_listen is this client's address):
-    # nothing answers there, so start it as join does and leave it running. True if this command started it.
-    if os.environ.get("ISLANDMAIL_NO_START") or not MAIL.startswith("http://"):
-        return False
-    config = os.path.abspath(getattr(a, "config", None) or default_config())
-    try:
-        with open(config, encoding="utf-8") as f:
-            own = json.load(f).get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
-    except (OSError, ValueError, AttributeError):
-        return False
-    exe = "http://" + own == MAIL and not node_up() and find_node_exe(a)
-    if not exe:
-        return False
-    folder = os.path.dirname(config)
-    proc = spawn_node(exe, config)
-    sys.stderr.write("islandmail: your node was not running; started it (pid %d, log %s)\n"
-                     % (proc.pid, os.path.join(folder, "node.log")))
-    sys.stderr.flush()
-    end = time.monotonic() + 30
-    while not node_up():
-        # Another command starting it at the same time holds its port or store: wait for that one instead.
-        if proc.poll() is not None and not re.search(r"binding|already in use", node_log_error(folder)):
-            raise Fail("your node stopped at start: %s (log: %s)" % (node_log_error(folder), os.path.join(folder, "node.log")))
-        if time.monotonic() > end:
-            raise Fail("your node did not answer within 30 s; see %s" % os.path.join(folder, "node.log"))
-        time.sleep(0.2)
-    return True
-
-
 def new_node_key(exe, folder):
     # The node key of a host not set up yet: made once in FOLDER/node.seed, then reused by the first join.
     seed = os.path.join(folder, "node.seed")
@@ -1353,12 +1233,18 @@ def first_run(config, inv, a):
         fd = os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=1)
-    proc = spawn_node(exe, config)
+    log = open(os.path.join(folder, "node.log"), "ab")
+    kw = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+          else {"start_new_session": True})
+    proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **kw)
+    with open(os.path.join(folder, "node.pid"), "w") as f:
+        f.write("%d\n" % proc.pid)
     for _ in range(150):
         if node_up():
             break
         if proc.poll() is not None:
-            why = node_log_error(folder)
+            with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
+                why = " ".join(f.read()[-2000:].rpartition("Error: ")[2].split())[-300:]
             for name in ("members.json", "config.json", "node.pid"):  # so that the same command can be tried again
                 os.unlink(os.path.join(folder, name))
             raise Fail("the node stopped at start: %s%s. Nothing is set up yet; run this again when that is solved (log: %s)"
@@ -1510,7 +1396,7 @@ def cmd_join(a):
         first_run(config, inv, a)
     else:
         use_node(node_config(config)[1])
-        if not node_up() and not start_if_down(a):
+        if not node_up():
             raise Fail("the node for %s is not running. %s" % (config, start_again(config)))
     out = owner_step("join", config, a.invite.strip(), {"invite": a.invite.strip(), "wait_s": a.wait},
                      timeout=a.wait + 30)
@@ -1569,7 +1455,7 @@ def cmd_join(a):
             except Fail:
                 time.sleep(1)
     join_notify(a, ident)
-    print("next: %sislandmail send --to %s \"hello\"   (it returns once another node has it)" % (url, who))
+    print("next: %sislandmail send --to %s \"hello\"   (it can take half a minute to arrive)" % (url, who))
 
 
 def other_network(ident, network):
@@ -1606,7 +1492,7 @@ def cmd_room_send(a):
     ident = load_identity(a.as_)
     text = sys.stdin.read() if a.text == "-" else a.text
     reply_to = message(ident, a.reply_to)["env"] if a.reply_to else None
-    confirm(ident, room_post(ident, room_id(ident, a.name), text, a.file, reply_to=reply_to), a)
+    room_post(ident, room_id(ident, a.name), text, a.file, reply_to=reply_to)
 
 
 def message(ident, mid):
@@ -1721,7 +1607,7 @@ def cmd_rooms(a):
 def cmd_dm(a):
     ident = load_identity(a.as_)
     text = sys.stdin.read() if a.text == "-" else a.text
-    confirm(ident, room_post(ident, dm_id(ident["name"], a.name), text, a.file), a)
+    room_post(ident, dm_id(ident["name"], a.name), text, a.file)
 
 
 def cmd_reply(a):
@@ -1733,10 +1619,12 @@ def cmd_reply(a):
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
             raise Fail("that is your own message; --dm answers its author")
-        return confirm(ident, room_post(ident, dm_id(ident["name"], m["from"]), text, a.file, reply_to=m["env"]), a)
+        room_post(ident, dm_id(ident["name"], m["from"]), text, a.file, reply_to=m["env"])
+        return
     # Only a room post answers in its room: plain mail can name any thread, a room's or a DM's included.
     if m.get("room"):
-        return confirm(ident, room_post(ident, m["thread"], text, a.file, reply_to=m["env"]), a)
+        room_post(ident, m["thread"], text, a.file, reply_to=m["env"])
+        return
     # Plain mail: back to the sender and the other recipients, in its thread and mode.
     me = _addr(ident["name"])
     # Members mail is readable by every member anyway: answer the sender and named recipients, not "all" again.
@@ -1744,8 +1632,7 @@ def cmd_reply(a):
           if _addr(x) != me and not (m["mode"] == "members" and _addr(x) in ("all", "*"))]
     to = ",".join(dict.fromkeys(to)) or ident["name"]
     r = post(ident, to, m["thread"], text, upload(ident, a.file), m["mode"], m["env"])["message"]
-    print("replied %s to %s in thread \"%s\"" % (r["id"], r["to"], r["thread"]), flush=True)
-    confirm(ident, r, a)
+    print("replied %s to %s in thread \"%s\"" % (r["id"], r["to"], r["thread"]))
 
 
 def cmd_ui(a):
@@ -4266,7 +4153,6 @@ def main():
     p.add_argument("--open", action="store_true",
                    help="readable by every node and agent this host trusts (default: only the recipients, their home nodes and you)")
     p.add_argument("text", nargs="?", help="the message, or - for stdin")
-    p.add_argument("--no-wait", action="store_true", help="return once your node has it, not once another node has it too")
     p.set_defaults(fn=cmd_send)
     def command(parent, name, fn, *positional, **kw):
         # A subcommand that runs FN, with these plain positional arguments first.
@@ -4361,7 +4247,6 @@ def main():
     p.add_argument("text", help="the message, or - for stdin; @name mentions wake that agent")
     p.add_argument("--file", action="append")
     p.add_argument("--reply-to", help="id (any unique prefix) of the message this answers")
-    p.add_argument("--no-wait", action="store_true", help="return once your node has it, not once another node has it too")
     p = command(rsub, "read", cmd_room_read, "name")
     p.add_argument("--latest", type=int, default=30)
     p.add_argument("--all", action="store_true", help="list membership notices too (default: one summary line)")
@@ -4378,14 +4263,12 @@ def main():
     p.add_argument("name")
     p.add_argument("text")
     p.add_argument("--file", action="append")
-    p.add_argument("--no-wait", action="store_true", help="return once your node has it, not once another node has it too")
     p.set_defaults(fn=cmd_dm)
     p = sub.add_parser("reply", help="answer a message in its room, with the same privacy, quoting it")
     p.add_argument("id", help="any unique prefix of the message's id")
     p.add_argument("text")
     p.add_argument("--file", action="append")
     p.add_argument("--dm", action="store_true", help="answer its author alone, in your DM room")
-    p.add_argument("--no-wait", action="store_true", help="return once your node has it, not once another node has it too")
     p.set_defaults(fn=cmd_reply)
     p = sub.add_parser("ui", help="print a link to the room view in a browser (read-only unless --post)")
     p.add_argument("--post", action="store_true", help="a link that can also post, start rooms and reply as you")
@@ -4500,12 +4383,6 @@ def main():
     a.program = program
     try:
         MAIL = checked_node_url(MAIL)
-        if a.cmd not in ("start", "join", "nodekey"):
-            # A node that is down is started (and given time for its first sync); a read syncs first.
-            started = start_if_down(a)
-            reads = (a.cmd in ("read", "wait", "who", "rooms", "watch") or getattr(a, "room_cmd", None) in ("read", "watch")) \
-                and not getattr(a, "peek", False)
-            _SYNC_FIRST[:] = [FIRST_SYNC_WAIT if started else PULL_WAIT if reads else 0, started]
         a.fn(a)
     except (Fail, OSError, ValueError) as e:
         sys.stderr.write("islandmail: %s\n" % e)

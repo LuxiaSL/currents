@@ -49,13 +49,11 @@ try {
                 $Tag = $answer.ResponseUri.Segments[-1]
                 $answer.Close()
             } catch { Write-Host "$_" }
-            # No tag found: each file through the latest release's own redirect.
-            if ($Tag -notmatch '^v[0-9]') { $Tag = "latest" }
+            if ($Tag -notmatch '^v[0-9]') { Die "could not find the newest release at ${latest}: try again later, or give its version with -Tag" }
         }
-        $base = if ($Tag -eq "latest") { "https://github.com/$Repo/releases/latest/download" } else { "https://github.com/$Repo/releases/download/$Tag" }
         Write-Host "Installing islandmail $Tag (x86_64-windows)"
         foreach ($f in $Files) {
-            Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 "$base/$f" -OutFile (Join-Path $tmp $f)
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 "https://github.com/$Repo/releases/download/$Tag/$f" -OutFile (Join-Path $tmp $f)
         }
     }
 
@@ -77,7 +75,7 @@ try {
             if (-not (Test-Path (Join-Path $From $pi))) { Die "$From has no $pi" }
             Copy-Item (Join-Path $From $pi) (Join-Path $tmp $pi)
         } else {
-            Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 "$base/$pi" -OutFile (Join-Path $tmp $pi)
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 "https://github.com/$Repo/releases/download/$Tag/$pi" -OutFile (Join-Path $tmp $pi)
         }
         if ((Get-FileHash -Algorithm SHA256 (Join-Path $tmp $pi)).Hash.ToLower() -ne $sums[$pi]) { Die "checksum mismatch for ${pi}: refusing to install" }
     }
