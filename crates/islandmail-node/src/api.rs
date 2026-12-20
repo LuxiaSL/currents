@@ -22,6 +22,10 @@ use crate::store::{Query, MAX_TEXT};
 const HEARTBEAT_MS: u64 = 25_000;
 /// The longest a list request waits for new mail (`wait=`), under clients' usual 30 s HTTP timeouts.
 const MAX_LIST_WAIT_S: i64 = 25;
+/// The longest a client waits in one call for a sync (POST /api/sync) or a delivery (GET /api/delivered).
+const MAX_SYNC_WAIT_S: i64 = 120;
+/// A peer that synced within this long is waited for by POST /api/sync; one away longer is not.
+const SYNC_RECENT_MS: i64 = 10 * 60_000;
 const MAX_STREAMS_PER_SUB: usize = 4;
 const MAX_STREAMS: usize = 200;
 
@@ -67,6 +71,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/accepts", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::accept)))
         .route("/api/messages", get(list).post(post))
         .route("/api/messages/{id}", get(one))
+        .route("/api/sync", axum::routing::post(sync_now))
+        .route("/api/delivered", get(delivered))
         .route("/api/rooms", get(rooms))
         .route("/api/room", get(room))
         .route("/api/room-ops", axum::routing::post(room_ops))
@@ -578,6 +584,60 @@ async fn one(State(s): State<AppState>, who: Caller, axum::extract::Path(id): ax
         Ok(messages_json(n, &[row], &who).pop())
     }).await?;
     Ok(json_resp(json!({ "message": msg }), 200))
+}
+
+/// POST /api/sync?wait=S: a sync with the other nodes now, for a client about to read, or one whose node has just
+/// started. It answers once a session with some peer has begun and ended since the call, and every peer that synced
+/// within SYNC_RECENT_MS has synced or failed since; or after S seconds (at most MAX_SYNC_WAIT_S). wait=0 only starts
+/// it. `synced`: the nodes it has synced with since the call; `peers`: how many other nodes the trust file lists.
+async fn sync_now(State(s): State<AppState>, _who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    let wait = Duration::from_secs(int_param(&params(&raw), "wait")?.unwrap_or(0).clamp(0, MAX_SYNC_WAIT_S) as u64);
+    let t0 = islandmail_core::now_millis();
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut nudged = tokio::time::Instant::now();
+    s.node.resync.notify_one();
+    loop {
+        let (fresh, waiting) = {
+            let synced = s.node.synced.lock().unwrap();
+            let failed = s.node.sync_failed.lock().unwrap();
+            let fresh: Vec<_> = synced.iter().filter(|(_, at)| **at >= t0).map(|(k, _)| *k).collect();
+            let waiting = synced.iter().any(|(k, at)| *at < t0 && *at >= t0 - SYNC_RECENT_MS && failed.get(k).is_none_or(|f| *f < t0));
+            (fresh, waiting)
+        };
+        let now = tokio::time::Instant::now();
+        if (!fresh.is_empty() && !waiting) || now >= deadline {
+            let me = s.node.seed.public();
+            let peers = s.node.members.read().unwrap().node_keys().into_iter().filter(|k| *k != me).count();
+            let names: Vec<String> = fresh.iter().map(|k| s.node.host_name(&islandmail_core::keys::fmt_key(k))).collect();
+            return Ok(json_resp(json!({ "synced": names, "peers": peers }), 200));
+        }
+        // A session that was running at the call ends without starting another: ask for the next round again.
+        if now >= nudged + Duration::from_secs(2) {
+            nudged = now;
+            s.node.resync.notify_one();
+        }
+        tokio::time::sleep_until((now + Duration::from_millis(250)).min(deadline)).await;
+    }
+}
+
+/// GET /api/delivered?id=ID&wait=S: the other nodes that hold this message now, each asked directly; until one does,
+/// they are asked again for up to S seconds (at most MAX_SYNC_WAIT_S). `nodes`: those that hold it; `peers`: how many
+/// were asked; `why`: what the others said.
+async fn delivered(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    let p = params(&raw);
+    let id = p.get("id").cloned().ok_or_else(|| ApiError::new(400, "id is required"))?;
+    let wait = Duration::from_secs(int_param(&p, "wait")?.unwrap_or(0).clamp(0, MAX_SYNC_WAIT_S) as u64);
+    let env = blocking(&s.node, move |n| Ok(resolve(n, &id, &who)?.env_id)).await?;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (held, peers, why) = crate::net::holders(&s.node, &env, left.clamp(Duration::from_secs(5), Duration::from_secs(20))).await;
+        if !held.is_empty() || peers == 0 || tokio::time::Instant::now() >= deadline {
+            let nodes: Vec<String> = held.iter().map(|k| s.node.host_name(&islandmail_core::keys::fmt_key(k))).collect();
+            return Ok(json_resp(json!({ "id": islandmail_core::short_id(&env), "nodes": nodes, "peers": peers, "why": why }), 200));
+        }
+        tokio::time::sleep_until((tokio::time::Instant::now() + Duration::from_secs(1)).min(deadline)).await;
+    }
 }
 
 /// The one message the viewer can see whose id starts with `id`: 404 for none, 409 when the prefix is ambiguous.

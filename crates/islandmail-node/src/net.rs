@@ -74,6 +74,9 @@ enum Req {
     Receipts { ack: Vec<crate::store::ReceiptKey> },
     /// Key event log objects after a position from an earlier answer (only peers that sent `kel_more` are asked).
     Kel { after: i64 },
+    /// The asker holds mail this node lacks: sync now (`holders`). Older nodes refuse the request, which only means
+    /// they sync at their usual time.
+    Pull,
 }
 
 const ANCHOR_DAYS_PER_REQ: usize = 16;
@@ -376,6 +379,57 @@ pub async fn dial_join(node: &Node, to: &islandmail_core::NodeEntry, reply: &str
     }
 }
 
+/// The other member nodes that hold the envelope `env_id` now, each asked directly (`Req::Get`) within `wait`; one
+/// that lacks it is asked to sync with this node at once (`Req::Pull`). Only the nodes this node would serve it to
+/// are asked (a scoped node gets only what is sealed to it). Also how many were asked, and why those that do not hold
+/// it did not.
+pub async fn holders(node: &Node, env_id: &str, wait: Duration) -> (Vec<islandmail_core::keys::PublicKey>, usize, Vec<String>) {
+    let me = node.me();
+    let (network, nodes) = {
+        let m = node.members.read().unwrap();
+        (m.network.clone(), m.nodes.clone())
+    };
+    let ids = [env_id.to_string()];
+    let others: Vec<_> = block_in_place(|| nodes.into_iter().filter(|n| parse_key(&n.key).is_ok_and(|k| k != me
+        && node.store.served_envelopes(&ids, &node.served_for(&k)).is_ok_and(|e| !e.is_empty()))).collect());
+    if others.is_empty() {
+        return (Vec::new(), 0, Vec::new());
+    }
+    let Some(d) = node.dialer.lock().unwrap().clone() else { return (Vec::new(), others.len(), vec!["the network is not up".into()]) };
+    let asks = others.iter().map(|n| {
+        let (d, network) = (d.clone(), network.clone());
+        async move {
+            let ask = async {
+                let conn = d.connect(n, SYNC_ALPN, ConnectOptions::new()).await?;
+                let resp = call(&conn, &network, &Req::Get { ids: vec![env_id.to_string()] }).await?;
+                let held = resp.envelopes.iter().any(|e| serde_json::from_str::<Envelope>(e).is_ok_and(|e| e.id == env_id));
+                if !held {
+                    let _ = call(&conn, &network, &Req::Pull).await;
+                }
+                conn.close(0u32.into(), b"done");
+                anyhow::Ok(held)
+            };
+            let why = match tokio::time::timeout(wait, ask).await {
+                Ok(Ok(true)) => None,
+                Ok(Ok(false)) => Some("does not have it yet".to_string()),
+                Ok(Err(e)) => Some(format!("{e:#}")),
+                Err(_) => Some(format!("no answer within {} s", wait.as_secs())),
+            };
+            (parse_key(&n.key).ok(), n.name.clone(), why)
+        }
+    });
+    let mut held = Vec::new();
+    let mut why = Vec::new();
+    for (key, name, said) in futures::future::join_all(asks).await {
+        match (key, said) {
+            (Some(k), None) => held.push(k),
+            (_, Some(w)) => why.push(format!("{name}: {w}")),
+            _ => {}
+        }
+    }
+    (held, others.len(), why)
+}
+
 #[derive(Debug, Clone)]
 struct SyncProto {
     node: Arc<Node>,
@@ -464,6 +518,15 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
                 (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
                 let (kel, last, more) = node.store.kel_page(0)?;
                 (r.kel, r.kel_more) = (kel, more.then_some(last));
+            }
+        }
+        Req::Pull => {
+            // At most one sync round a second, however often peers ask.
+            static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+            let now = islandmail_core::now_millis();
+            if now - LAST.load(std::sync::atomic::Ordering::Relaxed) >= 1000 {
+                LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+                node.resync.notify_one();
             }
         }
         Req::Kel { after } => if scope.is_none() {
@@ -1360,12 +1423,16 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
                     let res = tokio::time::timeout(SESSION_TIMEOUT, c.sync_with(peer, &mut kept)).await;
                     let first = match &res {
                         Ok(Ok(_)) => {
+                            c.node.sync_failed.lock().unwrap().remove(peer.as_bytes());
                             if failing.lock().unwrap().remove(&peer) && scoped {
                                 tracing::info!("periodic sync with scoped node {} works again", peer.fmt_short());
                             }
                             false
                         }
-                        _ => scoped && failing.lock().unwrap().insert(peer),
+                        _ => {
+                            c.node.sync_failed.lock().unwrap().insert(*peer.as_bytes(), islandmail_core::now_millis());
+                            scoped && failing.lock().unwrap().insert(peer)
+                        }
                     };
                     match res {
                         Ok(Ok(k)) if k > 0 => tracing::info!("periodic sync with {}: {k} new", peer.fmt_short()),

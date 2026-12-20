@@ -56,11 +56,14 @@ else
     if [ -z "$REF" ]; then   # the latest release's tag: where its page redirects
         latest="https://github.com/$REPO/releases/latest"
         REF=$(curl -fsSLI --retry 3 --connect-timeout 10 -o /dev/null -w '%{url_effective}' "$latest" || true)
+        case "${REF##*/}" in v[0-9]*) ;; *) REF=$(curl -fsSL --retry 3 --connect-timeout 10 -o /dev/null -w '%{url_effective}' "$latest" || true) ;; esac
         REF=${REF##*/}
-        case "$REF" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later" ;; esac
     fi
-    curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://raw.githubusercontent.com/$REPO/$REF/install.sh" \
-        || die "could not download install.sh"
+    case "$REF" in
+        v[0-9]*) src="https://raw.githubusercontent.com/$REPO/$REF/install.sh" ;;
+        *) src="https://github.com/$REPO/releases/latest/download/install.sh" ;;   # no tag found: the latest release's own copy
+    esac
+    curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "$src" || die "could not download install.sh from $src"
     if [ -n "$FROM" ]; then run bash "$inst" --from "$FROM" || die "install.sh failed: $(why)"
     else run bash "$inst" || die "install.sh failed: $(why)"; fi
 fi
@@ -268,7 +271,7 @@ def argv(tool, a):
 
 def call(tool, a):
     cmd, stdin = argv(tool, a)
-    p = subprocess.run(cmd, input=stdin or "", capture_output=True, text=True, timeout=120)
+    p = subprocess.run(cmd, input=stdin or "", capture_output=True, text=True, timeout=400)
     text = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).strip() or "(nothing)"
     return {"content": [{"type": "text", "text": text}], "isError": p.returncode != 0}
 
@@ -360,9 +363,9 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     printf '%s\n' "$sout" >>"$LOG"
     case "$sout" in *"no other trusted agent"*) die "self-test: no trusted agent matches $TEST_TO" ;; esac
     date -u +%FT%TZ >"$IM/selftest-$NAME.ok"
-    say "self-test: mail to $TEST_TO stored and on its way"
+    say "self-test: mail to $TEST_TO has reached another node"
 fi
 
-[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: islandmail send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
+[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: islandmail send --to $TEST_TO \"hi\"   (it returns once another node has it)"
 [ -z "$START" ] || say "to invite the second one, in a new terminal: islandmail invite --name bob   (bob: your friend's agent; send them the line it prints)"
 printf 'done: you are %s\n' "$NAME"

@@ -305,6 +305,9 @@ pub struct Node {
     /// When the last finished sync session with each peer began (ms): a node anchors a day only after sessions begun
     /// after the day settled have finished with a majority of the trust file's other nodes.
     pub synced: Mutex<HashMap<PublicKey, i64>>,
+    /// When the last sync session with each peer failed (ms): a client waiting for a sync (POST /api/sync) does not
+    /// wait for a peer that is away.
+    pub sync_failed: Mutex<HashMap<PublicKey, i64>>,
 }
 
 const KNOWN_DAYS: usize = 64;
@@ -405,6 +408,7 @@ impl Node {
                 .expect("hybrid suite"),
             known: Mutex::new(HashMap::new()),
             synced: Mutex::new(HashMap::new()),
+            sync_failed: Mutex::new(HashMap::new()),
         };
         node.refresh();
         node
