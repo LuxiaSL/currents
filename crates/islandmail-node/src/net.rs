@@ -57,6 +57,8 @@ const COMPARED_IDS: usize = 100_000;
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Req {
+    /// A hint to pull from the authenticated caller. No mail or address in the hint.
+    Pull,
     Days,
     Ids { day: String, after: String },
     Get { ids: Vec<String> },
@@ -438,6 +440,11 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     let scope = node.members.read().unwrap().scope(peer);
     let served = node.served_for(peer);
     match req {
+        Req::Pull => {
+            if node.pull.lock().unwrap().insert(*peer) {
+                node.pull_due.notify_one();
+            }
+        }
         Req::Days => r.days = node.store.served_day_hashes(&served)?,
         Req::Ids { day, after } => r.ids = node.store.ids_for_day(&day, &after, IDS_PER_GET, &served)?,
         Req::Get { ids } => {
@@ -450,6 +457,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Certs => {
             // A node with receipts off counts as one that sends, reads and fetches none.
             r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied(), islandmail_core::now_millis());
+            if scope.is_some() { r.caps.push("scoped".into()); }
             r.encryption_key = node.current_encryption_key();
             r.hybrid_key = node.current_hybrid_key();
             r.kems = node.kem_records();
@@ -510,7 +518,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
 /// What this node can do, as `certs` answers name it: "receipts" (it sends and reads receipts, so peers send it theirs
 /// and expect its delivery receipts), "fetches_receipts" (it fetches its agents' receipts with `receipts`; older builds
 /// take them as mail) and "day_anchors" (it takes the `anchors` and `dayids` requests).
-const CAPS: [&str; 3] = ["receipts", "fetches_receipts", "day_anchors"];
+/// "pull" accepts a prompt to sync instead of waiting for the periodic timer.
+const CAPS: [&str; 4] = ["receipts", "fetches_receipts", "day_anchors", "pull"];
 
 impl Resp {
     /// Says `caps` at `now`: as the list and, before v1 closes, as the booleans builds before it read.
@@ -820,6 +829,13 @@ impl Ctx {
         let network = node.members.read().unwrap().network.clone();
         let mut trust = call(&conn, &network, &Req::Certs).await?;
         let now = islandmail_core::now_millis();
+        {
+            // Either end may have disabled gossip for this link. Full neighbours
+            // already receive messages directly and need no extra dials.
+            let scoped = trust.can("scoped", now) || node.members.read().unwrap().is_scoped(peer.as_bytes());
+            let mut accepts = node.accepts_pull.lock().unwrap();
+            if scoped && trust.can("pull", now) { accepts.insert(*peer.as_bytes()); } else { accepts.remove(peer.as_bytes()); }
+        }
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
@@ -1234,6 +1250,66 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
         }
     }));
 
+    // Gossip cannot reach scoped peers. A short burst of stores needs only one hint per
+    // eligible peer, including when the mail crossed a hub. No sender waits for a dial.
+    let c = ctx.clone();
+    let mut rows = node.events.subscribe();
+    tasks.push(tokio::spawn(async move {
+        let mut sends = tokio::task::JoinSet::new();
+        let mut busy = std::collections::BTreeSet::new();
+        let mut again = std::collections::BTreeSet::<[u8; 32]>::new();
+        loop {
+            tokio::select! {
+                result = sends.join_next(), if !sends.is_empty() => {
+                    if let Some(Ok(peer)) = result { busy.remove(&peer); }
+                }
+                event = rows.recv() => {
+                    let mut ids = match event {
+                        Ok(id) => vec![id],
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    };
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    while ids.len() < 256 {
+                        if let Ok(id) = rows.try_recv() { ids.push(id); } else { break; }
+                    }
+                    let n = c.node.clone();
+                    let Ok(eligible) = tokio::task::spawn_blocking(move || {
+                        let peers = n.accepts_pull.lock().unwrap().clone();
+                        if peers.is_empty() { return Vec::new(); }
+                        let mail: Vec<_> = ids.iter().filter_map(|id| n.store.row_by_id(*id).ok().flatten()).collect();
+                        peers.into_iter().filter(|key| {
+                            if !n.members.read().unwrap().is_node(key) { return false; }
+                            let writer = islandmail_core::keys::fmt_key(key);
+                            let ids: Vec<_> = mail.iter().filter(|r| r.writer != writer).map(|r| r.env_id.clone()).collect();
+                            !ids.is_empty() && n.store.any_served(&ids, &n.served_for(key)).unwrap_or(false)
+                        }).collect::<Vec<_>>()
+                    }).await else { continue };
+                    again.extend(eligible);
+                }
+            }
+            again.retain(|key| {
+                if busy.contains(key) { return true; }
+                let key = *key;
+                let Ok(peer) = EndpointId::from_bytes(&key) else { return false };
+                if !c.node.members.read().unwrap().is_node(&key) { return false; }
+                let endpoint = c.endpoint.clone();
+                let network = c.node.members.read().unwrap().network.clone();
+                busy.insert(key);
+                sends.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                        let conn = endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN).await?;
+                        let _ = call(&conn, &network, &Req::Pull).await;
+                        conn.close(0u32.into(), b"done");
+                        anyhow::Ok(())
+                    }).await;
+                    key
+                });
+                false
+            });
+        }
+    }));
+
     // Gossip out: every envelope this node writes, and the certificates and revocations it signs.
     let c = ctx.clone();
     let mut trust_out = node.trust_out.subscribe();
@@ -1336,6 +1412,9 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
         // One session per peer at a time, each on its own: an unreachable or slow peer (a large attachment over a thin
         // link) never delays the others. The JoinSet ends every session when this task stops.
         let mut left = BTreeMap::<EndpointId, Kept>::new();
+        let mut periodic = true;
+        let mut next = tokio::time::Instant::now();
+        let mut hints = std::collections::HashSet::<[u8; 32]>::new();
         let mut running = tokio::task::JoinSet::new();
         let mut busy = std::collections::BTreeSet::<EndpointId>::new();
         let failing = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<EndpointId>::new()));
@@ -1346,10 +1425,16 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
                     left.insert(peer, kept);
                 }
             }
-            c.refresh_relays().await;
+            if periodic {
+                c.refresh_relays().await;
+                next = tokio::time::Instant::now() + every;
+            }
+            hints.extend(c.node.pull.lock().unwrap().drain());
             let peers = peers(&c.node, &c.lookup, &c.relays.read().unwrap().urls::<Vec<_>>());
             for &peer in &peers {
+                if !periodic && !hints.contains(peer.as_bytes()) { continue; }
                 if !busy.insert(peer) { continue; }
+                hints.remove(peer.as_bytes());
                 let c = c.clone();
                 let mut kept = left.remove(&peer).unwrap_or_default();
                 let failing = failing.clone();
@@ -1378,11 +1463,19 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
                     (peer, kept)
                 });
             }
-            let _ = c.sender.join_peers(peers).await;
-            tokio::select! {
-                _ = tokio::time::sleep(every) => {}
-                _ = c.node.resync.notified() => {}
-            }
+            hints.retain(|k| busy.iter().any(|p| p.as_bytes() == k));
+            if periodic { let _ = c.sender.join_peers(peers).await; }
+            // A hint during an unfinished pull stays queued. Coalesce bursts and keep
+            // periodic sync on its own deadline, including when other peers are slow.
+            periodic = tokio::select! {
+                _ = tokio::time::sleep_until(next) => true,
+                _ = c.node.resync.notified() => true,
+                _ = c.node.pull_due.notified() => {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    tokio::time::Instant::now() >= next
+                }
+                _ = tokio::time::sleep(Duration::from_millis(350)), if !hints.is_empty() => false,
+            };
         }
     }));
 

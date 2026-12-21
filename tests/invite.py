@@ -288,8 +288,14 @@ def main():
         rc, out, err = cl("a", "send", "--to", "bob", "still here after the flood")
         got, t = wait_for(lambda: [m for m in js("b", "read", "--to-me") or [] if m.get("text") == "still here after the flood"],
                           timeout=45)
-        # B joined with a scoped invite: no gossip with A, so mail reaches it at B's next sync (sync_secs, 30 s here).
+        # B is scoped, so gossip is off and its regular sync interval is 30 s.
+        # A second send right after a successful pull cannot ride that same pull.
         check("mail between the trusted nodes still flows (at the scoped node's next sync)", rc == 0 and bool(got), "%.1fs" % t)
+
+        rc, out, err = cl("a", "send", "--to", "bob", "second prompt delivery")
+        got, t = wait_for(lambda: [m for m in js("b", "read", "--to-me") or []
+                                   if m.get("text") == "second prompt delivery"], timeout=8)
+        check("scoped mail arrives before the periodic sync", rc == 0 and bool(got), "%.2fs" % t)
 
         # Scoped: A's members (--open) mail is not B's. B gets mail sealed to its agents only, so a DM sent after the
         # open post arrives and the open post never does.

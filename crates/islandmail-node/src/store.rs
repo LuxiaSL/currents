@@ -1582,6 +1582,17 @@ impl Store {
         Ok(ids)
     }
 
+    /// A sync hint must reveal no more than a pull would, even to a scoped peer.
+    /// Check the same visibility predicate without loading the envelope bodies.
+    pub fn any_served(&self, ids: &[String], served: &Served) -> Result<bool> {
+        let db = self.read();
+        let mut st = db.prepare(&format!("SELECT 1 FROM replicated WHERE env_id = ?6 AND {}", Served::sql()))?;
+        for id in ids {
+            if st.exists(served.params([id.clone().into()]))? { return Ok(true); }
+        }
+        Ok(false)
+    }
+
     /// `envelopes` as peers get them (`Served`).
     pub fn served_envelopes(&self, ids: &[String], served: &Served) -> Result<Vec<String>> {
         let db = self.read();

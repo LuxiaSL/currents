@@ -265,6 +265,10 @@ pub struct Node {
     pub outbound: mpsc::Sender<Envelope>,
     /// Wakes the periodic sync early: a newly trusted peer, or a key grant for envelopes not here yet.
     pub resync: tokio::sync::Notify,
+    /// A peer can ask us to pull from itself, never to dial a third party.
+    pub pull: Mutex<HashSet<PublicKey>>,
+    pub pull_due: tokio::sync::Notify,
+    pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// Row of the key grant that failed last in `retake_grants`.
     grant_failed: std::sync::atomic::AtomicI64,
     /// Held while a sync session stores what it fetched (`net::take_in_order`).
@@ -384,6 +388,9 @@ impl Node {
             events,
             outbound,
             resync: tokio::sync::Notify::new(),
+            pull: Mutex::new(HashSet::new()),
+            pull_due: tokio::sync::Notify::new(),
+            accepts_pull: Mutex::new(HashSet::new()),
             grant_failed: Default::default(),
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
