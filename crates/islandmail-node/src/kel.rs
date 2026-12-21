@@ -18,7 +18,7 @@ use crate::store::Store;
 
 /// Objects kept per log (events with their copies, receipts, vouches and kills).
 pub const MAX_OBJECTS_PER_AID: i64 = 1024;
-/// Distinct rotation (or recovery) events kept per (log, sn): two already prove a fork.
+/// Distinct rotation (or recovery) events kept after one event: two already prove a fork.
 const MAX_CANDIDATES: usize = 2;
 /// Kills kept per event (each lowering the cutoff).
 const MAX_KILLS: usize = 4;
@@ -70,14 +70,6 @@ impl Store {
     pub fn kel_log(&self, aid: &kel::Digest) -> Result<Log> {
         // Stored objects were checked on the way in; one that no longer parses (a newer build's) is skipped.
         Ok(Log::from_objects(self.kel_raw(aid)?.iter().filter_map(|raw| Object::decode(raw).ok())))
-    }
-
-    /// The distinct event digests of `kind` at (aid, sn).
-    fn kel_digests(&self, aid: &kel::Digest, sn: u32, kind: i64) -> Result<Vec<kel::Digest>> {
-        let db = self.read();
-        let mut st = db.prepare("SELECT DISTINCT ref FROM kel_objects WHERE aid = ? AND sn = ? AND kind = ?")?;
-        let rows = st.query_map(params![&aid[..], sn, kind], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|r| r?.try_into().map_err(|_| anyhow!("bad stored digest"))).collect()
     }
 
     /// An establishment event of the log with this digest, if held.
@@ -178,14 +170,14 @@ fn agent_for(list: &MemberList, s: &State, k: PublicKey, certs: &[Cert], at_ms: 
                  pinned: pin.is_some(), hybrid: s.era(&k).map(|e| e.key.clone()).filter(|k| k.is_hybrid()) })
 }
 
-/// The agents a log speaks for, at `at_ms`: entries for the log's earlier keys go, and the key allowed at that time
+/// The agents a log speaks for, at `at_ms`: entries for the log's earlier and void keys go, and the key allowed at that time
 /// (`allowed`) comes in, with its homes from certificates for it. Agents of names no log speaks for are unchanged.
 pub fn apply(view: &KelView, list: &MemberList, mut agents: Vec<Agent>, certs: &[Cert], at_ms: i64,
              allowed: &dyn Fn(&State) -> Vec<PublicKey>) -> Vec<Agent> {
     for s in view.states.values() {
-        let era_keys: HashSet<PublicKey> = s.eras.iter().map(|e| e.key.id()).collect();
+        let log_keys: HashSet<PublicKey> = s.eras.iter().map(|e| &e.key).chain(&s.void).map(|k| k.id()).collect();
         let keep = allowed(s);
-        agents.retain(|a| !(same(&a.name, &s.name) && era_keys.contains(&a.key) && !keep.contains(&a.key)));
+        agents.retain(|a| !(same(&a.name, &s.name) && log_keys.contains(&a.key) && !keep.contains(&a.key)));
         // A key the log made hybrid signs only with both halves, however the agent entry came about.
         for a in agents.iter_mut().filter(|a| same(&a.name, &s.name) && keep.contains(&a.key)) {
             a.hybrid = s.era(&a.key).map(|e| e.key.clone()).filter(|k| k.is_hybrid());
@@ -408,16 +400,16 @@ impl Node {
     }
 
     /// A rotation or recovery is kept when its log is accepted here and it follows an event held here, with valid
-    /// K (and R) signatures, a reveal that meets the commitment it answers, at most two candidates per kind and `sn`,
-    /// and, for a recovery, a valid vouch from a witness its predecessor names (so strangers cannot fill the table).
+    /// K (and R) signatures, a reveal that meets the commitment it answers, at most two candidates per kind after one
+    /// event, and, for a recovery, a valid vouch from a witness its predecessor names (so strangers cannot fill the
+    /// table). Nothing is kept that follows the losing side of a fork (nor can whoever holds a spent rotation key).
     fn check_event(&self, e: &Event, log: &kel::Log) -> Result<()> {
         let prev = log.events.get(&e.prev).map(|c| &c[0]).ok_or_else(|| anyhow!("its previous event is not here yet"))?;
         ensure!(prev.sn + 1 == e.sn, "sn does not follow its previous event");
         e.check_signatures()?;
-        let kind = match &e.payload {
+        match &e.payload {
             Payload::Rotation { reveal, .. } => {
                 ensure!(kel::commitment(reveal) == *prev.next(), "the revealed key is not the committed rotation key");
-                K_ROTATION
             }
             Payload::Recovery { eff, .. } => {
                 ensure!(*eff >= e.ts.saturating_add(kel::RECOVERY_WAIT_MS), "a recovery takes effect 72 h after it is made");
@@ -425,12 +417,22 @@ impl Node {
                 let d = e.digest();
                 ensure!(log.receipts.iter().any(|r| r.kind == kel::VOUCH && r.digest == d && w.contains(&r.witness)),
                         "a recovery is kept only with a witness's vouch");
-                K_RECOVERY
             }
             Payload::Inception { .. } => unreachable!(),
-        };
-        let held = self.store.kel_digests(&e.aid, e.sn, kind)?;
-        ensure!(held.contains(&e.digest()) || held.len() < MAX_CANDIDATES, "already two candidates at this sn");
+        }
+        if log.events.contains_key(&e.digest()) {
+            return Ok(()); // a copy, for the signatures it adds
+        }
+        let beside = log.events.values().map(|c| &c[0]).filter(|h| h.prev == e.prev && h.kind() == e.kind()).count();
+        ensure!(beside < MAX_CANDIDATES, "already two candidates after its previous event");
+        // The log as far as it stands, or would past a fork with one receipted side: `e` follows it, or what waits there.
+        let s = log.resolve(&e.aid, islandmail_core::now_millis().max(0) as u64)?;
+        let line = log.past_fork(&s).filter(|_| s.status == Status::Frozen).unwrap_or(s);
+        let mut from = prev;
+        while from.sn > line.sn {
+            from = log.events.get(&from.prev).map(|c| &c[0]).ok_or_else(|| anyhow!("an event before it is not here"))?;
+        }
+        ensure!(line.eras.iter().any(|x| x.digest == from.digest()), "it follows an event the log does not stand on");
         Ok(())
     }
 
@@ -516,21 +518,25 @@ impl Node {
 
     /// A home node revokes its certificate for each key a log replaced or killed, so pre-KEL nodes follow too: from
     /// the event or kill for a key presumed stolen, and relay_days after a co-signed rotation (mail arriving before
-    /// then still counts, as here).
+    /// then still counts, as here). For a void key from now on: the times in the events of a fork are its maker's word.
     fn revoke_replaced(&self, s: &State) -> Result<()> {
         let me = fmt_key(&self.me());
-        for era in &s.eras {
+        let now = islandmail_core::now_millis().max(0) as u64;
+        let replaced = s.eras.iter().filter_map(|era| {
             let replaced = era.until.map(|(t, how)| if how == kel::Ended::CosignedRotation { t.saturating_add(self.relay_ms()) } else { t });
-            let end = [replaced, era.killed].into_iter().flatten().min();
-            let Some(end) = end else { continue };
-            let key = fmt_key(&era.key.id());
+            Some((era.key.id(), [replaced, era.killed].into_iter().flatten().min()?))
+        });
+        for (id, end) in replaced.chain(s.void.iter().map(|k| (k.id(), now))) {
+            let key = fmt_key(&id);
             let Some(c) = self.store.cert(&me, &key)? else { continue };
+            // This log speaks only for its bound name. Never revoke a certificate for another identity.
+            if !same(&s.name, &c.name) { continue; }
             let ts = islandmail_core::ts_from_millis(end as i64);
             if self.store.revoked_at(&me, &key)?.is_some_and(|t| t <= end as i64) { continue; }
             let net = self.bound_network(&self.members.read().unwrap());
-            let r = Revocation::sign(&self.seed, net.as_deref(), &c.name, &era.key.id(), &ts);
+            let r = Revocation::sign(&self.seed, net.as_deref(), &c.name, &id, &ts);
             if self.store.put_revocation(&r)? {
-                tracing::info!("{}: revoked {key} from {ts} (replaced or killed in its key event log)", c.name);
+                tracing::info!("{}: revoked {key} from {ts} (replaced, killed or void in its key event log)", c.name);
                 let _ = self.trust_out.send(json!({ "revocation": r }).to_string());
                 self.refresh();
             }
@@ -573,12 +579,21 @@ impl Node {
         out
     }
 
-    /// GET /api/kel?name=: the log that speaks for `name` here, its state and its objects.
+    /// GET /api/kel?name=: the log that speaks for `name` here, its state and its objects. `past`: frozen by a fork with
+    /// one receipted side, the state after that side, which the agent's next rotation builds on.
     pub fn kel_info(&self, name: &str) -> Result<Option<Value>> {
         let view = self.kel_view();
         let Some(s) = view.of(name) else { return Ok(None) };
         let objects: Vec<String> = self.store.kel_raw(&s.aid)?.iter().map(|r| b64u(r)).collect();
-        let head = self.store.kel_event(&s.aid, &s.digest)?.map(|e| b64u(&e.encode()));
+        let head = |s: &State| -> Result<Option<String>> { Ok(self.store.kel_event(&s.aid, &s.digest)?.map(|e| b64u(&e.encode()))) };
+        let log = self.store.kel_log(&s.aid)?;
+        let past = match log.past_fork(s).filter(|_| s.status == Status::Frozen) {
+            Some(p) => json!({
+                "aid": kel::fmt_aid(&p.aid), "sn": p.sn, "digest": b64u(&p.digest), "key": p.key.to_text(), "id": fmt_key(&p.key.id()),
+                "witnesses": p.witnesses.nodes.iter().map(fmt_key).collect::<Vec<_>>(), "head": head(&p)?,
+            }),
+            None => Value::Null,
+        };
         Ok(Some(json!({
             "name": s.name, "sub": s.sub, "aid": kel::fmt_aid(&s.aid), "sn": s.sn, "digest": b64u(&s.digest),
             "key": s.key.to_text(), "next": b64u(&s.next), "status": format!("{:?}", s.status).to_lowercase(),
@@ -592,7 +607,7 @@ impl Node {
                 "ended": e.until.map(|(_, how)| format!("{how:?}")),
                 "killed": e.killed.map(|t| islandmail_core::ts_from_millis(t as i64)),
             })).collect::<Vec<_>>(),
-            "head": head, "objects": objects,
+            "head": head(s)?, "past": past, "events": log.events.keys().map(|d| b64u(d)).collect::<Vec<_>>(), "objects": objects,
         })))
     }
 
@@ -1050,6 +1065,13 @@ mod tests {
         assert!(mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&k1.public())).unwrap().is_some());
     }
 
+    /// Whether mail by `name`'s key `key`, dated `ts` and arriving now, counts at `n`.
+    fn counts(n: &Node, list: &MemberList, name: &str, key: &Seed, ts: i64) -> bool {
+        let cut = now() as i64;
+        let certs = n.store.certs_at(Some(name), cut).unwrap();
+        n.kel_agents_at(list, list.agents(&certs, &|_| None, ts), &certs, ts, cut).iter().any(|a| a.key == key.public())
+    }
+
     /// `islandmail-node revoke NAME` after a change of key ends the earlier key at once, here and where the revocation
     /// arrives, and the agent goes on with its new one. Asked again it ends that one too, as for a key never changed.
     #[test]
@@ -1073,12 +1095,7 @@ mod tests {
         for r in mac.store.sync_trust(Some(&me), 10).unwrap().1 {
             pod.take_revocation(&r).unwrap();
         }
-        // Whether mail by `key`, dated `ts` and arriving now, counts at `n`.
-        let counts = |n: &Node, key: &Seed, ts: i64| {
-            let cut = now() as i64;
-            let certs = n.store.certs_at(Some("dana"), cut).unwrap();
-            n.kel_agents_at(&list, list.agents(&certs, &|_| None, ts), &certs, ts, cut).iter().any(|a| a.key == key.public())
-        };
+        let counts = |n: &Node, key: &Seed, ts: i64| counts(n, &list, "dana", key, ts);
         let before = t0 as i64 - 1;
         assert!(counts(&mac, &dana, before) && counts(&pod, &dana, before), "the relay window of a co-signed rotation");
 
@@ -1093,6 +1110,130 @@ mod tests {
         let ended = mac.revoke(&revoke_request(&mac, "dana")).unwrap();
         assert_eq!(ended.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), [new.as_str()]);
         assert!(mac.verify(&token(&k1, "dana", &mac)).is_err());
+    }
+
+    /// A log with witnesses: the spent rotation key signs a second rotation after the first one stood and its key was
+    /// certified. The log is frozen and no key of it signs, also not through a certificate; the home node revokes what
+    /// it issued. The agent's next rotation settles it, also when the other branch goes on.
+    #[test]
+    fn no_key_of_a_frozen_log_signs_and_the_agents_next_rotation_settles_it() {
+        let (mac, pod, ops, list) = homes();
+        let (dana, r1, k1, r2, k2, r3) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let me = fmt_key(&mac.me());
+        let w = Witnesses::new(vec![pod.me(), ops.public()]).unwrap();
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&me, &fmt_key(&dana.public())).unwrap().unwrap()).unwrap();
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &r1, w.clone());
+        // An event at both nodes, with the receipts of the witnesses: pod (by itself) and, when given, ops.
+        let both = |e: &Event, by_ops: bool| {
+            for n in [&mac, &pod] {
+                n.take_kel(&e.encode(), true).unwrap();
+                if by_ops { n.take_kel(&Receipt::sign(&ops, kel::RECEIPT, e, now()).encode(), true).unwrap(); }
+            }
+            for o in pod.store.kel_log(&icp.aid).unwrap().objects() {
+                if matches!(o, Object::Receipt(_)) { mac.take_kel(&o.encode(), true).unwrap(); }
+            }
+        };
+        both(&icp, false);
+        hold(&mac, "dana", &k1);
+        let rot = rotate(&icp, Some(&dana), &r1, &k1, &r2, w.clone(), now());
+        both(&rot, true);
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&me, &fmt_key(&k1.public())).unwrap().expect("certified the new key")).unwrap();
+        mac.verify(&token(&k1, "dana", &mac)).unwrap();
+        let counts = |n: &Node, key: &Seed| counts(n, &list, "dana", key, now() as i64);
+        assert!(counts(&mac, &k1) && counts(&pod, &k1));
+
+        let (other, other_next) = (Seed::generate(), Seed::generate());
+        let fork = rotate(&icp, None, &r1, &other, &other_next, w.clone(), now());
+        both(&fork, false);
+        for n in [&mac, &pod] {
+            assert_eq!(n.kel_view().of("dana").unwrap().status, Status::Frozen);
+        }
+        mac.certify_identities();
+        let revoked = |k: &Seed| mac.store.revoked_at(&me, &fmt_key(&k.public())).unwrap().is_some_and(|t| t <= now() as i64);
+        for (which, key) in [("the rotation's key", &k1), ("the key before it", &dana)] {
+            let found = [("signs in", mac.verify(&token(key, "dana", &mac)).is_ok()),
+                         ("counts at home", counts(&mac, key)), ("counts at another host", counts(&pod, key)),
+                         ("is on a roster", [&mac, &pod].iter().any(|n| n.agents().iter().any(|a| a.name == "dana"))),
+                         ("is not revoked", !revoked(key))];
+            assert_eq!(found.iter().filter(|(_, is)| *is).map(|(what, _)| *what).collect::<Vec<_>>(), Vec::<&str>::new(), "{which}");
+        }
+
+        // What the client builds the agent's next rotation on: its own branch, the one with the receipts.
+        let info = mac.kel_info("dana").unwrap().unwrap();
+        assert_eq!((info["past"]["sn"].as_u64(), info["past"]["id"].as_str()), (Some(1), Some(fmt_key(&k1.public()).as_str())));
+        // The other branch cannot go on.
+        let follow = rotate(&fork, Some(&other), &other_next, &Seed::generate(), &Seed::generate(), w.clone(), now());
+        for n in [&mac, &pod] {
+            let err = n.take_kel(&follow.encode(), true).unwrap_err();
+            assert!(format!("{err:#}").contains("does not stand on"), "{err:#}");
+        }
+        hold(&mac, "dana", &k2);
+        both(&rotate(&rot, Some(&k1), &r2, &k2, &r3, w.clone(), now()), true);
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&me, &fmt_key(&k2.public())).unwrap().expect("certified the newest key")).unwrap();
+        for n in [&mac, &pod] {
+            let s = n.kel_view().of("dana").unwrap().clone();
+            assert_eq!((s.sn, s.status, s.key.id()), (2, Status::Live, k2.public()));
+            assert_eq!(n.agents().iter().filter(|a| a.name == "dana").map(|a| a.key).collect::<Vec<_>>(), [k2.public()]);
+            assert!(counts(n, &k2) && !counts(n, &other));
+        }
+        mac.verify(&token(&k2, "dana", &mac)).unwrap();
+    }
+
+    /// A log without witnesses: nothing settles a fork, so the certificates decide as before, and the owner of the home
+    /// node ends the keys with `islandmail-node revoke`.
+    #[test]
+    fn a_fork_without_witnesses_leaves_the_agents_key_to_its_home_node() {
+        let (mac, _pod, _ops, list) = homes();
+        let (dana, r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &r1, Witnesses::default());
+        mac.take_kel(&icp.encode(), true).unwrap();
+        hold(&mac, "dana", &k1);
+        mac.take_kel(&rotate(&icp, Some(&dana), &r1, &k1, &r2, Witnesses::default(), now()).encode(), true).unwrap();
+        mac.certify_identities();
+        mac.verify(&token(&k1, "dana", &mac)).unwrap();
+        mac.take_kel(&rotate(&icp, None, &r1, &Seed::generate(), &r2, Witnesses::default(), now()).encode(), true).unwrap();
+        mac.certify_identities();
+        assert_eq!(mac.kel_view().of("dana").unwrap().status, Status::Frozen);
+        assert!(mac.kel_info("dana").unwrap().unwrap()["past"].is_null());
+        mac.verify(&token(&k1, "dana", &mac)).unwrap();
+        assert!(counts(&mac, &list, "dana", &k1, now() as i64));
+        mac.revoke(&revoke_request(&mac, "dana")).unwrap();
+        for key in [&dana, &k1] {
+            assert!(mac.verify(&token(key, "dana", &mac)).is_err() && !counts(&mac, &list, "dana", key, now() as i64));
+        }
+    }
+
+    /// Rotations of the other branch that came before the receipts take no room from the agent's next one, and none is
+    /// taken after them.
+    #[test]
+    fn the_other_branch_of_a_fork_takes_no_room_from_the_agents() {
+        let (node, alice, node_b, _list, _rx) = setup();
+        let w = Witnesses::new(vec![node.seed.public(), node_b.public()]).unwrap();
+        let (r1, k1, r2, k2, r3) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let (y1, y2) = (Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, w.clone());
+        let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, w.clone(), now());
+        let fork = rotate(&icp, None, &r1, &Seed::generate(), &y1, w.clone(), now());
+        let next = |head: &Event, reveal: &Seed, then: &Seed| rotate(head, None, reveal, &Seed::generate(), then, w.clone(), now());
+        let follow = [next(&fork, &y1, &y2), next(&fork, &y1, &y2)];
+        for e in [&icp, &rot, &fork, &follow[0], &follow[1]] {
+            assert!(node.take_kel(&e.encode(), true).unwrap());
+        }
+        node.take_kel(&Receipt::sign(&node_b, kel::RECEIPT, &rot, now()).encode(), true).unwrap();
+        hold(&node, "a.alice", &k2);
+        let rot2 = rotate(&rot, Some(&k1), &r2, &k2, &r3, w.clone(), now());
+        assert!(node.take_kel(&rot2.encode(), true).unwrap());
+        node.take_kel(&Receipt::sign(&node_b, kel::RECEIPT, &rot2, now()).encode(), true).unwrap();
+        let s = node.kel_view().of("a.alice").unwrap().clone();
+        assert_eq!((s.sn, s.status, s.key.id()), (2, Status::Live, k2.public()));
+        let err = node.take_kel(&next(&follow[0], &y2, &Seed::generate()).encode(), true).unwrap_err();
+        assert!(format!("{err:#}").contains("does not stand on"), "{err:#}");
     }
 
     #[test]

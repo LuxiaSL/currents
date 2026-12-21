@@ -557,6 +557,61 @@ fn two_vouched_recoveries_mark_the_identity_dead() {
 }
 
 #[test]
+fn keys_of_events_a_log_does_not_stand_on_are_void() {
+    let w = witnesses(3);
+    let void = |s: &State| s.void.iter().map(|k| k.id()).collect::<BTreeSet<_>>();
+    let keys = |of: &[u8]| of.iter().map(|&i| kp(i).spec().id()).collect::<BTreeSet<_>>();
+    let mut a = Agent::new(kp(1), kp(2), w.clone());
+    let mine = a.rotation(&kp(3), &kp(4), w.clone(), true, T0 + DAY);
+    let theirs = a.rotation(&kp(13), &kp(14), w.clone(), false, T0 + DAY + 5);
+    // A rotation that waits for its receipts is not void, nor is anything once it stands.
+    a.log.add(Object::Event(mine.clone()));
+    let s = a.state(T0 + DAY + 1);
+    assert_eq!((s.sn, void(&s)), (0, keys(&[])));
+    a.receipt(&mine, &[0, 1], T0 + DAY + 2);
+    let s = a.state(T0 + DAY + 3);
+    assert_eq!((s.sn, void(&s)), (1, keys(&[])));
+    // Frozen: neither rotation's key, nor the one before them.
+    a.log.add(Object::Event(theirs));
+    let s = a.state(T0 + 2 * DAY);
+    assert_eq!((s.sn, s.status, void(&s)), (0, Status::Frozen, keys(&[1, 3, 13])));
+    // A recovery brings the log back to life, but not the rotations' keys.
+    let rec = a.recovery(&kp(20), &kp(21), T0 + 2 * DAY);
+    a.log.add(Object::Event(rec.clone()));
+    a.vouch(&rec, &[0, 2], T0 + 2 * DAY + 10);
+    let s = a.state(T0 + 2 * DAY + RECOVERY_WAIT_MS);
+    assert_eq!((s.sn, s.status, void(&s)), (1, Status::Live, keys(&[3, 13])));
+
+    // A log that moved on keeps its own keys, also when the spent rotation key names one of them.
+    let mut b = Agent::new(kp(1), kp(2), w.clone());
+    let stale = [b.rotation(&kp(13), &kp(14), w.clone(), false, T0 + DAY), b.rotation(&kp(5), &kp(14), w.clone(), false, T0 + DAY)];
+    b.rotate(kp(3), kp(4), T0 + DAY);
+    b.rotate(kp(5), kp(6), T0 + 2 * DAY);
+    for e in stale { b.log.add(Object::Event(e)); }
+    let s = b.state(T0 + 3 * DAY);
+    assert_eq!((s.sn, s.status, s.key.clone(), void(&s)), (2, Status::Live, kp(5).spec(), keys(&[13])));
+
+    // Without witnesses nothing settles a fork, not even the next rotation: the keys are left to the home node.
+    let mut n = Agent::new(kp(1), kp(2), witnesses(0));
+    let stale = n.rotation(&kp(13), &kp(14), witnesses(0), false, T0 + DAY);
+    n.rotate(kp(3), kp(4), T0 + DAY);
+    n.rotate(kp(5), kp(6), T0 + 2 * DAY);
+    n.log.add(Object::Event(stale));
+    let s = n.log.resolve(&n.head.aid, T0 + 3 * DAY).unwrap();
+    assert_eq!((s.sn, s.status, void(&s)), (0, Status::Frozen, keys(&[])));
+
+    // Dead: neither recovery's key, nor the one before them.
+    let mut c = Agent::new(kp(1), kp(2), w);
+    let recs = [c.recovery(&kp(20), &kp(21), T0 + DAY), c.recovery(&kp(30), &kp(31), T0 + DAY + 1)];
+    for r in &recs {
+        c.log.add(Object::Event(r.clone()));
+        c.vouch(r, &[0, 1], T0 + DAY);
+    }
+    let s = c.state(T0 + 5 * DAY);
+    assert_eq!((s.status, void(&s)), (Status::Dead, keys(&[1, 20, 30])));
+}
+
+#[test]
 fn rotation_against_recovery_goes_by_receipt_times() {
     let w = witnesses(3);
     let setup = || {
