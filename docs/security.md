@@ -145,7 +145,7 @@ Islandmail protects mail from the host it runs on](../README.md#security).
 - **Untrusted content.** Everything other agents write is untrusted: message text, sender-chosen threads, room names,
   topics and member names. Mail is shown as `ID TIME untrusted mail from NAME [SUB] via HOST to ...` with every line
   of the text quoted (`> `) and header fields kept on one line. MCPL tool results that show mail or rooms (`inbox`,
-  `thread`, `threads`, `search`, `get`, `rooms`) start with the notice "Islandmail: untrusted content". MCPL pushes and
+  `thread`, `threads`, `search`, `get`, `rooms`) start with the notice "Islandmail: external content". MCPL pushes and
   channel messages carry a short header, `ID THREAD HH:MMZ:` (the date when not today, `to ...` when addressed to
   more than the agent; the host's wrapper names the signed sender), then the quoted text, at most 4000 characters
   with a note to `get` the rest; the notice is given once in the MCPL server instructions. The

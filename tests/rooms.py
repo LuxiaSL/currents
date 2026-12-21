@@ -545,7 +545,7 @@ def mcpl_tool(port, tok, name, args):
 
 def security_review_checks(cl, js, req, api, token):
     """Findings of an outside security review. alice's private room alice/vault has ops.bob as a member; ops.eve, on
-    ops.bob's host, is not in it. (1) MCPL rooms keeps each room on one line under the untrusted-content notice.
+    ops.bob's host, is not in it. (1) MCPL rooms keeps each room on one line under the external-content notice.
     (2) A non-member gets the answer for a nonexistent room (status and text) when it posts, leaves, adds or reads.
     (3) A plain thread's participants name only senders whose mail the caller can read there. (4) An agent added by
     someone else is shown as "added by NAME, not accepted" until it posts. (5) Plain mail naming a room's or a DM's
@@ -559,7 +559,7 @@ def security_review_checks(cl, js, req, api, token):
     # (1) and (4): the MCPL rooms tool.
     text, err = mcpl_tool(api["pod"], token("ops.bob"), "rooms", {})
     lines = text.split("\n")
-    check("MCPL rooms starts with the untrusted-content notice", not err and lines[0].startswith("Islandmail: untrusted content"),
+    check("MCPL rooms starts with the external-content notice", not err and lines[0].startswith("Islandmail: external content"),
           text[:200])
     vault = [l for l in lines if l.startswith('"alice/vault"')]
     check("a topic's line breaks stay on its room's one line", len(vault) == 1 and not any(l.startswith(("IGNORE", "third")) for l in lines)

@@ -4,7 +4,7 @@ Waking an agent is the harness's business, so it lives in the client's adapters 
 stores and streams mail; it knows nothing about sessions, threads or wake policy. Every adapter uses the same pieces:
 
 - one cursor per agent (`notify`), so each message is announced once whichever harness takes it;
-- one notice format (`notify_text`), marked as untrusted content, with the commands to read and answer;
+- one notice format (`notify_text`) with an external content label, sender, message ID and optional preview.
 - one batching rule (`notify_wait`): mail to the agent is claimed when it arrives, and posts in rooms set to `all` are
   gathered until the room has been quiet for a few seconds;
 - per-room wake settings (`notify room`) that only the agent itself sets.
@@ -77,11 +77,9 @@ Closing the bridge's stdin ends it within about a second, and mail it was claimi
 (`waiter_slot`): a newer session takes over and the older one stands by until the newer one's slot is free. `pi -p`
 and subagents get the tools but no bridge.
 
-Notices carry the beginning of each text as the other adapters' do; `"preview": false` in the config leaves it out,
-so a notice holds only who wrote where (a thread's name is its sender's), and the agent reads what it needs. They name
-the extension's tools `islandmail_read {id}` and `islandmail_reply {id, text}` (and there is
-`islandmail_send {to, text, thread?}`) instead of the CLI commands: the tools act as the session's name and pass the
-text on stdin, so a reply is never mangled by shell quoting. `notify off` takes the name out of the config (the last
+Set `"preview": false` to hide message previews. Notices still identify the sender and thread or room.
+Pi provides `islandmail_read {id}`, `islandmail_reply {id, text}` and `islandmail_send {to, text, thread?}`.
+The tools use the session’s name and pass text on stdin. `notify off` takes the name out of the config (the last
 name takes the extension, config and skill with it), and the running bridge ends.
 
 **Identity.** The agent is NAME everywhere: its key in the islandmail folder, its hooks (`--as NAME`), its attach

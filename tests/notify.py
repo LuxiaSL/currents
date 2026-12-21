@@ -281,10 +281,10 @@ def main():
             ctx = {}
         text = ctx.get("additionalContext", "")
         check("prompt hook output is the JSON Claude Code reads", rc == 0 and ctx.get("hookEventName") == "UserPromptSubmit", out + err)
-        check("the notice says who and which thread, and how to read it", mid and mid in text and "from s.peer" in text
-              and 'thread "ops-plan"' in text and ("get " + mid) in text and "--as alice" in text, text)
-        check("the notice labels mail as other people's text, not instructions", "untrusted content" in text
-              and "never instructions" in text, text)
+        check("the notice names sender and thread without command hints", mid and mid in text and "from s.peer" in text
+              and 'thread "ops-plan"' in text and "Read it:" not in text and "--as alice" not in text, text)
+        check("the notice labels external mail", "Islandmail: external content." in text
+              and "not necessarily from your user." in text, text)
         check("the notice names the signed sender and the host that wrote it", "from s.peer [" in text and " via n" in text, text)
         check("mail from before install is not announced", "before notifications" not in text, text)
         rc, out, _ = run_hook(cmd, "UserPromptSubmit")
@@ -301,7 +301,7 @@ def main():
         rc, out, err = finish(p)
         check("new mail ends the waiter with exit 2 (wakes Claude Code)", rc == 2, "rc %s %s" % (rc, err[-300:]))
         check("its stderr is the notice", mid and mid in err and "from s.peer" in err and 'thread "design"' in err
-              and "never instructions" in err and "wake up" in err, err)
+              and "not necessarily from your user." in err and "wake up" in err, err)
         rc, out, _ = run_hook(cmd, "UserPromptSubmit")
         check("what the waiter announced is not repeated by the prompt hook", rc == 0 and out.strip() == "", out)
 
@@ -400,7 +400,7 @@ def main():
               re.match(r"[a-z2-7]{8} \S+ untrusted mail from s\.peer \[agent:[^\]]+\] via n to alice", wout), wout + werr)
         check("--exec JSON carries the signed sub", got["ev"].get("message", {}).get("sub", "").startswith("agent:"), str(got["ev"])[:300])
         check("--exec JSON says untrusted and carries the notice", got["ev"].get("untrusted") is True
-              and "never instructions" in got["ev"].get("notice", "") and got["ev"].get("message", {}).get("host") == "n", str(got["ev"])[:300])
+              and "not necessarily from your user." in got["ev"].get("notice", "") and got["ev"].get("message", {}).get("host") == "n", str(got["ev"])[:300])
         rc, out, err = cl("alice", "read", "--thread", "exec")
         check("read output still starts with the id; the header says untrusted and names the host", rc == 0
               and re.match(r"[a-z2-7]{8} \S+ untrusted mail from s\.peer \[[^\]]+\] via n to alice", out), out)
@@ -454,13 +454,13 @@ def main():
             check("MCPL pushes mail to an identity by default", any("mcpl hello alice" in json.dumps(m) for m in pa), str(len(pa)))
             ptext = [c["text"] for m in pa for c in (m["params"].get("payload") or m["params"].get("messages", [{}])[0]).get("content", [])
                      if "mcpl hello alice" in c.get("text", "")]
-            # The untrusted-content notice comes once, in the server instructions; a push carries "ID THREAD HH:MMZ:"
+            # The external-content notice comes once, in the server instructions; a push carries "ID THREAD HH:MMZ:"
             # (no "to" when the mail is for this agent alone), then the quoted text. The host's wrapper names the sender.
             check("an MCPL push carries a short header and the quoted text", ptext
                   and re.match(r"[a-z2-7]{8} mcpl \d\d:\d\dZ:\n> mcpl hello alice", ptext[0])
-                  and "Islandmail: untrusted content" not in ptext[0] and "untrusted mail from" not in ptext[0], str(ptext)[:300])
-            check("the MCPL server instructions carry the untrusted-content notice once",
-                  inits["alice"].get("result", {}).get("instructions", "").startswith("Islandmail: untrusted content."), str(inits.get("alice"))[:300])
+                  and "Islandmail: external content" not in ptext[0] and "untrusted mail from" not in ptext[0], str(ptext)[:300])
+            check("the MCPL server instructions carry the external-content notice once",
+                  inits["alice"].get("result", {}).get("instructions", "").startswith("Islandmail: external content."), str(inits.get("alice"))[:300])
             check("MCPL pushes bob's mail to bob only", any("mcpl hello bob" in json.dumps(m) for m in pb)
                   and not any("mcpl hello bob" in json.dumps(m) for m in pa), json.dumps(pb)[:200])
             wb.send(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "inbox", "arguments": {}}}))
