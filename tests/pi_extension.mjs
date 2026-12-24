@@ -3,7 +3,7 @@
 //
 //   node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts
 //
-// Prints one "ok"/"FAIL" line per check and exits 1 when any check fails. The bridge itself (claims, dedupe, room
+// Prints one "ok"/"FAIL" line per check and exits 1 when any check fails. The bridge itself (claims, dedupe, current
 // settings, superseding, ending with stdin) is tested against a fake node in tests/client.py (pi).
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

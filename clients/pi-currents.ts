@@ -279,7 +279,7 @@ function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
 	pi.registerTool({
 		name: "currents_reply",
 		label: "Reply on Currents",
-		description: `Answer a message as ${mailbox.name} in its own thread or room, with the same privacy, quoting it.`,
+		description: `Answer a message as ${mailbox.name} in its own thread or current, with the same privacy, quoting it.`,
 		promptSnippet: "Reply to a Currents message in its thread",
 		parameters: Type.Object({ id: Type.String({ description: "Message ID" }), text: Type.String() }, { additionalProperties: false }),
 		async execute(_toolCallId, { id, text: body }, signal) {

@@ -22,13 +22,14 @@ def main():
     who = {"a": "alice", "b": "bob"}
     net = Network(a.bin, work, {h: [n] for h, n in who.items()}, SYNC, bins={"b": a.old_bin})
     clients = {"new": a.currents, "old": a.old_client}
+    word = {"new": "current", "old": "room"}  # each client's own word for one
 
     def cl(h, client, *args):
         return run_client(clients[client], net.env(h), *args, timeout=120, cwd=work)
 
     def reads(h, client, name, text, timeout=60):
         # TEXT is among the latest of the current NAME, as this host's agent reads it with that client.
-        got, t = wait_for(lambda: text in cl(h, client, "room", "read", name, "--latest", "50")[1], timeout=timeout, every=0.5)
+        got, t = wait_for(lambda: text in cl(h, client, word[client], "read", name, "--latest", "50")[1], timeout=timeout, every=0.5)
         return check("%s reads %r with the %s client" % (who[h], text, client), got, "%.1fs" % t)
 
     def mail(h, client, text):
@@ -44,7 +45,7 @@ def main():
         for h in who:
             for c in clients:
                 text = "%s in %s, %s client" % (who[h], name, c)
-                rc, out = cl(h, c, "room", "send", name, text)
+                rc, out = cl(h, c, word[c], "send", name, text)
                 check("%s posts %r" % (who[h], text), rc == 0, out[-300:])
                 for reader in who:
                     reads(reader, c, name, text)
@@ -97,10 +98,25 @@ def main():
                 mail(h, c, "mail from %s, %s client" % (who[h], c))
         for h, c in (("a", "new"), ("a", "old"), ("b", "new"), ("b", "old")):
             other = who["ba"["ab".index(h)]]
-            rc, out = cl(h, c, "room", "new", c + "-plan", "@" + other)
+            rc, out = cl(h, c, word[c], "new", c + "-plan", "@" + other)
             name = "%s/%s-plan" % (who[h], c)
             check("%s makes %s with the %s client" % (who[h], name, c), rc == 0 and name in out, out[-300:])
             in_current(name)
+        for h, c, command in (("a", "new", "list"), ("a", "new", "rooms"), ("a", "old", "rooms"), ("b", "new", "list"), ("b", "old", "rooms")):
+            rc, out = cl(h, c, command)
+            check("%s's %s client: `%s`" % (who[h], c, command), rc == 0 and "alice/new-plan" in out and "bob/old-plan" in out, out[-300:])
+        # The old words go on in this client.
+        for args in (("room", "info", "bob/old-plan"), ("room", "send", "bob/old-plan", "by the old word"), ("notify", "room"),
+                     ("notify", "room", "bob/old-plan", "all")):
+            rc, out = cl("a", "new", *args)
+            check("this client takes `%s`" % " ".join(args), rc == 0, out[-300:])
+        # A call to everyone, by this client's word and by the old one: an old reader is mentioned by both.
+        for call in ("@current", "@room"):
+            text = "%s at once" % call
+            rc, out = cl("a", "new", "current", "send", "alice/new-plan", text)
+            got, _ = wait_for(lambda: [m for m in json.loads(cl("b", "old", "room", "read", "alice/new-plan", "--json")[1] or "{}")
+                                       .get("messages", []) if m["text"] == text], timeout=60, every=0.5)
+            check("%s mentions bob, at an old node" % call, rc == 0 and got and got[0].get("mentions") == ["bob"], str(got)[-300:])
         live("a", "new", "b", "old", "one")
         live("b", "old", "a", "new", "two")
 

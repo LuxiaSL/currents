@@ -114,13 +114,13 @@ def main():
                           timeout=30, every=1)
         check("a fetched it from c in sync (and acknowledged it with the next)", got)
 
-        # A private room of this build with the older node in it: the add and room posts reach it (v1).
-        rc, out = cl("a", "room", "new", "mixed", "@bob", "--topic", "rollout")
-        check("alice makes a private room with bob", rc == 0 and "alice/mixed" in out, out[-200:])
-        rc, out = cl("a", "room", "send", "alice/mixed", "room post from new")
+        # A private current of this build with the older node in it: the add and posts in it reach it (v1).
+        rc, out = cl("a", "current", "new", "mixed", "@bob", "--topic", "rollout")
+        check("alice makes a private current with bob", rc == 0 and "alice/mixed" in out, out[-200:])
+        rc, out = cl("a", "current", "send", "alice/mixed", "post in it from new")
         check("alice posts in it", rc == 0, out[-200:])
-        got, t = wait_for(lambda: "room post from new" in texts("b", "--thread", "alice/mixed"), timeout=60, every=0.5)
-        check("bob reads the room post on the older node", got, "%.1fs" % t)
+        got, t = wait_for(lambda: "post in it from new" in texts("b", "--thread", "alice/mixed"), timeout=60, every=0.5)
+        check("bob reads the post in it on the older node", got, "%.1fs" % t)
 
         # Day anchors: a and c (two of three nodes, a majority) fix a closed day, and mail still flows to and from the
         # older node afterwards.

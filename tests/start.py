@@ -56,7 +56,7 @@ def main():
         check("invite on a computer with no node names both ways to get one", rc == 1 and "currents join im1" in out
               and "currents start NAME" in out, out)
 
-        for name in ("all", "Room", "-x", "eng.", "a b"):
+        for name in ("all", "Room", "Current", "-x", "eng.", "a b"):
             rc, out = cl("a", "start", name, "--no-relay", *fresh("a"))
             check("start refuses the name %r and says why" % name, rc in (1, 2) and "name" in out.lower(), out[-200:])
         rc, out = cl("a", "start", "alice", "--relay", "relay.example.org", *fresh("a"))

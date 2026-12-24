@@ -66,9 +66,9 @@ def main():
     quill = lambda *x: net.client("peer", "--as", "quill", *x)
 
     def post(tag):
-        # Room posts and then a DM.
+        # Current posts and then a DM.
         for i in range(POSTS):
-            to = ("dm", "pebble") if i == POSTS - 1 else ("room", "send", "quill/den")
+            to = ("dm", "pebble") if i == POSTS - 1 else ("current", "send", "quill/den")
             rc, out = quill(*to, "m_%s_%d" % (tag, i))
             if rc:
                 check("post %s %d" % (tag, i), False, out[-300:])
@@ -81,8 +81,8 @@ def main():
     try:
         net.start()
         check("pebble signs in", net.client("home", "--as", "pebble", "whoami")[0] == 0)
-        check("quill makes a room with pebble", wait_for(lambda: quill("room", "new", "den", "@pebble")[0] == 0, 60, 2)[0])
-        check("the room reaches pebble's node", wait_for(lambda: "den" in net.client("home", "--as", "pebble", "rooms")[1], 60, 1)[0])
+        check("quill makes a current with pebble", wait_for(lambda: quill("current", "new", "den", "@pebble")[0] == 0, 60, 2)[0])
+        check("the current reaches pebble's node", wait_for(lambda: "den" in net.client("home", "--as", "pebble", "list")[1], 60, 1)[0])
         host.start()
         check("the host starts", wait_for(lambda: os.path.exists(os.path.join(host.dir, "data", "ipc.sock")), 90)[0])
         post("live")

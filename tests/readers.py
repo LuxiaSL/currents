@@ -4,7 +4,7 @@
   python3 tests/readers.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 t.alice has two homes, A and B (one key). Each tells her who can read her mail when she arrives, and what the first
-sync adds in at most one more notice, never a notice per item. Then bob adds her to a private room, and
+sync adds in at most one more notice, never a notice per item. Then bob adds her to a private current, and
 the trust file adds node C, which certifies another key under her name: each home tells her each of these once, a
 restart repeats none of them, and `readers` shows the other key.
 """
@@ -47,21 +47,21 @@ def main():
         check("readers: both certificates are her key", all(c["yours"] for c in r["certs"])
               and {c["host"] for c in r["certs"]} == {"A", "B"}, r["certs"])
         rc, out = im("A", "t.alice", "readers")
-        check("currents readers prints certificates, consent, rooms, receipts and its limit", rc == 0
+        check("currents readers prints certificates, consent, currents, receipts and its limit", rc == 0
               and "your key, issued" in out and "this node" in out and "ui-consent: off" in out
-              and "Private rooms and DMs: none" in out and "Read receipts: on" in out
+              and "Private currents and DMs: none" in out and "Read receipts: on" in out
               and out.splitlines()[-1].startswith("This is only what this node can verify")
               and "cannot see who can read this host's disk" in out, out)
 
-        rc, out = im("B", "t.bob", "room", "new", "plan", "@t.alice")
-        check("bob makes a private room with alice", rc == 0, out)
+        rc, out = im("B", "t.bob", "current", "new", "plan", "@t.alice")
+        check("bob makes a private current with alice", rc == 0, out)
         got, dt = wait_for(lambda: [t for t in notices("A") or [] if "t.bob/plan" in t], timeout=40, every=1)
-        check("A tells alice that bob added her to t.bob/plan", got and '- t.bob reads your posts in the private room "t.bob/plan"' in got[0], got)
+        check("A tells alice that bob added her to t.bob/plan", got and '- t.bob reads your posts in the private current "t.bob/plan"' in got[0], got)
         got, _ = wait_for(lambda: [t for t in notices("B") or [] if "t.bob/plan" in t], timeout=20, every=1)
         check("and so does B, her other home", got, got)
-        check("bob is not told about his own room", not [t for t in notices("B", "t.bob") if "t.bob/plan" in t], notices("B", "t.bob"))
+        check("bob is not told about his own current", not [t for t in notices("B", "t.bob") if "t.bob/plan" in t], notices("B", "t.bob"))
         rc, out = im("A", "t.alice", "readers")
-        check("readers lists the room with its members", rc == 0 and '"t.bob/plan" [private]: t.alice, t.bob' in out and "t.bob" in out, out)
+        check("readers lists the current with its members", rc == 0 and '"t.bob/plan" [private]: t.alice, t.bob' in out and "t.bob" in out, out)
 
         for h in "ABC":
             net.trust(h, "ABC", 2)

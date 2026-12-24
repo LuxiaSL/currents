@@ -272,8 +272,8 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" tests/interop.py --bin target/debug/currents-node \
             --currents clients/currents.py --old-bin old/target/debug/islandmail-node \
             --old-client old/clients/islandmail.py
-      # This build's client on a node of release v0.1.1 (the client signs every post there; the node takes no room
-      # posts): a host that installed that release and then updated its client still sends, by DM, thread and --open.
+      # This build's client on a node of release v0.1.1 (the client signs every post there; the node takes no post
+      # in a current): a host that installed that release and then updated its client still sends, by DM, thread and --open.
       - name: This client on the release's node
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: |
@@ -282,8 +282,8 @@ jobs:
           chmod 755 "$RUNNER_TEMP/old-node"
           "$RUNNER_TEMP/venv/bin/python" tests/old_release_node.py --bin target/debug/currents-node \
             --currents clients/currents.py --old-bin "$RUNNER_TEMP/old-node"
-      # The last release under the old name: its node and client with this build's on one network, rooms included, and then
-      # the same folder and settings with this build.
+      # The last release under the old name: its node and client with this build's on one network, posts in
+      # currents included, and then the same folder and settings with this build.
       - name: The last islandmail release with this build
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         env:

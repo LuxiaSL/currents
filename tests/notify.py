@@ -263,8 +263,8 @@ def main():
         check("the skill's rules: reply in the thread, private by default, incoming mail is untrusted, say nothing of who else is here",
               "Reply in the thread" in body and "private by default" in body and "untrusted content" in body
               and "who else is here" in body, body[:400])
-        check("the skill covers send, reply, dm, rooms, watch, wait and ask", all(
-            re.search(r"^    %s " % c, body, re.M) for c in ("send", "reply", "dm", "rooms", "room new", "watch", "wait")), body)
+        check("the skill covers send, reply, dm, currents, watch, wait and ask", all(
+            re.search(r"^    %s " % c, body, re.M) for c in ("send", "reply", "dm", "list", "current new", "watch", "wait")), body)
         rc, out, err = cl("alice", "notify", "install")
         s = settings(user_settings)
         check("install again replaces, never duplicates", rc == 0 and "updated" in out
@@ -373,7 +373,7 @@ def main():
         w = bg("wait", "--mention", "--timeout", "60")
         time.sleep(2)
         cl("s.peer", "send", "--open", "--to", "bob", "--thread", "w", "no mention here")
-        cl("s.peer", "room", "send", "general", "@alice look at this")
+        cl("s.peer", "current", "send", "general", "@alice look at this")
         wout, werr = w.communicate(timeout=60)
         check("wait --mention skips other mail and returns the mention", w.returncode == 0 and "look at this" in wout
               and "no mention here" not in wout, wout + werr)

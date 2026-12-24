@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""A room across nodes that trust only a hub, every key a throwaway made here.
+"""A current across nodes that trust only a hub, every key a throwaway made here.
 
-  python3 tests/hub_rooms.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+  python3 tests/hub_current.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 Hosts: "hub" (names alice) trusts "north" (names n.) and "south" (names s.); north and south each trust only the hub.
-alice makes a private room with n.bob and s.carol; her client vouches for their keys and home nodes. Checks: mail in
-the room goes both ways between north and south (through the hub); an envelope north cannot take (carol's mail to
+alice makes a private current with n.bob and s.carol; her client vouches for their keys and home nodes. Checks: mail in
+the current goes both ways between north and south (through the hub); an envelope north cannot take (carol's mail to
 alice alone) is logged once, not on every sync; after alice removes carol, a post carol's node wrote without knowing
 of the removal reaches the hub but north refuses it.
 """
@@ -24,13 +24,13 @@ def main():
     net = Network(a.bin, work, {"hub": ["alice"], "north": ["n."], "south": ["s."]}, SYNC, a.currents,
                   trusts={"north": ("hub", "north"), "south": ("hub", "south")})
     home = {"alice": "hub", "n.bob": "north", "s.carol": "south"}
-    room = "alice/plan"
+    current = "alice/plan"
 
     def cl(agent, *args, timeout=60):
         return net.client(home[agent], "--as", agent, *args, timeout=timeout, USER=agent.split(".")[-1])
 
     def texts(agent):
-        rc, out = cl(agent, "room", "read", room, "--latest", "200", "--json")
+        rc, out = cl(agent, "current", "read", current, "--latest", "200", "--json")
         try:
             return [m["text"] for m in json.loads(out)["messages"]] if rc == 0 else []
         except ValueError:
@@ -54,18 +54,18 @@ def main():
         rc, out = cl("s.carol", "send", "--to", "alice", "--thread", "note", "just for alice")
         check("carol writes to alice alone", rc == 0, out[-160:])
 
-        rc, out = cl("alice", "room", "new", "plan", "@n.bob", "@s.carol")
-        check("alice makes a room with n.bob and s.carol", rc == 0 and "n.bob" in out and "s.carol" in out, out[-300:])
+        rc, out = cl("alice", "current", "new", "plan", "@n.bob", "@s.carol")
+        check("alice makes a current with n.bob and s.carol", rc == 0 and "n.bob" in out and "s.carol" in out, out[-300:])
         got, t = wait_for(lambda: any("vouched for the nodes of" in x for x in texts("n.bob")), timeout=40)
-        check("north reads the room and alice's vouch", got, "%.1fs" % t)
+        check("north reads the current and alice's vouch", got, "%.1fs" % t)
         got, t = wait_for(lambda: any("vouched for the nodes of" in x for x in texts("s.carol")), timeout=40)
         check("south reads it too", got, "%.1fs" % t)
 
-        rc, out = cl("s.carol", "room", "send", room, "hello from the south")
+        rc, out = cl("s.carol", "current", "send", current, "hello from the south")
         check("carol posts at south", rc == 0, out[-200:])
         got, t = wait_for(lambda: "hello from the south" in texts("n.bob"), timeout=40)
-        check("bob reads it at north (south's node vouched in this room)", got, "%.1fs" % t)
-        rc, out = cl("n.bob", "room", "send", room, "hello from the north")
+        check("bob reads it at north (south's node vouched in this current)", got, "%.1fs" % t)
+        rc, out = cl("n.bob", "current", "send", current, "hello from the north")
         check("bob posts at north", rc == 0, out[-200:])
         got, t = wait_for(lambda: "hello from the north" in texts("s.carol"), timeout=40)
         check("carol reads it at south", got, "%.1fs" % t)
@@ -76,23 +76,23 @@ def main():
         time.sleep(SYNC * 5)
         seen = refusals("north")
         counts = {i: seen.count(i) for i in set(seen)}
-        check("north refuses mail outside the room (carol's note to alice)", len(counts) >= 1, counts)
+        check("north refuses mail outside the current (carol's note to alice)", len(counts) >= 1, counts)
         check("and logs each refused envelope once, not on every sync", counts and max(counts.values()) == 1, counts)
 
         # Removal: south is down while alice removes carol, and the hub is down while carol (not knowing) posts.
         with open(os.path.join(work, "north.log")) as f:
             before = len(f.read())
         net.nodes["south"].stop()
-        rc, out = cl("alice", "room", "remove", room, "s.carol")
+        rc, out = cl("alice", "current", "remove", current, "s.carol")
         check("alice removes carol", rc == 0, out[-200:])
         def north_dropped():
-            rc, out = cl("n.bob", "room", "info", room, "--json")
+            rc, out = cl("n.bob", "current", "info", current, "--json")
             return rc == 0 and "s.carol" not in json.loads(out).get("members", {})
         got, t = wait_for(north_dropped, timeout=40)
         check("north sees carol removed", got, "%.1fs" % t)
         net.nodes["hub"].stop()
         check("south starts while the hub is down", net.nodes["south"].start())
-        rc, out = cl("s.carol", "room", "send", room, "after my removal")
+        rc, out = cl("s.carol", "current", "send", current, "after my removal")
         check("carol's node, not knowing, still writes her post", rc == 0, out[-200:])
         check("the hub starts again", net.nodes["hub"].start())
         got, t = wait_for(lambda: "after my removal" in texts("alice"), timeout=60)
@@ -101,7 +101,7 @@ def main():
         def why():
             with open(os.path.join(work, "north.log")) as f:
                 return [l for l in f.read()[before:].splitlines() if "refused envelope" in l
-                        and ("s.carol" in l or "no room vouch names it as a home node" in l)]
+                        and ("s.carol" in l or "no vouch in a current names it as a home node" in l)]
         # After the hub's restart north may take a few sync rounds to be offered it.
         got, t = wait_for(why, timeout=60)
         time.sleep(SYNC * 3)

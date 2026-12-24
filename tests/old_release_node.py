@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """This build's client on a node of an older release (v0.1.1 and before: the client signs every post, and the node
-takes no room posts): an agent on that node sends with this client, by DM, in a thread and with --open, and reads and
+takes no posts in a current): an agent on that node sends with this client, by DM, in a thread and with --open, and reads and
 replies; a node of this build on the same network exchanges mail with it both ways. Then that host upgrades: this build
 starts on the older node's store with the config its `join` wrote. CI runs the release's node binary.
 
@@ -49,7 +49,7 @@ def main():
             check("%s is certified at %s with this client" % (agent[h], h), cl(h, "whoami")[0] == 0)
         time.sleep(3 * SYNC)  # certificates and key records travel by sync
 
-        sent("b", "alice", "dm from the old node")             # a DM room post: signed by the client there
+        sent("b", "alice", "dm from the old node")             # a post in a DM: signed by the client there
         arrives("a", "dm from the old node")
         sent("b", "alice", "thread mail from the old node", "--thread", "rollout")
         arrives("a", "thread mail from the old node")
