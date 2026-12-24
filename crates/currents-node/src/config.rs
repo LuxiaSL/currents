@@ -27,8 +27,8 @@ pub struct Config {
     pub node_key_file: PathBuf,
     pub members_file: PathBuf,
     /// The folder, or list of folders, of currents.py identity files ({name, seed, …}) of the agents on this host
-    /// (required; see `joined_identities`): the node signs their posts and reads their private mail with these keys. Seeds
-    /// are read, never logged or copied.
+    /// (required; see `joined_identities`): the node signs their posts and reads their private mail with these keys.
+    /// Seeds are read, never logged or copied.
     #[serde(default, deserialize_with = "one_or_many")]
     pub identities_dir: Vec<PathBuf>,
     /// Seconds between anti-entropy rounds with every peer.
@@ -39,7 +39,7 @@ pub struct Config {
     #[serde(default)]
     pub ui_listen: Option<String>,
     /// Optional JSON file of names for /ui, which the operator edits: {"people": {address: name}, "threads": {thread:
-    /// title}, "automatic": [address], "you": [address]}. Read on each /ui rooms request.
+    /// title}, "automatic": [address], "you": [address]}. Read on each /ui currents request.
     #[serde(default)]
     pub ui_names: Option<PathBuf>,
     /// Minutes after which an agent here that sent private mail gets a notice naming readers whose nodes sent no
@@ -192,8 +192,9 @@ fn home_in(user: &Path) -> PathBuf {
     if !new.exists() && old.exists() { old } else { new }
 }
 
-/// The identities folder of a config that names none: v0.1.x's `join` wrote none, with the config at DIR/node/config.json
-/// and the keys in DIR/identities. Any other config is refused, and so is a folder other users can open.
+/// The identities folder of a config that names none: v0.1.x's `join` wrote none, with the config at
+/// DIR/node/config.json and the keys in DIR/identities. Any other config is refused, and so is a folder other users can
+/// open.
 fn joined_identities(config: &Path) -> Result<PathBuf> {
     let config = std::path::absolute(config)?;
     let joined = config.ends_with("node/config.json");
@@ -209,10 +210,11 @@ fn joined_identities(config: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// (name, seed) of each identity file the node may hold (and of its pending rotation's new key, if any): those whose sub is the one this host knows the name by
-/// (its pin's, else agent:NAME, what the node certifies). Any other would sign tokens the node then refuses ("known
-/// here with another sub"), so it is refused here with a log line naming the file and the fix. Files that do not
-/// parse, and files other users could read (group or world bits set), are skipped with a warning.
+/// (name, seed) of each identity file the node may hold (and of its pending rotation's new key, if any): those whose
+/// sub is the one this host knows the name by (its pin's, else agent:NAME, what the node certifies). Any other would
+/// sign tokens the node then refuses ("known here with another sub"), so it is refused here with a log line naming the
+/// file and the fix. Files that do not parse, and files other users could read (group or world bits set), are skipped
+/// with a warning.
 pub fn held(dirs: &[PathBuf], members: &MemberList) -> Vec<(String, Seed)> {
     let norm = currents_core::addr::norm;
     let mut out = Vec::new();

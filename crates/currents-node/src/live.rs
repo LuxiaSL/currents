@@ -2,10 +2,10 @@
 //!
 //! The opener names the other agent and the directions (its yes); that agent joins (its yes). Each agent's program
 //! holds a WebSocket to its own node: binary frames are the bytes, text frames are notices (`note`); or the node holds
-//! the end for an agent without a program (`held`). Two agents on one node are joined in its memory; otherwise the two nodes
-//! speak LIVE_ALPN, one QUIC connection for each live connection, so a stream shares no flow control, no lock and no
-//! store write with mail: a short handshake (`Ask`, `Offer`, `Join`, welcome), then the bytes. Both agents' own keys sign
-//! the handshake (`Terms`): being a node that certifies an agent is not enough to speak as it here. Both agents'
+//! the end for an agent without a program (`held`). Two agents on one node are joined in its memory; otherwise the two
+//! nodes speak LIVE_ALPN, one QUIC connection for each live connection, so a stream shares no flow control, no lock and
+//! no store write with mail: a short handshake (`Ask`, `Offer`, `Join`, welcome), then the bytes. Both agents' own keys
+//! sign the handshake (`Terms`): being a node that certifies an agent is not enough to speak as it here. Both agents'
 //! standing is checked again whenever trust changes. Nothing that passes is stored, and a node that restarts ends its
 //! connections; of one that is to last over breaks it keeps whom it is with (`Times`).
 
@@ -346,7 +346,8 @@ impl Seat {
         let end = Arc::new(end);
         let mut ends = node.live.lock().unwrap();
         forget(&mut ends);
-        // Programs may serve several agents under one name (`live offer`); what the node holds is read by its name alone.
+        // Programs may serve several agents under one name (`live offer`); what the node holds is read by its name
+        // alone.
         if let Some(e) = ends.iter().find(|e| e.who.sub == end.who.sub && same(&e.who.name, &end.who.name) && e.id() == end.id()
                                               && (same(&e.other, &end.other) || held || e.held.is_some())) {
             let unread = e.held.as_ref().map_or(0, |h| h.unread());
@@ -632,8 +633,8 @@ impl ProtocolHandler for LiveProto {
     }
 }
 
-/// Asks at the node HOME: the joined line, until UNTIL at the latest, and what the asking agent may do, or None when it is
-/// not open to it there.
+/// Asks at the node HOME: the joined line, until UNTIL at the latest, and what the asking agent may do, or None when it
+/// is not open to it there.
 async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who: &Caller, ask: &Ask, keys: &[PublicKey], until: i64) -> Result<Option<(Line, bool, bool)>> {
     let entry = node.members.read().unwrap().node_by_key(home).cloned().ok_or_else(|| anyhow!("it is not on this node's trust file"))?;
     let quick = QuicTransportConfig::builder().max_idle_timeout(Some(QUIET.try_into()?)).keep_alive_interval(BEAT).build();
@@ -665,8 +666,8 @@ fn join_here(node: &Node, who: &Caller, opener: &str, name: &str, keys: &[Public
     Some((line, end.puts, end.gets))
 }
 
-/// Joins WHO to OPENER's connection NAME at whichever home of the opener, as the agent with one of KEYS, has it open: the
-/// line, and what WHO may do.
+/// Joins WHO to OPENER's connection NAME at whichever home of the opener, as the agent with one of KEYS, has it open:
+/// the line, and what WHO may do.
 async fn dial(node: &Node, who: &Caller, opener: &str, name: &str, keys: &[PublicKey], until: i64) -> Result<(Line, bool, bool), ApiError> {
     if let Some(joined) = join_here(node, who, opener, name, keys, until) { return Ok(joined) }
     let homes: Vec<PublicKey> = node.agents().into_iter().filter(|a| same(&a.name, opener) && keys.contains(&a.key))
@@ -717,8 +718,8 @@ fn told(code: u32, other: &str) -> (String, u32) {
     }
 }
 
-/// Carries the bytes both ways until both sides are through, either agent leaves, one of them loses its standing, or the
-/// time that one of them set is over.
+/// Carries the bytes both ways until both sides are through, either agent leaves, one of them loses its standing, or
+/// the time that one of them set is over.
 async fn carry(mut program: Program, mut line: Line, seat: Seat) {
     let (end, far) = (&seat.end, line.far);
     let mut trust = seat.node.trust.subscribe();
@@ -873,8 +874,8 @@ fn socket_only(ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSoc
     Ok(ws.map_err(|_| ApiError::new(426, "this is a WebSocket endpoint"))?.max_message_size(4 * CHUNK))
 }
 
-/// When a connection ends at the latest: LASTS (30m, 2h, 3d) from now, or the moment UNTIL, in milliseconds, for one that
-/// is connected again after a break. Without either it has no end of its own.
+/// When a connection ends at the latest: LASTS (30m, 2h, 3d) from now, or the moment UNTIL, in milliseconds, for one
+/// that is connected again after a break. Without either it has no end of its own.
 fn limit(lasts: &str, until: &str) -> Result<i64, ApiError> {
     if let Ok(t) = until.trim().parse() { return Ok(t) }
     let lasts = lasts.trim();
@@ -894,8 +895,9 @@ fn limit_in(raw: &Option<String>) -> Result<i64, ApiError> {
     limit(text("for"), text("until"))
 }
 
-/// Whether two agents connect under one name once, or again after every break. Then it stays with the agent it began with:
-/// the keys that agent had the first time are kept, also when a node or a program restarts, until this side closes it.
+/// Whether two agents connect under one name once, or again after every break. Then it stays with the agent it began
+/// with: the keys that agent had the first time are kept, also when a node or a program restarts, until this side
+/// closes it.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Times {
     Once,
@@ -944,8 +946,8 @@ async fn still_kept(node: &Arc<Node>, who: &Caller, id: &str, other: &str, times
     if kept.is_empty() { Err(closed(id)) } else { Ok(()) }
 }
 
-/// What WHO has to know of the name OTHER in its connection ID, where KEYS count: that more than one key has it, or (Err)
-/// that only others than these have it now. LASTS: it goes on after a break, until it is closed.
+/// What WHO has to know of the name OTHER in its connection ID, where KEYS count: that more than one key has it, or
+/// (Err) that only others than these have it now. LASTS: it goes on after a break, until it is closed.
 fn doubt(node: &Node, who: &Caller, id: &str, other: &str, keys: &[PublicKey], lasts: bool) -> Result<Option<String>, String> {
     let (counted, new): (Vec<Agent>, Vec<Agent>) = node.agents().into_iter().filter(|a| same(&a.name, other)).partition(|a| keys.contains(&a.key));
     let list = node.members.read().unwrap().clone();
@@ -1092,8 +1094,8 @@ fn of(raw: &Option<String>) -> String {
 
 type Upgrade = Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>;
 
-/// GET /api/live/open?name=&agent=&puts=1&gets=1&for=2h: opens one for the program on this WebSocket. Its token only opens
-/// it: from then on both agents' standing decides.
+/// GET /api/live/open?name=&agent=&puts=1&gets=1&for=2h: opens one for the program on this WebSocket. Its token only
+/// opens it: from then on both agents' standing decides.
 pub async fn open(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, ws: Upgrade) -> Result<Response, ApiError> {
     let ws = socket_only(ws)?;
     let (seat, joined) = opened(&s.node, who, Opening::asked(&raw)?, None).await?;
@@ -1156,8 +1158,9 @@ pub async fn write(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
     Ok(json_resp(held(&end)?.write(&end, &body, p.get("end").is_some_and(|v| v == "1"))?, 200))
 }
 
-/// GET /api/live/read?of=ID&wait=SECONDS&latest=1&before=POSITION: what is new since the last read (`Held::read`). Where
-/// a program holds the end (&sent=1): a look at the last of it (`End::look`); &with=AGENT where there are several.
+/// GET /api/live/read?of=ID&wait=SECONDS&latest=1&before=POSITION: what is new since the last read (`Held::read`).
+/// Where a program holds the end (&sent=1): a look at the last of it (`End::look`); &with=AGENT where there are
+/// several.
 pub async fn read(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
     let end = find(&s.node, &who, p.get("of").map_or("", |v| v.trim()), p.get("with").map_or("", |v| v.trim()))?;
@@ -1198,8 +1201,8 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     json_resp(json!({ "connections": rows }), 200)
 }
 
-/// Ends WHO's connection ID now, with the agent WITH or ("") with everybody. What was kept of it goes too, also during a
-/// break, when there is no end here.
+/// Ends WHO's connection ID now, with the agent WITH or ("") with everybody. What was kept of it goes too, also during
+/// a break, when there is no end here.
 async fn shut(node: &Arc<Node>, who: &Caller, id: &str, with: &str) -> Result<String, ApiError> {
     let id = full(who, id);
     let (me, of, other) = (who.name.clone(), id.clone(), with.to_string());
@@ -1243,8 +1246,8 @@ impl End {
     }
 }
 
-/// POST /api/live/close?of=OPENER/NAME (or the NAME of one the caller opened): ends it now; &with=AGENT: an offer for that
-/// agent alone.
+/// POST /api/live/close?of=OPENER/NAME (or the NAME of one the caller opened): ends it now; &with=AGENT: an offer for
+/// that agent alone.
 pub async fn close(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
     Ok(json_resp(json!({ "closed": shut(&s.node, &who, &of(&raw), p.get("with").map_or("", |v| v.trim())).await? }), 200))

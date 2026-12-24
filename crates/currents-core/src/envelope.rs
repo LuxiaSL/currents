@@ -87,8 +87,8 @@ impl PostStatement<'_> {
     }
 }
 
-/// The sender's digest of the body: salt, text, attachments and room fields (`Body::meta`, the exact JSON text the
-/// sender signed; empty meta adds nothing), each with the same length framing as the signature.
+/// The sender's digest of the body: salt, text, attachments and the current's fields (`Body::meta`, the exact JSON text
+/// the sender signed; empty meta adds nothing), each with the same length framing as the signature.
 pub fn post_digest_meta(salt: &[u8], text: &str, files: &[serde_json::Value], meta: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -216,7 +216,7 @@ pub struct Body {
     /// b64url salt of the sender's digest.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub salt: String,
-    /// Room fields (`room::Meta`) as the JSON text the sender signed; empty for plain mail.
+    /// A current's fields (`current::Meta`) as the JSON text the sender signed; empty for plain mail.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub meta: String,
 }
@@ -254,7 +254,8 @@ impl Envelope {
         Self::seal_to(d, node, &targets)
     }
 
-    /// Seal (v1) with the content key wrapped to exactly `targets` (X25519 keys: a node's rotating key, or an identity's).
+    /// Seal (v1) with the content key wrapped to exactly `targets` (X25519 keys: a node's rotating key, or an
+    /// identity's).
     pub fn seal_to(d: Draft<'_>, node: &Seed, targets: &[[u8; 32]]) -> Result<Envelope> {
         Self::seal_version(d, node, V1, |plain, ad| crypto::seal(plain, ad, targets))
     }
@@ -1021,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn room_fields_are_covered_by_the_digest() {
+    fn current_fields_are_covered_by_the_digest() {
         let salt = [7u8; 16];
         let plain = post_digest_meta(&salt, "hi", &[], "").unwrap();
         let meta = r#"{"room":"dana/x","mentions":["bob"]}"#;

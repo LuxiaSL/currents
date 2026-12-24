@@ -35,7 +35,8 @@ const V2_WRAP_CONTEXT: &str = crate::wire::V2_KEY_WRAP;
 const V2_TAG_CONTEXT: &str = crate::wire::V2_WRAP_TAG;
 /// Fewest wrap slots a reader accepts (what earlier builds wrote).
 pub const MIN_SLOTS: usize = 2;
-/// Fewest wrap slots this build writes: an audience of one to four keys (a DM, a reply, a small room) looks the same.
+/// Fewest wrap slots this build writes: an audience of one to four keys (a DM, a reply, a small current) looks the
+/// same.
 pub const WRITE_SLOTS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq)]

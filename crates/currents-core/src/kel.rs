@@ -1,4 +1,5 @@
-//! Key event logs (KEL): identity key rotation with pre-rotation, kills and witnessed recovery (docs/identity-rotation.md).
+//! Key event logs (KEL): identity key rotation with pre-rotation, kills and witnessed recovery
+//! (docs/identity-rotation.md).
 //!
 //! An agent's log starts with an inception event that states its current key and commits to the hash of a rotation
 //! key kept elsewhere. A rotation reveals that key, is signed by it, brings in a new current key (which signs too, as
@@ -947,7 +948,8 @@ impl Log {
                 None => break,
             }
         }
-        // Void keys: of every event that is neither one the state stands on nor waiting to follow it (see `State::void`).
+        // Void keys: of every event that is neither one the state stands on nor waiting to follow it (see
+        // `State::void`).
         let open = s.status == Status::Live || s.witnesses.nodes.is_empty();
         let standing: BTreeSet<PublicKey> = s.eras.iter().filter(|e| open || e.digest != s.digest).map(|e| e.key.id()).collect();
         let mut waiting = BTreeSet::from([s.digest]);

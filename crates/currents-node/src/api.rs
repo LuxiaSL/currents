@@ -67,10 +67,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/accepts", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::accept)))
         .route("/api/messages", get(list).post(post))
         .route("/api/messages/{id}", get(one))
-        .route("/api/rooms", get(rooms))
-        .route("/api/room", get(room))
-        .route("/api/room-ops", axum::routing::post(room_ops))
-        .route("/api/room-read", axum::routing::post(room_read))
+        .route("/api/currents", get(|s: State<AppState>, w: Caller| currents(s, w, "currents")))
+        .route("/api/current", get(|s: State<AppState>, w: Caller, q: RawQuery| current(s, w, q, "current")))
+        .route("/api/current-ops", axum::routing::post(current_ops))
+        .route("/api/current-read", axum::routing::post(current_read))
+        // The same under the names from before Currents had this one: clients of every age use them.
+        .route("/api/rooms", get(|s: State<AppState>, w: Caller| currents(s, w, "rooms")))
+        .route("/api/room", get(|s: State<AppState>, w: Caller, q: RawQuery| current(s, w, q, "room")))
+        .route("/api/room-ops", axum::routing::post(current_ops))
+        .route("/api/room-read", axum::routing::post(current_read))
         .route("/api/ui-consent", get(ui_consents).post(ui_consent))
         .route("/api/receipts", get(receipts_setting).post(set_receipts))
         .route("/api/readers", get(readers))
@@ -320,7 +325,7 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
                 // The client protocol (unchanged by envelope v2, which clients never handle).
                 "envelope_version": 1,
                 "versions": currents_core::versions::report(), "build": env!("CARGO_PKG_VERSION"),
-                "encryption_key": s.node.current_encryption_key(),
+                "encryption_key": s.node.encryption_key_in_use(),
                 "members_seq": members.seq, "auth": ["agent-token"],
                 "names": members.node_by_key(&s.node.seed.public()).map(|n| n.names.clone()).unwrap_or_default(),
                 "agent_token": { "format": "PASETO v4.public", "implicit_assertion": currents_core::wire::AGENT_TOKEN,
@@ -401,7 +406,7 @@ async fn revoke(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> R
     let v = local_json(&headers, &body)?;
     let out = blocking(&s.node, move |n| {
         let revoked = n.revoke(&v)?;
-        Ok(json!({ "revoked": revoked, "current": n.certified_current(v["name"].as_str().unwrap_or(""))? }))
+        Ok(json!({ "revoked": revoked, "current": n.certified_now(v["name"].as_str().unwrap_or(""))? }))
     }).await?;
     Ok(json_resp(out, 200))
 }
@@ -528,9 +533,10 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
 
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 1024 * 1024)?;
-    let p = blocking(&s.node, move |n| n.awaiting_kem(|n| match v["room"].as_str().filter(|_| v.get("to").is_none()) {
-        // {room, text, files?, reply_to?}: a room post, where the room's plan decides recipients and mode.
-        Some(room) => n.room_send(&who, room, v.clone(), None),
+    let p = blocking(&s.node, move |n| n.awaiting_kem(|n| match named_current(&v).filter(|_| v.get("to").is_none()) {
+        // {current, text, files?, reply_to?}: a post in a current, where the current's plan decides recipients and
+        // mode.
+        Some(current) => n.current_send(&who, current, v.clone(), None),
         None => n.post(&who, &v),
     })).await?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
@@ -592,29 +598,35 @@ pub fn resolve(node: &Node, id: &str, who: &Caller) -> Result<crate::store::Row,
     }
 }
 
-async fn rooms(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
-    let rooms = blocking(&s.node, move |n| n.rooms(&who)).await?;
-    Ok(json_resp(json!({ "rooms": rooms }), 200))
+/// The current a request names: "current", or "room" from a client that knows the old word.
+pub fn named_current(v: &Value) -> Option<&str> {
+    v["current"].as_str().or_else(|| v["room"].as_str())
 }
 
-async fn room(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+/// `key`: what the list is called in the answer, which follows the path asked for.
+async fn currents(State(s): State<AppState>, who: Caller, key: &'static str) -> Result<Response, ApiError> {
+    let currents = blocking(&s.node, move |n| n.currents(&who)).await?;
+    Ok(json_resp(json!({ key: currents }), 200))
+}
+
+async fn current(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, key: &'static str) -> Result<Response, ApiError> {
     let p = params(&raw);
     let id = p.get("id").ok_or_else(|| ApiError::new(400, "missing id"))?.clone();
-    Ok(json_resp(json!({ "room": blocking(&s.node, move |n| n.room_view(&who, &id)).await? }), 200))
+    Ok(json_resp(json!({ key: blocking(&s.node, move |n| n.current_view(&who, &id)).await? }), 200))
 }
 
-async fn room_ops(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+async fn current_ops(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     // An add waits, as a post does, for a new member's ML-KEM key to arrive by sync.
-    Ok(json_resp(blocking(&s.node, move |n| n.awaiting_kem(|n| n.room_op(&who, &v))).await?, 200))
+    Ok(json_resp(blocking(&s.node, move |n| n.awaiting_kem(|n| n.current_op(&who, &v))).await?, 200))
 }
 
-/// POST /api/room-read {room, seq}: the caller has read the room up to local seq `seq`.
-async fn room_read(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+/// POST /api/current-read {current, seq}: the caller has read the current up to local seq `seq`.
+async fn current_read(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
-    let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?.to_string();
+    let current = named_current(&v).ok_or_else(|| ApiError::new(400, "current is required"))?.to_string();
     let id = v["seq"].as_i64().filter(|&i| i >= 0).ok_or_else(|| ApiError::new(400, "seq is required"))?;
-    blocking(&s.node, move |n| Ok(n.store.mark_read(&who, &room, id)?)).await?;
+    blocking(&s.node, move |n| Ok(n.store.mark_read(&who, &current, id)?)).await?;
     Ok(json_resp(json!({ "ok": true }), 200))
 }
 
@@ -657,8 +669,8 @@ async fn ui_consents(State(s): State<AppState>, _who: Caller) -> Result<Response
 }
 
 /// POST /api/ui-sessions: a key for the /ui page, bound to the caller, for at most 12 hours. Read-only by default;
-/// `{"post": true, "seed": HEX}` lends the node the caller's agent key so the page can post as the caller: it lives only
-/// in `Node::lent` (memory, never written to disk or logged; `Seed` does not print) until the view key expires.
+/// `{"post": true, "seed": HEX}` lends the node the caller's agent key so the page can post as the caller: it lives
+/// only in `Node::lent` (memory, never written to disk or logged; `Seed` does not print) until the view key expires.
 /// `{"node": true}` with a node view token (signed by this node's own key, loopback Host only) opens a read-only view
 /// of all the mail this node holds.
 async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
@@ -936,7 +948,7 @@ mod tests {
         }
         // The data routes are reachable only sealed, through /ui/api/x: not directly, with the key or without.
         let view = format!("ui.{key}");
-        for path in ["/ui/api/me", "/ui/api/rooms", "/ui/api/messages", "/ui/api/files/00", "/ui/api/ping", "/api/node", "/api/me",
+        for path in ["/ui/api/me", "/ui/api/currents", "/ui/api/currents/new", "/ui/api/rooms", "/ui/api/messages", "/ui/api/files/00", "/ui/api/ping", "/api/node", "/api/me",
                      "/api/messages", "/api/agents", "/api/ui-sessions", "/api/stream", "/mcpl", "/ui/api/read", "/ui/api/rooms/new"] {
             assert_eq!(status(addr, "GET", path, &view).await, 404, "GET {path}");
             assert_eq!(status(addr, "POST", path, &view).await, 404, "POST {path}");
@@ -960,8 +972,11 @@ mod tests {
         let head = open_answer(&key, &a).unwrap().0;
         assert_eq!(head["s"].as_u64(), Some(409));
         assert!((head["t"].as_i64().unwrap() - now()).abs() < 5000, "the node's time, for the page's clock");
-        let (st, _) = raw(addr, &seal_request(&key, now(), &rid(), "/ui/api/rooms", None)).await;
-        assert_eq!(st, 200);
+        for (path, list) in [("/ui/api/currents", "currents"), ("/ui/api/rooms", "rooms")] {
+            let (st, sealed) = raw(addr, &seal_request(&key, now(), &rid(), path, None)).await;
+            let v: Value = serde_json::from_slice(&open_answer(&key, &sealed).unwrap().1).unwrap();
+            assert!(st == 200 && v[list].is_array(), "{path}: {v}");
+        }
         // A tampered request, an unknown view, a short body: one and the same 401, nothing sealed.
         let mut bad = seal_request(&key, now(), &rid(), "/ui/api/me", None);
         bad[40] ^= 1;
@@ -970,8 +985,8 @@ mod tests {
             assert_eq!(raw(addr, &body).await.0, 401);
         }
         // ui_listen reaches the read-only routes only, whatever the key may do.
-        for (path, b) in [("/ui/api/read", Some(json!({"room": "r", "seq": 1}))), ("/ui/api/rooms/new", Some(json!({"name": "x"}))),
-                          ("/ui/api/messages", Some(json!({"room": "r", "text": "hi"}))), ("/api/node", None), ("/ui", None)] {
+        for (path, b) in [("/ui/api/read", Some(json!({"current": "r", "seq": 1}))), ("/ui/api/currents/new", Some(json!({"name": "x"}))), ("/ui/api/rooms/new", Some(json!({"name": "x"}))),
+                          ("/ui/api/messages", Some(json!({"current": "r", "text": "hi"}))), ("/api/node", None), ("/ui", None)] {
             let (_, a) = raw(addr, &seal_request(&key, now(), &rid(), path, b)).await;
             let s = open_answer(&key, &a).unwrap().0["s"].as_u64().unwrap();
             assert!(s == 404 || s == 405, "{path}: {s}");

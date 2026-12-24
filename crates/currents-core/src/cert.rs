@@ -22,7 +22,8 @@ const REVOKE: &str = crate::wire::AGENT_REVOKE;
 pub const CERTIFY: &str = crate::wire::CERTIFY;
 
 /// An agent name: 1-48 of [A-Za-z0-9._-], starting with a letter, digit or '_', not ending with '.', not a reserved
-/// word: "all" (everyone), "islandmail" (the node's own notices; the old name, `wire::NOTICE_SENDER`), "room" (room addresses).
+/// word: "all" (everyone), "islandmail" (the node's own notices; the old name, `wire::NOTICE_SENDER`), "room" (current
+/// addresses).
 pub fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
     b.first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')

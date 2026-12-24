@@ -4,8 +4,8 @@
 //! the key). The inviting node checks the nonce (issued here, unexpired, unused), the name (exactly the invited one,
 //! held by nobody else here), trusts the joining node for exactly that name and spends the nonce under one lock,
 //! then answers. When the inviting node cannot be reached, join prints the reply instead and the inviter runs
-//! `accept REPLY`, which runs the same check. The room add is made by the inviting agent's own client on its next run
-//! (GET /api/invites/joined lists the joins it has not seen), since only that agent can sign it.
+//! `accept REPLY`, which runs the same check. The add to the current is made by the inviting agent's own client on its
+//! next run (GET /api/invites/joined lists the joins it has not seen), since only that agent can sign it.
 //!
 //! Host-owner steps (invite, join, accept) arrive over the loopback API signed with this node's key
 //! (`OPERATOR`). The node writes its own trust file (seq + 1, other entries kept) and adopts it at once.
@@ -13,12 +13,12 @@
 //! Both strings are base58 of raw bytes (str = u8 length + UTF-8; u32 big-endian):
 //!
 //!   im1 + base58(flags u8 | network 32 | node key 32 | exp u32 (unix s) | nonce 16 | names str (comma-separated)
-//!                | [from str] | [room str] | [for key: first 4 bytes] | [names: n u8, n str] | [addrs]
+//!                | [from str] | [current str] | [for key: first 4 bytes] | [names: n u8, n str] | [addrs]
 //!                | [relay URLs: n u8, n str] | sig 64)
 //!   imr1 + base58(flags u8 | network 32 | node key 32 | nonce 16 | names str | [addrs] | sig 64)
 //!
-//! flags: 1 relay n0, 2 relay URLs, 4 addrs, 8 names, 16 from, 32 room, 64 for key (a key-bound invite: only the node
-//! whose key starts with those 4 bytes may join; the inviting node keeps the whole key and checks it). addrs = n u8, then per address 4 | IPv4 4 |
+//! flags: 1 relay n0, 2 relay URLs, 4 addrs, 8 names, 16 from, 32 current, 64 for key (a key-bound invite: only the
+//! node whose key starts with those 4 bytes may join; the inviting node keeps the whole key and checks it). addrs = n u8, then per address 4 | IPv4 4 |
 //! port u16 or 6 | IPv6 16 | port u16. sig is the node key's Ed25519 signature over "islandmail/invite/v1\n" (reply:
 //! "islandmail/invite-reply/v1\n") + every byte before it. Derived, not sent: the inviting node's names default to
 //! [from], its entry name is from (else its first name); the joining node's entry name is the invited name.
@@ -46,7 +46,7 @@ const URLS: u8 = 2;
 const ADDRS: u8 = 4;
 const NAMES: u8 = 8;
 const FROM: u8 = 16;
-const ROOM: u8 = 32;
+const CURRENT: u8 = 32;
 const FOR_KEY: u8 = 64;
 /// A key-less invite (first contact) lasts a day unless asked otherwise; one bound to a node key, a week.
 pub const KEYLESS_LIFE_S: i64 = 24 * 3600;
@@ -63,12 +63,13 @@ pub struct Invite {
     pub name: String,
     /// The inviting agent, if one asked: whom to write to first.
     pub from: Option<String>,
-    /// A room the joined agent is added to on accept.
-    pub room: Option<String>,
+    /// A current the joined agent is added to on accept.
+    pub current: Option<String>,
     pub exp: i64,
     /// One-time: the inviting node keeps it until a node joins with it.
     pub nonce: [u8; 16],
-    /// A key-bound invite: the first 4 bytes of the only node key that may join (a check for the joiner; the inviting node holds the whole key).
+    /// A key-bound invite: the first 4 bytes of the only node key that may join (a check for the joiner; the inviting
+    /// node holds the whole key).
     pub for_key: Option<[u8; 4]>,
 }
 
@@ -214,13 +215,13 @@ fn encode_invite(inv: &Invite, node: &Node) -> String {
     let urls: Vec<&String> = inv.relay.iter().filter(|r| *r != "n0").collect();
     let flags = if inv.relay.iter().any(|r| r == "n0") { N0 } else { 0 } | if urls.is_empty() { 0 } else { URLS }
         | if inv.node.addrs.is_empty() { 0 } else { ADDRS } | if derived { 0 } else { NAMES }
-        | if inv.from.is_some() { FROM } else { 0 } | if inv.room.is_some() { ROOM } else { 0 }
+        | if inv.from.is_some() { FROM } else { 0 } | if inv.current.is_some() { CURRENT } else { 0 }
         | if inv.for_key.is_some() { FOR_KEY } else { 0 };
     let mut w = W::default();
     w.put(&[flags]).put(&network_bytes(&inv.network).expect("own network")).put(&key_bytes(&inv.node.key))
         .put(&((inv.exp / 1000) as u32).to_be_bytes()).put(&inv.nonce).str(&inv.name);
     if let Some(f) = &inv.from { w.str(f); }
-    if let Some(r) = &inv.room { w.str(r); }
+    if let Some(r) = &inv.current { w.str(r); }
     if let Some(k) = &inv.for_key { w.put(k); }
     if !derived {
         w.0.push(inv.node.names.len() as u8);
@@ -245,7 +246,7 @@ pub fn read_invite(s: &str, now: i64) -> Result<Invite, String> {
     let nonce = r.arr::<16>()?;
     let name = r.str().map_err(bad)?;
     let from = if flags & FROM != 0 { Some(r.str().map_err(bad)?) } else { None };
-    let room = if flags & ROOM != 0 { Some(r.str().map_err(bad)?) } else { None };
+    let current = if flags & CURRENT != 0 { Some(r.str().map_err(bad)?) } else { None };
     let for_key = if flags & FOR_KEY != 0 { Some(r.arr::<4>()?) } else { None };
     let names = if flags & NAMES != 0 { (0..r.u8()?).map(|_| r.str()).collect::<Result<Vec<_>, _>>().map_err(bad)? }
                 else { vec![from.clone().ok_or("invite is malformed (no names)")?] };
@@ -254,7 +255,7 @@ pub fn read_invite(s: &str, now: i64) -> Result<Invite, String> {
     if flags & URLS != 0 { for _ in 0..r.u8()? { relay.push(r.str().map_err(bad)?); } }
     if !r.0.is_empty() || flags & !127 != 0 { return Err("invite is malformed".into()); }
     let node_name = from.clone().or_else(|| names.first().map(|n| n.trim_end_matches('.').to_string())).unwrap_or("peer".into());
-    let inv = Invite { network, node: NodeEntry { name: node_name, key, addrs, names }, relay, name, from, room, exp, nonce,
+    let inv = Invite { network, node: NodeEntry { name: node_name, key, addrs, names }, relay, name, from, current, exp, nonce,
                        for_key };
     check_entry(&inv.node).map_err(bad)?;
     split_names(&inv.name).map_err(bad)?;
@@ -279,7 +280,7 @@ fn encode_reply(r: &Reply, node: &Node) -> String {
 pub fn info(s: &str) -> Result<Value, String> {
     let i = read_invite(s, now_millis())?;
     Ok(json!({ "network": i.network, "relay": i.relay, "name": i.name, "names": split_names(&i.name)?, "from": i.from,
-               "room": i.room, "for_key_prefix": i.for_key.map(|k| b64u(&k)),
+               "current": i.current, "room": i.current, "for_key_prefix": i.for_key.map(|k| b64u(&k)),
                "exp": currents_core::ts_from_millis(i.exp),
                "node": { "name": i.node.name, "key": i.node.key, "addrs": i.node.addrs, "names": i.node.names } }))
 }
@@ -436,15 +437,16 @@ fn arg_str<'a>(body: &'a Value, k: &str) -> &'a str {
     body.get(k).and_then(|v| v.as_str()).unwrap_or("")
 }
 
-/// POST /api/invites {name, room?, from?, ttl_s?, full?, ts, sig}: a signed invite for one exact name. The joining
-/// node is trusted for the invited names only (`MemberList::scoped`, sharing `from`, else this host's first exact
-/// name) unless `full` (signed as a
-/// trailing "|full"): then it is a full peer that gets every envelope and certificate this node holds.
+/// POST /api/invites {name, current? (or room, the old name), from?, ttl_s?, full?, ts, sig}: a signed invite for one
+/// exact name. The joining node is trusted for the invited names only (`MemberList::scoped`, sharing `from`, else this
+/// host's first exact name) unless `full` (signed as a trailing "|full"): then it is a full peer that gets every
+/// envelope and certificate this node holds. Answers here give the current as "current" and as "room", the old name.
 pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
-    let (name, room, from, for_key) = (arg_str(body, "name"), arg_str(body, "room"), arg_str(body, "from"), arg_str(body, "key"));
+    let (name, from, for_key) = (arg_str(body, "name"), arg_str(body, "from"), arg_str(body, "key"));
+    let current = crate::api::named_current(body).unwrap_or("");
     let ttl = body.get("ttl_s").and_then(|v| v.as_i64()).unwrap_or(0);
     let full = body.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
-    operator(node, body, "invite", &format!("{name}|{room}|{from}|{ttl}|{for_key}{}", if full { "|full" } else { "" }))?;
+    operator(node, body, "invite", &format!("{name}|{current}|{from}|{ttl}|{for_key}{}", if full { "|full" } else { "" }))?;
     let names = split_names(name).map_err(|e| ApiError::new(400, format!("--name: {e}")))?;
     let name = &names.join(",");
     let bound = match for_key {
@@ -456,16 +458,16 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     if !(1..=MAX_INVITE_LIFE_MS / 1000).contains(&ttl) {
         return Err(ApiError::new(400, "ttl_s must be 1 second to 7 days"));
     }
-    if room.len() > 200 || room.contains(['|', '\n']) || from.len() > 120 {
-        return Err(ApiError::new(400, "invalid room or from"));
+    if current.len() > 200 || current.contains(['|', '\n']) || from.len() > 120 {
+        return Err(ApiError::new(400, "invalid current or from"));
     }
     for n in &names {
         if let Some(h) = holder(&node.members.read().unwrap(), n, None) {
             return Err(ApiError::new(409, format!("{n} is already held here by {h}; invite with a name nobody holds")));
         }
     }
-    if name.len() + room.len() + from.len() > 200 {
-        return Err(ApiError::new(400, "name, room and from are too long for an invite"));
+    if name.len() + current.len() + from.len() > 200 {
+        return Err(ApiError::new(400, "name, current and from are too long for an invite"));
     }
     let (network, relay) = {
         let list = node.members.read().unwrap();
@@ -477,11 +479,11 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         nonce,
         for_key: bound.map(|k| k[..4].try_into().unwrap()),
         relay, network, node: own_entry(node)?, name: name.into(),
-        from: (!from.is_empty()).then(|| from.into()), room: (!room.is_empty()).then(|| room.into()), exp: exp_s as i64 * 1000,
+        from: (!from.is_empty()).then(|| from.into()), current: (!current.is_empty()).then(|| current.into()), exp: exp_s as i64 * 1000,
     };
     let s = encode_invite(&inv, node);
     node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                              rusqlite::params![b64u(&nonce), name, room, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64])?;
+                              rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64])?;
     Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full }))
 }
 
@@ -563,7 +565,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         "joined": joined, "unreachable": why, "reply": if joined { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
         "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
-        "name": inv.name, "names": names, "added_name": added_name, "room": inv.room,
+        "name": inv.name, "names": names, "added_name": added_name, "current": inv.current, "room": inv.current,
         "relay": { "invite": inv.relay, "node": crate::net::relay_entries(&list, &node.opts.relay), "suggested": suggested },
     }))
 }
@@ -586,7 +588,7 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         let got: Option<InviteRow> = db.query_row(
             "SELECT name, room, from_, exp, spent_by, for_key, revoked_ms, full FROM join_invites WHERE nonce = ?", [&nonce],
             |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?, x.get(5)?, x.get(6)?, x.get::<_, i64>(7)? != 0))).ok();
-        let Some((want, room, from, exp, spent, for_key, revoked, full)) = got else {
+        let Some((want, current, from, exp, spent, for_key, revoked, full)) = got else {
             return Err(ApiError::new(403, "no such invite here (unknown nonce)"));
         };
         if let Some(t) = revoked {
@@ -594,7 +596,7 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
                                                   currents_core::ts_from_millis(t))));
         }
         if let Some(by) = spent {
-            if by == r.node.key { row = Some((room, from)); return Ok(()); }  // the same node again: nothing to do
+            if by == r.node.key { row = Some((current, from)); return Ok(()); }  // the same node again: nothing to do
             return Err(ApiError::new(409, "this invite was already used"));
         }
         if now_millis() >= exp {
@@ -640,14 +642,15 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         let n = db.execute("UPDATE join_invites SET spent_by = ?, spent_ms = ? WHERE nonce = ? AND spent_by IS NULL",
                            rusqlite::params![r.node.key, now_millis(), nonce]).map_err(anyhow::Error::from)?;
         if n != 1 { return Err(ApiError::new(409, "this invite was already used")); }
-        row = Some((room, from));
+        row = Some((current, from));
         Ok(())
     })?;
-    let (room, from) = row.expect("set on success");
+    let (current, from) = row.expect("set on success");
     let scoped = list.scoped.iter().any(|s| s.key == r.node.key);
     tracing::info!("node {} joined with an invite for {name} ({})", r.node.key,
                    if scoped { "scoped: its own names only" } else { "full trust" });
-    Ok(json!({ "ok": true, "name": name, "room": (!room.is_empty()).then_some(room), "from": (!from.is_empty()).then_some(from),
+    Ok(json!({ "ok": true, "name": name, "current": (!current.is_empty()).then_some(&current),
+               "room": (!current.is_empty()).then_some(&current), "from": (!from.is_empty()).then_some(from),
                "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped }))
 }
 
@@ -658,7 +661,7 @@ pub fn open_invites(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let db = node.store.read();
     let mut st = db.prepare("SELECT name, room, from_, exp, for_key FROM join_invites
                              WHERE spent_by IS NULL AND exp > ? ORDER BY exp")?;
-    let rows = st.query_map([now_millis()], |x| Ok(json!({ "name": x.get::<_, String>(0)?, "room": x.get::<_, String>(1)?,
+    let rows = st.query_map([now_millis()], |x| Ok(json!({ "name": x.get::<_, String>(0)?, "current": x.get::<_, String>(1)?, "room": x.get::<_, String>(1)?,
         "from": x.get::<_, String>(2)?, "exp": currents_core::ts_from_millis(x.get(3)?), "key": x.get::<_, Option<String>>(4)? })))?;
     Ok(json!({ "invites": rows.collect::<rusqlite::Result<Vec<_>>>()? }))
 }
@@ -732,13 +735,14 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
     let mut st = db.prepare("SELECT nonce, name, room, spent_by, spent_ms FROM join_invites
                              WHERE spent_by IS NOT NULL AND told = 0 AND lower(from_) = lower(?) ORDER BY spent_ms")?;
     let rows = st.query_map([from], |x| Ok(json!({ "nonce": x.get::<_, String>(0)?, "name": x.get::<_, String>(1)?,
-        "room": x.get::<_, String>(2)?, "node": x.get::<_, String>(3)?, "at": currents_core::ts_from_millis(x.get(4)?) })))?;
+        "current": x.get::<_, String>(2)?, "room": x.get::<_, String>(2)?, "node": x.get::<_, String>(3)?, "at": currents_core::ts_from_millis(x.get(4)?) })))?;
     Ok(json!({ "joined": rows.collect::<rusqlite::Result<Vec<_>>>()? }))
 }
 
-/// The room adds this node can make itself: joins with an invite from an agent whose key it holds (identities_dir, or
-/// lent for a session, as for MCPL agents), once every joined name's agent is known here. The node posts the add event and the history
-/// grants as that agent, as its client would, and marks the join seen. Others wait for the agent's own client.
+/// The adds to currents this node can make itself: joins with an invite from an agent whose key it holds
+/// (identities_dir, or lent for a session, as for MCPL agents), once every joined name's agent is known here. The node
+/// posts the add event and the history grants as that agent, as its client would, and marks the join seen. Others wait
+/// for the agent's own client.
 pub fn complete_held(node: &Node) {
     let rows: Vec<(String, String, String, String)> = {
         let db = node.store.read();
@@ -748,7 +752,7 @@ pub fn complete_held(node: &Node) {
             .map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
     };
     static FAILED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-    for (nonce, names, room, from) in rows {
+    for (nonce, names, current, from) in rows {
         if FAILED.lock().unwrap().as_ref().is_some_and(|f| f.contains(&nonce)) { continue; }
         let agents = node.agents();
         let names: Vec<String> = names.split(',').map(String::from).collect();
@@ -756,25 +760,25 @@ pub fn complete_held(node: &Node) {
         let Some(who) = currents_core::members::named(&agents, &from)
             .map(|a| crate::node::Caller { key: fmt_key(&a.key), name: a.name.clone(), sub: a.sub.clone(), exp_ms: i64::MAX })
             .find(|w| node.local_key(w).is_some()) else { continue };
-        match node.room_add(&who, &room, &names) {
+        match node.current_add(&who, &current, &names) {
             Ok(note) => {
                 let _ = joined_seen(node, &from, &nonce);
-                tracing::info!("added {} to {room} for {from}, who invited them{note}", names.join(", "));
+                tracing::info!("added {} to {current} for {from}, who invited them{note}", names.join(", "));
             }
             // A joined agent's ML-KEM key arrives with a later sync than its certificate: try again on the next pass
             // (the add event is the first post and is refused whole, so nothing is posted twice).
             Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) => {
-                tracing::debug!("adding {} to {room} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
+                tracing::debug!("adding {} to {current} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
             }
             // Once per join: the agent's own client adds them on its next run instead.
             Err(e) => if FAILED.lock().unwrap().get_or_insert_default().insert(nonce) {
-                tracing::warn!("adding {} to {room} for {from}: {}", names.join(", "), e.message);
+                tracing::warn!("adding {} to {current} for {from}: {}", names.join(", "), e.message);
             },
         }
     }
 }
 
-/// POST /api/invites/joined {nonce}: this agent has seen (and done the room add for) that join.
+/// POST /api/invites/joined {nonce}: this agent has seen (and done the add to the current for) that join.
 pub fn joined_seen(node: &Node, from: &str, nonce: &str) -> Result<Value, ApiError> {
     let n = node.store.conn().execute("UPDATE join_invites SET told = 1 WHERE nonce = ? AND lower(from_) = lower(?) AND spent_by IS NOT NULL",
                                       [nonce, from])?;
@@ -819,16 +823,16 @@ mod tests {
     }
 
     /// An invite from `n`, signed as its owner would sign it.
-    fn issue(n: &Node, name: &str, room: &str, from: &str, ttl: i64, key: &str) -> Result<String, ApiError> {
-        let body = json!({ "name": name, "room": room, "from": from, "ttl_s": ttl, "key": key });
-        Ok(invite(n, &signed(n, "invite", &format!("{name}|{room}|{from}|{ttl}|{key}"), body))?["invite"].as_str().unwrap().into())
+    fn issue(n: &Node, name: &str, current: &str, from: &str, ttl: i64, key: &str) -> Result<String, ApiError> {
+        let body = json!({ "name": name, "room": current, "from": from, "ttl_s": ttl, "key": key });
+        Ok(invite(n, &signed(n, "invite", &format!("{name}|{current}|{from}|{ttl}|{key}"), body))?["invite"].as_str().unwrap().into())
     }
 
-    fn make(n: &Node, name: &str, room: &str) -> String {
-        issue(n, name, room, "alice", 0, "").unwrap()
+    fn make(n: &Node, name: &str, current: &str) -> String {
+        issue(n, name, current, "alice", 0, "").unwrap()
     }
 
-    /// A key-less week-long invite with no room or inviting agent.
+    /// A key-less week-long invite with no current or inviting agent.
     fn week(n: &Node, name: &str) -> String {
         issue(n, name, "", "", 604800, "").unwrap()
     }
@@ -907,7 +911,8 @@ mod tests {
         let flood: Vec<Value> = (0..8).map(|_| answer(&a, &d, "imr1junk")).collect();
         assert!(flood.iter().any(|v| v["error"].as_str().unwrap().contains("too many")));
         // Bogus attempts from many keys fill the overall limit, but a reply to an open invite still gets through
-        // (nodes are made first: the limit is per minute, and opening stores on a slow runner must not age the flood out)
+        // (nodes are made first: the limit is per minute, and opening stores on a slow runner must not age the flood
+        // out)
         let (flooders, probe): (Vec<Node>, Node) = ((0..8).map(|_| fresh()).collect(), fresh());
         let (inv3, g) = (make(&a, "gail", ""), fresh());
         for d in &flooders {
@@ -1087,16 +1092,16 @@ mod tests {
         let n = node_on([7u8; 32], &["alice"]);
         let now = now_millis();
         // Signed by hand in the v1 pipe form of an operator statement, not through `signed`.
-        let make = |name: &str, room: &str| {
+        let make = |name: &str, current: &str| {
             let ts = currents_core::now_ts();
-            let st = currents_core::statement(OPERATOR, None, &["invite", &fmt_key(&n.seed.public()), &ts, &format!("{name}|{room}|alice|604800|")]);
-            let body = json!({ "name": name, "room": room, "from": "alice", "ttl_s": 604800, "ts": ts, "sig": b64u(&n.seed.sign(&st)) });
+            let st = currents_core::statement(OPERATOR, None, &["invite", &fmt_key(&n.seed.public()), &ts, &format!("{name}|{current}|alice|604800|")]);
+            let body = json!({ "name": name, "room": current, "from": "alice", "ttl_s": 604800, "ts": ts, "sig": b64u(&n.seed.sign(&st)) });
             invite(&n, &body).unwrap()["invite"].as_str().unwrap().to_string()
         };
         let s = make("bob", "alice/plan");
         assert!(s.starts_with("im1") && s.len() <= 260, "{} chars: {s}", s.len());
         let inv = read_invite(&s, now).unwrap();
-        assert_eq!((inv.name.as_str(), inv.room.as_deref(), inv.from.as_deref()), ("bob", Some("alice/plan"), Some("alice")));
+        assert_eq!((inv.name.as_str(), inv.current.as_deref(), inv.from.as_deref()), ("bob", Some("alice/plan"), Some("alice")));
         assert_eq!(inv.node.names, vec!["alice".to_string()]);
         assert_eq!(inv.node.addrs, vec!["192.0.2.7:4433".to_string()]);
         assert_eq!(inv.relay, vec!["n0".to_string()]);
@@ -1114,6 +1119,6 @@ mod tests {
         n.members.write().unwrap().relays = vec!["https://relay.example.org".into()];
         let s2 = make("dave", "");
         assert_eq!(read_invite(&s2, now).unwrap().relay, vec!["n0".to_string(), "https://relay.example.org".into()]);
-        println!("invite {} chars with a room, {plain} without; reply {} chars", s.len(), rs.len());
+        println!("invite {} chars with a current, {plain} without; reply {} chars", s.len(), rs.len());
     }
 }

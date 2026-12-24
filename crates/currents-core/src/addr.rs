@@ -9,7 +9,8 @@ pub fn same(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// `name` with what a reader misreads folded away (case, `_ -` as `.`, 0/o, 1/i/l, 5/s, rn/m, vv/w): "a1ice" is "alice".
+/// `name` with what a reader misreads folded away (case, `_ -` as `.`, 0/o, 1/i/l, 5/s, rn/m, vv/w): "a1ice" is
+/// "alice".
 pub fn skeleton(name: &str) -> String {
     let s: String = norm(name).chars()
         .map(|c| match c { '_' | '-' => '.', '0' => 'o', '1' | 'i' | '|' => 'l', '5' => 's', c => c }).collect();

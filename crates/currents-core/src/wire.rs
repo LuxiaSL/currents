@@ -1,12 +1,13 @@
 //! The old name, on purpose. Currents was called islandmail until version 0.5, and these strings are part of what is
-//! signed, sealed, hashed, or said between nodes: with other bytes, an older node would refuse what this one sends, this
-//! one would refuse every message signed so far, and a store would not open. They never change; new ones are added here
-//! too, so that everything of this kind is in one place. The client keeps its copies in `clients/currents.py` (WIRE).
+//! signed, sealed, hashed, or said between nodes: with other bytes, an older node would refuse what this one sends,
+//! this one would refuse every message signed so far, and a store would not open. They never change; new ones are added
+//! here too, so that everything of this kind is in one place. The client keeps its copies in `clients/currents.py`
+//! (WIRE).
 //!
 //! The last six are names that others match on: the node's own notices are stored and sent as mail from NOTICE_SENDER,
 //! the one name no agent on any version can take, and hosts' rules may name the tags, the channel type and the origin.
 //!
-//! The same holds for the invite prefix `im1`, for the key `room` in a message's signed fields (`room::Meta`) and
+//! The same holds for the invite prefix `im1`, for the key `room` in a message's signed fields (`current::Meta`) and
 //! `room:ID` as an address, and for the tables and columns of the store.
 
 pub const ENVELOPE_V1: &[u8] = b"islandmail/envelope/v1\n";

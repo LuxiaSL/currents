@@ -1,5 +1,5 @@
-//! An end that the node holds for its agent, who thinks in turns, instead of a program with an open socket. `write` takes
-//! a text whole or not at all; what arrives is kept until the agent has read it.
+//! An end that the node holds for its agent, who thinks in turns, instead of a program with an open socket. `write`
+//! takes a text whole or not at all; what arrives is kept until the agent has read it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -188,8 +188,8 @@ impl Held {
         }
     }
 
-    /// What is new since the last read, oldest first (LATEST: only the end of it, the rest counts as read), or up to the
-    /// position BEFORE, which changes nothing.
+    /// What is new since the last read, oldest first (LATEST: only the end of it, the rest counts as read), or up to
+    /// the position BEFORE, which changes nothing.
     pub(super) fn read(&self, end: &End, before: Option<u64>, latest: bool) -> Value {
         let mut log = self.log.lock().unwrap();
         let mut start = log.read.max(log.first);

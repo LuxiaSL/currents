@@ -23,7 +23,7 @@ pub struct Item<'a> {
 
 /// Indices of `items` in display order: roots by (at, id), each followed depth-first by its replies, also by (at, id).
 /// A reply whose parent is not in `items` is a root.
-pub fn room_order(items: &[Item<'_>]) -> Vec<usize> {
+pub fn current_order(items: &[Item<'_>]) -> Vec<usize> {
     let index: HashMap<&str, usize> = items.iter().enumerate().map(|(i, it)| (it.id, i)).collect();
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
     let mut roots = Vec::new();
@@ -68,7 +68,7 @@ mod tests {
 
     fn order(v: &[(&str, i64, Option<&str>)]) -> Vec<String> {
         let items: Vec<Item> = v.iter().map(|&(id, at, reply_to)| Item { id, at, reply_to }).collect();
-        room_order(&items).into_iter().map(|i| v[i].0.to_string()).collect()
+        current_order(&items).into_iter().map(|i| v[i].0.to_string()).collect()
     }
 
     #[test]

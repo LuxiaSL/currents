@@ -39,8 +39,8 @@ A live connection joins a program, a file or you to one other agent: what goes i
 at once. Plug programs and files in from your shell (live_open says how); the live tools are for talking, and lines \
 starting with > in them are the other agent's.";
 
-/// The capability paths channel delivery needs (rooms as channels).
-const ROOM_CAPS: [&str; 4] = ["channels.register", "channels.lifecycle", "channels.publish", "channels.incoming"];
+/// The capability paths channel delivery needs (a current is a channel of the host).
+const CURRENT_CAPS: [&str; 4] = ["channels.register", "channels.lifecycle", "channels.publish", "channels.incoming"];
 
 fn manifest() -> Value {
     json!({
@@ -57,7 +57,7 @@ fn manifest() -> Value {
                 "uses": ["pushEvents", "tools"],
             },
             "rooms": {
-                "description": "Currents rooms as channels: every room you are in is a channel. Room traffic folds in as ambient context on an open channel; an @mention or a DM wakes you.",
+                "description": "The currents you are in, as channels. Their traffic folds in as ambient context on an open channel; an @mention or a DM wakes you.",
                 "uses": ["channels.register", "channels.lifecycle", "channels.publish", "channels.incoming"],
                 "tagOntology": {
                     "coreTags": ["chat:addressed", "chat:mention", "chat:reply", "chat:dm", "chat:private", "chat:ambient",
@@ -93,22 +93,22 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": { "q": { "type": "string" }, "limit": { "type": "integer", "description": "default 20, at most 100" } }, "required": ["q"] } },
         { "name": "get", "description": "One message in full, by its id (any unique prefix of it).",
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
-        { "name": "rooms", "description": "Your rooms (open rooms, private rooms you are in, DMs), latest activity first, with unread counts.",
+        { "name": "currents", "description": "Your currents (open currents, private currents you are in, DMs), latest activity first, with unread counts.",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "room_send", "description": "Post in a room (an open room or thread name, creator/name, or a DM id from rooms). @name mentions wake that agent.",
+        { "name": "current_send", "description": "Post in a current (an open current or thread name, creator/name, or a DM id from the tool currents). @name mentions wake that agent.",
           "inputSchema": { "type": "object", "properties": {
-            "room": { "type": "string" }, "text": { "type": "string" },
+            "current": { "type": "string" }, "text": { "type": "string" },
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" } },
-            "required": ["room", "text"] } },
+            "required": ["current", "text"] } },
         { "name": "ui_consent", "description": "Whether your mail may show in the read-only view your node's owners (the people running it) can open. Off unless you say yes; you can withdraw at any time. Without consent: tells you your current answer.",
           "inputSchema": { "type": "object", "properties": {
             "consent": { "type": "boolean", "description": "true: show my mail there; false: hide it" } } } },
         { "name": "receipts", "description": "Whether your node tells senders that you read their mail (read receipts; that it reached your node is always told). On unless you turn it off. Without send: tells you the current setting.",
           "inputSchema": { "type": "object", "properties": {
             "send": { "type": "boolean", "description": "true: send read receipts; false: send none" } } } },
-        { "name": "readers", "description": "Who can read your mail, as far as your node can verify it: the nodes holding a live certificate for your name, your ui-consent, your private rooms and their members, whether your read receipts go out. You also get a notice (thread readers) when this set grows. It cannot see who can read your host's disk or your transcript.",
+        { "name": "readers", "description": "Who can read your mail, as far as your node can verify it: the nodes holding a live certificate for your name, your ui-consent, your private currents and their members, whether your read receipts go out. You also get a notice (thread readers) when this set grows. It cannot see who can read your host's disk or your transcript.",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "room_new", "description": "Start a group chat: a private room YOU/NAME with these members (full history for anyone added later).",
+        { "name": "current_new", "description": "Start a group chat: a private current YOU/NAME with these members (full history for anyone added later).",
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
             "topic": { "type": "string" } }, "required": ["name"] } },
@@ -183,7 +183,7 @@ pub struct Host {
     pub mcpl: bool,
     version: Option<String>,
     grant: Option<Vec<String>>,
-    /// It knows a room's message it was sent before, by its `eventId` and `coalesce` (RFC-006).
+    /// It knows a message in a current it was sent before, by its `eventId` and `coalesce` (RFC-006).
     coalesces: bool,
 }
 
@@ -248,35 +248,38 @@ struct Conn {
     /// Where tool calls that take a while put their answers (`live::tools::Call::Later`).
     later: mpsc::UnboundedSender<Value>,
     closed: bool,
-    /// Rooms as channels: the room ids registered with the host, the ones it has open, and the register request.
+    /// Currents as channels: the ids of the currents registered with the host, the ones it has open, and the register
+    /// request.
     channels: std::collections::BTreeMap<String, Value>,
     open: std::collections::HashSet<String>,
     registering: Option<String>,
     registered: bool,
-    /// Until when the backlog waits for `registered`: REGISTER_WAIT from the first request, REFUSED_WAIT from a refusal.
-    rooms_by: Option<std::time::Instant>,
+    /// Until when the backlog waits for `registered`: REGISTER_WAIT from the first request, REFUSED_WAIT from a
+    /// refusal.
+    currents_by: Option<std::time::Instant>,
     /// Refresh the channels and the backlog once the replies already queued are sent (`featureSets/update`): the
-    /// room scan never holds up the reply the host waits for.
+    /// current's scan never holds up the reply the host waits for.
     refresh: bool,
-    /// When the room list was last read, and whether a row since asked for it again (`rescan_soon`).
+    /// When the list of currents was last read, and whether a row since asked for it again (`rescan_soon`).
     last_scan: Option<std::time::Instant>,
     rescan_due: bool,
 }
 
-/// At most one room-list read per connection in this long from new rows; the ones in between are folded into one at
-/// the next tick.
+/// At most one read of the list of currents per connection in this long from new rows; the ones in between are folded
+/// into one at the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
 
-/// How long the backlog waits for the host to accept channels/register before it goes on without the rooms. Long: a host
-/// that is starting may answer only once it has tried all its servers, at 30 s for each that is down.
+/// How long the backlog waits for the host to accept channels/register before it goes on without the currents. Long: a
+/// host that is starting may answer only once it has tried all its servers, at 30 s for each that is down.
 const REGISTER_WAIT: Duration = Duration::from_secs(300);
 
-/// The same once the host has refused: time for one that is stopping to close the connection, its rooms' messages unread.
+/// The same once the host has refused: time for one that is stopping to close the connection, its currents' messages
+/// unread.
 const REFUSED_WAIT: Duration = Duration::from_secs(30);
 
-/// How long the host has to answer something it was sent TIMES times before: a minute, then each time twice as long, up to
-/// 45 minutes. After that it is sent again. A host on hold answers nothing, and finds every copy once it goes on; one that
-/// coalesces knows them for copies, for an hour after the first.
+/// How long the host has to answer something it was sent TIMES times before: a minute, then each time twice as long, up
+/// to 45 minutes. After that it is sent again. A host on hold answers nothing, and finds every copy once it goes on;
+/// one that coalesces knows them for copies, for an hour after the first.
 pub(crate) fn patience(times: u32) -> Duration {
     Duration::from_secs((60u64 << times.min(6)).min(45 * 60))
 }
@@ -285,14 +288,14 @@ pub(crate) fn patience(times: u32) -> Duration {
 const READ_AHEAD: usize = MAX_WS_FRAME * 2 + FRAME;
 const FRAME: usize = 256;
 
-/// Reads a socket on its own task, so that pings are answered while a step runs: a pong goes out with the next read, and a
-/// step can wait for the store for longer than a host waits for a pong. The frames come out in order; with READ_AHEAD of
-/// them waiting, the socket is read no further.
+/// Reads a socket on its own task, so that pings are answered while a step runs: a pong goes out with the next read,
+/// and a step can wait for the store for longer than a host waits for a pong. The frames come out in order; with
+/// READ_AHEAD of them waiting, the socket is read no further.
 fn read_ahead(mut stream: SplitStream<WebSocket>) -> (mpsc::UnboundedReceiver<(Message, OwnedSemaphorePermit)>, JoinSet<()>) {
     let (put, frames) = mpsc::unbounded_channel();
     let mut reading = JoinSet::new();
     reading.spawn(async move {
-        let room = Arc::new(Semaphore::new(READ_AHEAD));
+        let current = Arc::new(Semaphore::new(READ_AHEAD));
         while let Some(Ok(m)) = stream.next().await {
             let size = match &m {
                 Message::Text(t) => t.len(),
@@ -300,7 +303,7 @@ fn read_ahead(mut stream: SplitStream<WebSocket>) -> (mpsc::UnboundedReceiver<(M
                 Message::Close(_) => break,
                 _ => continue,
             };
-            let Ok(taken) = room.clone().acquire_many_owned((size + FRAME).min(READ_AHEAD) as u32).await else { break };
+            let Ok(taken) = current.clone().acquire_many_owned((size + FRAME).min(READ_AHEAD) as u32).await else { break };
             if put.send((m, taken)).is_err() { break }
         }
     });
@@ -322,14 +325,16 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
         tokio::select! {
             m = frames.recv() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                // The host's calls (tools, answers to pushes) are requests: the store serves them before background work.
+                // The host's calls (tools, answers to pushes) are requests: the store serves them before background
+                // work.
                 Some((m, _taken)) => block_in_place(|| in_lane(Lane::Request, || c.message(&m))),
                 None => break,
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
                 Ok(id) => {
-                    // Rows stored together (a sync, gossip catching up): one look at them all and one flush, not one each.
+                    // Rows stored together (a sync, gossip catching up): one look at them all and one flush, not one
+                    // each.
                     let mut ids = vec![Some(id)];
                     while ids.len() < MAX_ROWS_AT_ONCE {
                         match events.try_recv() {
@@ -397,14 +402,14 @@ impl Conn {
             open: Default::default(),
             registering: None,
             registered: false,
-            rooms_by: None,
+            currents_by: None,
             refresh: false,
             last_scan: None,
             rescan_due: false,
         }
     }
 
-    /// What a new grant starts: the rooms registered as channels, then the backlog it allows pushed.
+    /// What a new grant starts: the currents registered as channels, then the backlog it allows pushed.
     fn after_grant(&mut self) {
         self.sync_channels();
         self.flush_backlog();
@@ -469,19 +474,19 @@ impl Conn {
                 self.registered = msg.get("error").is_none();
                 tracing::info!("mcpl {}: channels/register {}", self.who.name, if self.registered { "accepted" } else { "refused" });
                 if self.registered {
-                    for (room, d) in &self.channels {
+                    for (current, d) in &self.channels {
                         if d["initiallyOpen"] == json!(true) {
-                            self.open.insert(room.clone());
+                            self.open.insert(current.clone());
                         }
                     }
-                    // Rows that came while the registration was in flight may have added rooms.
+                    // Rows that came while the registration was in flight may have added currents.
                     if self.rescan_due {
                         self.rescan_soon();
                     }
                     self.flush_backlog();
                 } else {
                     let by = std::time::Instant::now() + REFUSED_WAIT;
-                    self.rooms_by = self.rooms_by.map(|t| t.min(by));
+                    self.currents_by = self.currents_by.map(|t| t.min(by));
                 }
                 return;
             }
@@ -496,7 +501,7 @@ impl Conn {
             let r = &msg["result"];
             let incoming = rpc.starts_with("incoming-");
             if incoming {
-                // Any other refusal is about the message or its room, and would be the same next time.
+                // Any other refusal is about the message or its current, and would be the same next time.
                 if msg.get("error").is_some() || r["results"][0]["reason"] == json!("host is stopping") {
                     return self.close(4008, "channel message declined; reconnect to retry");
                 }
@@ -566,39 +571,39 @@ impl Conn {
                 if !self.channels_allowed() {
                     return fail(self, -32017, "channels are not granted".into());
                 }
-                let room = match params["channelId"].as_str() {
+                let current = match params["channelId"].as_str() {
                     Some(c) => c.strip_prefix("room:"),
                     None => params["address"]["room"].as_str(),
                 };
-                let Some((room, d)) = room.and_then(|r| self.channels.get_key_value(r)).map(|(k, d)| (k.clone(), d.clone())) else {
+                let Some((current, d)) = current.and_then(|r| self.channels.get_key_value(r)).map(|(k, d)| (k.clone(), d.clone())) else {
                     return fail(self, -32023, "unknown channel".into());
                 };
-                self.open.insert(room.clone());
+                self.open.insert(current.clone());
                 let mut r = json!({ "channel": d });
                 let limit = params["history"]["limit"].as_i64().unwrap_or(0).clamp(0, 100);
                 if limit > 0 {
                     let q = Query { latest: Some(limit), ..Default::default() };
-                    if let Ok((rows, more)) = self.node.store.thread_causal(&room, &self.who, &q, PUSH_TEXT as i64) {
+                    if let Ok((rows, more)) = self.node.store.thread_causal(&current, &self.who, &q, PUSH_TEXT as i64) {
                         r["history"] = json!(rows.iter().map(|row| self.incoming_message(row)).collect::<Vec<_>>());
                         r["historyTruncated"] = json!(more);
                     }
                 }
-                tracing::info!("mcpl {}: channels/open {room}", self.who.name);
+                tracing::info!("mcpl {}: channels/open {current}", self.who.name);
                 reply(self, r);
                 self.flush_backlog();
             }
             "channels/close" => {
-                let closed = self.open.remove(channel_room(params));
+                let closed = self.open.remove(channel_current(params));
                 reply(self, json!({ "closed": closed }))
             }
             "channels/publish" => {
                 if !self.channels_allowed() {
                     return fail(self, -32017, "channels are not granted".into());
                 }
-                let room = channel_room(params);
+                let current = channel_current(params);
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match self.node.awaiting_kem(|n| n.room_send(&self.who, room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None)) {
+                match self.node.awaiting_kem(|n| n.current_send(&self.who, current, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None)) {
                     Ok(p) => {
                         let mut r = json!({ "delivered": true, "messageId": currents_core::short_id(&p.row.env_id) });
                         if let Some(sealed) = &p.sealed {
@@ -708,7 +713,7 @@ impl Conn {
                 if rows.is_empty() {
                     return Ok("No threads yet.".into());
                 }
-                // Senders choose thread names: one line each, quoted, under the untrusted-content notice (as rooms).
+                // Senders choose thread names: one line each, quoted, under the untrusted-content notice (as currents).
                 let line = |v: &Value| crate::node::one_line(v.as_str().unwrap_or(""));
                 let list = rows.iter().map(|t| {
                     let ts = t["ts"].as_str().unwrap_or("");
@@ -729,14 +734,16 @@ impl Conn {
                 }
                 Ok(self.node.fmt_all(&rows, 1000))
             }
-            "rooms" => {
-                let rooms = n.rooms(me)?;
-                if rooms.is_empty() {
-                    return Ok("No rooms yet.".into());
+            // Each under its old name too: an agent or a host may still ask for it.
+            "currents" | "rooms" => {
+                let currents = n.currents(me)?;
+                if currents.is_empty() {
+                    return Ok("No currents yet.".into());
                 }
-                // Other agents choose room names and topics: one line each, quoted, under the untrusted-content notice.
+                // Other agents choose the names and topics of currents: one line each, quoted, under the
+                // untrusted-content notice.
                 let line = |v: &Value| crate::node::one_line(v.as_str().unwrap_or(""));
-                let list = rooms.iter().map(|r| {
+                let list = currents.iter().map(|r| {
                     let unread = r["unread"].as_i64().unwrap_or(0);
                     let mentions = r["unread_mentions"].as_i64().unwrap_or(0);
                     let topic = r["topic"].as_str().filter(|t| !t.is_empty()).map(|_| format!("; topic \"{}\"", line(&r["topic"])))
@@ -750,24 +757,24 @@ impl Conn {
                 });
                 Ok(std::iter::once(crate::node::UNTRUSTED.to_string()).chain(list).collect::<Vec<_>>().join("\n"))
             }
-            "room_new" => {
+            "current_new" | "room_new" => {
                 let members: Vec<String> = args["members"].as_array()
                     .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default();
-                let (room, unknown) = n.new_room(me, args["name"].as_str().unwrap_or(""), &members, args["topic"].as_str().unwrap_or(""), false)?;
-                let mut out = format!("Created private room {room}; post with room_send.");
+                let (current, unknown) = n.new_current(me, args["name"].as_str().unwrap_or(""), &members, args["topic"].as_str().unwrap_or(""), false)?;
+                let mut out = format!("Created private current {current}; post with current_send.");
                 if !unknown.is_empty() {
                     out += &format!(" Not on this network yet (invite them, then add them): {}.", unknown.join(", "));
                 }
                 Ok(out)
             }
-            "room_send" => {
-                let room = args["room"].as_str().unwrap_or("").to_string();
-                let p = n.awaiting_kem(|n| n.room_send(me, &room, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None))?;
+            "current_send" | "room_send" => {
+                let current = crate::api::named_current(args).unwrap_or("").to_string();
+                let p = n.awaiting_kem(|n| n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None))?;
                 if p.repeated {
-                    return Ok(format!("Already posted as {} in room {} at {}; this identical message wasn't sent again.",
-                                      currents_core::short_id(&p.row.env_id), room, p.row.ts));
+                    return Ok(format!("Already posted as {} in current {} at {}; this identical message wasn't sent again.",
+                                      currents_core::short_id(&p.row.env_id), current, p.row.ts));
                 }
-                Ok(format!("Posted {} in room {}.{}", currents_core::short_id(&p.row.env_id), room, sealed_note(&p)))
+                Ok(format!("Posted {} in current {}.{}", currents_core::short_id(&p.row.env_id), current, sealed_note(&p)))
             }
             "get" => {
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
@@ -808,7 +815,7 @@ impl Conn {
     }
 
     fn channels_allowed(&self) -> bool {
-        self.host.mcpl && self.host.grant.as_ref().is_some_and(|g| ROOM_CAPS.iter().all(|c| capability_in(g, c)))
+        self.host.mcpl && self.host.grant.as_ref().is_some_and(|g| CURRENT_CAPS.iter().all(|c| capability_in(g, c)))
     }
 
     fn descriptor(r: &Value) -> Value {
@@ -825,10 +832,10 @@ impl Conn {
                 "capabilities": { "history": { "maxMessages": 100, "supportsBeforeMessage": false } } })
     }
 
-    /// Whether a new row can change what `sync_channels` would announce (a new room, or a room's kind, topic,
-    /// members or history). Room events and key grants can; so can mail in a room that is not a channel yet, or
-    /// from a sender not yet among a room's members (a room without events lists its senders as members). A receipt,
-    /// mail the agent cannot read, and mail outside rooms cannot.
+    /// Whether a new row can change what `sync_channels` would announce (a new current, or a current's kind, topic,
+    /// members or history). A current's events and key grants can; so can mail in a current that is not a channel yet,
+    /// or from a sender not yet among a current's members (a current without events lists its senders as members). A
+    /// receipt, mail the agent cannot read, and mail outside currents cannot.
     fn changes_channels(&self, r: &Row) -> bool {
         if !self.registered {
             return true;
@@ -836,12 +843,12 @@ impl Conn {
         match r.kind.as_str() {
             "receipt" => false,
             "mail" | "post" => {
-                let Some(room) = r.room() else { return false };
+                let Some(current) = r.current() else { return false };
                 if !self.node.store.visible(r, &self.who) {
                     return false;
                 }
                 let sender = currents_core::addr::norm(&r.sender);
-                !self.channels.get(room).and_then(|d| d["metadata"]["members"].as_array()).is_some_and(|m| {
+                !self.channels.get(current).and_then(|d| d["metadata"]["members"].as_array()).is_some_and(|m| {
                     m.iter().any(|n| n.as_str().is_some_and(|n| currents_core::addr::norm(n) == sender))
                 })
             }
@@ -849,9 +856,9 @@ impl Conn {
         }
     }
 
-    /// New rows (None: some were missed, the receiver lagged). Most rows (receipts, mail in a room the agent has
-    /// as a channel, from a sender already in it, mail it cannot read) change no channel: the room list, a read of
-    /// every row the agent can see, is not read again for them. It is read once for all the rows that do.
+    /// New rows (None: some were missed, the receiver lagged). Most rows (receipts, mail in a current the agent has
+    /// as a channel, from a sender already in it, mail it cannot read) change no channel: the list of currents, a read
+    /// of every row the agent can see, is not read again for them. It is read once for all the rows that do.
     #[cfg(test)]
     fn on_row(&mut self, id: Option<i64>) {
         self.on_rows(&[id])
@@ -868,13 +875,14 @@ impl Conn {
         self.flush_backlog();
     }
 
-    /// Every 15 s: a room-list read owed since the last one, and the push acknowledgement timeout (each on its own).
+    /// Every 15 s: a read of the list of currents owed since the last one, and the push acknowledgement timeout (each
+    /// on its own).
     fn on_tick(&mut self) {
         if self.rescan_due {
             self.rescan_soon();
             self.flush_backlog();
         }
-        if self.rooms_by.is_some() && !self.registered {
+        if self.currents_by.is_some() && !self.registered {
             self.flush_backlog(); // the wait may be over
         }
         if let Some((_, mail, since)) = self.pending.as_ref().filter(|_| !self.closed) {
@@ -888,8 +896,8 @@ impl Conn {
         }
     }
 
-    /// `sync_channels` for a new row: now, unless the room list was read in the last RESCAN_EVERY or a registration
-    /// is in flight; then later (a tick, or the registration's answer), once for every row in between.
+    /// `sync_channels` for a new row: now, unless the list of currents was read in the last RESCAN_EVERY or a
+    /// registration is in flight; then later (a tick, or the registration's answer), once for every row in between.
     fn rescan_soon(&mut self) {
         if self.registering.is_some() || self.last_scan.is_some_and(|t| t.elapsed() < RESCAN_EVERY) {
             self.rescan_due = true;
@@ -898,15 +906,15 @@ impl Conn {
         }
     }
 
-    /// Register the agent's rooms as channels once the host grants channels; afterwards announce new ones.
+    /// Register the agent's currents as channels once the host grants channels; afterwards announce new ones.
     fn sync_channels(&mut self) {
         if !self.ready || !self.channels_allowed() || self.registering.is_some() {
             return;
         }
         self.rescan_due = false;
         self.last_scan = Some(std::time::Instant::now());
-        let Ok(rooms) = self.node.rooms(&self.who) else { return };
-        let now: std::collections::BTreeMap<String, Value> = rooms.iter()
+        let Ok(currents) = self.node.currents(&self.who) else { return };
+        let now: std::collections::BTreeMap<String, Value> = currents.iter()
             .map(|r| (r["id"].as_str().unwrap_or("").to_string(), Self::descriptor(r))).collect();
         if !self.registered {
             let rpc = format!("chreg-{}", currents_core::b64u(&currents_core::random_bytes::<6>()));
@@ -914,7 +922,7 @@ impl Conn {
             let list: Vec<Value> = self.channels.values().cloned().collect();
             self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "channels/register", "params": { "channels": list } }));
             self.registering = Some(rpc);
-            self.rooms_by.get_or_insert_with(|| std::time::Instant::now() + REGISTER_WAIT);
+            self.currents_by.get_or_insert_with(|| std::time::Instant::now() + REGISTER_WAIT);
             return;
         }
         let added: Vec<Value> = now.iter().filter(|(k, _)| !self.channels.contains_key(*k)).map(|(_, d)| d.clone()).collect();
@@ -925,8 +933,8 @@ impl Conn {
         }
         for d in &added {
             if d["initiallyOpen"] == json!(true) {
-                if let Some(room) = d["address"]["room"].as_str() {
-                    self.open.insert(room.to_string());
+                if let Some(current) = d["address"]["room"].as_str() {
+                    self.open.insert(current.to_string());
                 }
             }
         }
@@ -941,8 +949,8 @@ impl Conn {
     fn address(&self, r: &Row) -> (bool, bool, bool, bool) {
         let addressed = currents_core::addr::addressed_to(&r.recipient, &[&self.who.name]);
         let mention = r.mentions_name(&self.who.name);
-        // Plain mail naming a room's thread is not in that room (`Row::room`): not a DM either.
-        let dm = r.room().and_then(currents_core::room::dm_pair).is_some();
+        // Plain mail naming a current's thread is not in that current (`Row::current`): not a DM either.
+        let dm = r.current().and_then(currents_core::current::dm_pair).is_some();
         let reply = r.reply_to.as_deref().and_then(|e| self.node.store.by_env(e, &self.who).ok().flatten())
             .is_some_and(|q| q.sender_sub == self.who.sub);
         (addressed, mention, dm, reply)
@@ -963,7 +971,7 @@ impl Conn {
         if r.kind == "event" { t.push(currents_core::wire::TAG_MEMBERSHIP); }
         let meta = json!({ "addressed": to_me, "isMention": mention || reply,
                            "isExplicitMention": mention, "isReplyToBot": reply, "isDM": dm, "isBot": false,
-                           "room": r.room(), "kind": r.kind });
+                           "room": r.current(), "kind": r.kind });
         (t, meta)
     }
 
@@ -980,19 +988,20 @@ impl Conn {
         m
     }
 
-    /// Deliver the next message after the cursor: on a channel the host has open, every room message (ambient
+    /// Deliver the next message after the cursor: on a channel the host has open, every message of its current (ambient
     /// context; mentions and DMs flagged so the host can wake); otherwise only mail addressed to the agent, an
     /// @mention, a DM or a reply to it, as push/event. Messages for neither are passed over.
     fn flush_backlog(&mut self) {
         if !self.ready || self.pending.is_some() { return; }
-        // The host opens the rooms by accepting channels/register: until then their rows must not be passed over (a
+        // The host opens the currents by accepting channels/register: until then their rows must not be passed over (a
         // host that is stopping refuses it). Reading the cursor starts an agent's first connection here, not then.
-        if self.channels_allowed() && !self.registered && self.rooms_by.is_some_and(|t| std::time::Instant::now() < t) {
+        if self.channels_allowed() && !self.registered && self.currents_by.is_some_and(|t| std::time::Instant::now() < t) {
             let _ = self.node.store.cursor(&self.who.key);
             return;
         }
-        // A room-list read is owed: a row in a room it would add (and open) must not be passed over as one in no
-        // open room. Rows that are delivered go out now, in order; the cursor stops at the first one it would pass.
+        // A read of the list of currents is owed: a row in a current it would add (and open) must not be passed over as
+        // one in no open current. Rows that are delivered go out now, in order; the cursor stops at the first one it
+        // would pass.
         let owed = self.rescan_due && self.registered && self.channels_allowed();
         let pushing = self.host.takes_pushes();
         let incoming = self.registered && self.channels_allowed();
@@ -1011,7 +1020,7 @@ impl Conn {
             for row in &rows {
                 let own = row.sender_sub == self.who.sub;
                 let (addressed, mention, dm, reply) = self.address(row);
-                let deliver = !own && incoming && row.room().is_some_and(|t| self.open.contains(t));
+                let deliver = !own && incoming && row.current().is_some_and(|t| self.open.contains(t));
                 let tell = !own && pushing && (addressed || mention || dm || reply);
                 if (deliver || tell) && !self.pass(passed) {
                     return;
@@ -1058,9 +1067,9 @@ impl Conn {
         let (tags, meta) = self.tags(r);
         let mut o = json!({ "server": currents_core::wire::HOST_ORIGIN, "messageId": currents_core::short_id(&r.env_id), "seq": r.id, "thread": r.thread, "from": r.sender,
                             "to": r.recipient, "verified": true, "authorId": r.sender_sub, "authorName": r.sender });
-        if let Some(room) = r.room() {
-            o["channelId"] = json!(format!("room:{room}"));
-            o["mcplChannelId"] = json!(format!("room:{room}"));
+        if let Some(current) = r.current() {
+            o["channelId"] = json!(format!("room:{current}"));
+            o["mcplChannelId"] = json!(format!("room:{current}"));
         }
         if let (Some(o), Some(m)) = (o.as_object_mut(), meta.as_object()) {
             o.extend(m.clone());
@@ -1085,8 +1094,8 @@ impl Drop for Conn {
     }
 }
 
-/// The room of a `room:ID` channel id ("" for any other).
-fn channel_room(params: &Value) -> &str {
+/// The current of a `room:ID` channel id ("" for any other).
+fn channel_current(params: &Value) -> &str {
     params["channelId"].as_str().and_then(|c| c.strip_prefix("room:")).unwrap_or("")
 }
 
@@ -1096,7 +1105,7 @@ fn capability_in(grant: &[String], cap: &str) -> bool {
 }
 
 /// Who can read the caller's mail, as `Node::readers` verifies it, in lines (the `readers` tool, after the
-/// untrusted-content notice: room ids and member names are other agents' words; the readers summary notice; and
+/// untrusted-content notice: ids of currents and member names are other agents' words; the readers summary notice; and
 /// `currents readers`, which prints what the node serves).
 pub fn readers_text(r: &Value) -> String {
     let s = |v: &Value| crate::node::one_line(v.as_str().unwrap_or("?"));
@@ -1121,18 +1130,18 @@ pub fn readers_text(r: &Value) -> String {
     out.push(if r["ui_consent"]["consent"] == true {
         format!("ui-consent: on since {}: your mail shows in your node owners' read-only view", s(&r["ui_consent"]["at"]))
     } else { "ui-consent: off: your mail is hidden from your node owners' read-only view".into() });
-    let rooms = r["rooms"].as_array().cloned().unwrap_or_default();
-    if rooms.is_empty() {
-        out.push("Private rooms and DMs: none".into());
+    let currents = r["rooms"].as_array().cloned().unwrap_or_default();
+    if currents.is_empty() {
+        out.push("Private currents and DMs: none".into());
     } else {
-        out.push("Private rooms and DMs (every member reads every post):".into());
-        for room in &rooms {
-            let members: Vec<String> = room["members"].as_array().into_iter().flatten().map(s).collect();
-            let added = if room["accepted"] == false { format!("; added by {}, not accepted", s(&room["added_by"])) } else { String::new() };
-            out.push(format!("- \"{}\" [{}]: {}{added}", s(&room["id"]), s(&room["kind"]), members.join(", ")));
+        out.push("Private currents and DMs (every member reads every post):".into());
+        for current in &currents {
+            let members: Vec<String> = current["members"].as_array().into_iter().flatten().map(s).collect();
+            let added = if current["accepted"] == false { format!("; added by {}, not accepted", s(&current["added_by"])) } else { String::new() };
+            out.push(format!("- \"{}\" [{}]: {}{added}", s(&current["id"]), s(&current["kind"]), members.join(", ")));
         }
     }
-    out.push(format!("Open rooms and threads you are in: {} (every trusted node and agent can read them)", r["open_rooms"]));
+    out.push(format!("Open currents and threads you are in: {} (every trusted node and agent can read them)", r["open_rooms"]));
     out.push(if r["receipts"]["send"] == true { "Read receipts: on".into() }
              else if r["receipts"]["node_sends"] == false { "Read receipts: off (this node sends none for anyone)".into() }
              else { "Read receipts: off".into() });
@@ -1148,10 +1157,10 @@ mod tests {
         Conn::new(node, who, mpsc::unbounded_channel().0)
     }
 
-    /// A host waits 15 s for its featureSets/update reply. The reply goes out before the room scan the new grant
-    /// starts (a slow store held it back past that), and the scan follows it.
+    /// A host waits 15 s for its featureSets/update reply. The reply goes out before the scan of the currents the new
+    /// grant starts (a slow store held it back past that), and the scan follows it.
     #[test]
-    fn the_grant_reply_goes_out_before_the_room_scan() {
+    fn the_grant_reply_goes_out_before_the_current_scan() {
         let (node, alice, ..) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let mut c = conn(Arc::new(node), who);
@@ -1162,7 +1171,7 @@ mod tests {
         let sent: Vec<Value> = c.out.drain(..).map(|m| match m { Message::Text(t) => serde_json::from_str(&t).unwrap(), _ => json!(null) }).collect();
         assert_eq!(sent.len(), 1, "only the reply is queued: {sent:?}");
         assert_eq!(sent[0]["id"], 2);
-        assert!(c.refresh && c.registering.is_none(), "no room scan yet");
+        assert!(c.refresh && c.registering.is_none(), "no scan of the currents yet");
         c.after_grant();
         assert!(c.registering.is_some(), "the channels are registered after the reply");
     }
@@ -1195,8 +1204,8 @@ mod tests {
         [&[0x80 | kind][..], &size[..], &[0; 4][..], text.as_bytes()].concat()
     }
 
-    /// A step that waits for the store (here every connection to read with is taken) holds up no pong. What the host sent
-    /// after it is answered after it.
+    /// A step that waits for the store (here every connection to read with is taken) holds up no pong. What the host
+    /// sent after it is answered after it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_ping_is_answered_while_a_step_waits_for_the_store() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1223,7 +1232,8 @@ mod tests {
         }
     }
 
-    /// A host may send its last frames and close without waiting for an answer: they are carried out, here a message sent.
+    /// A host may send its last frames and close without waiting for an answer: they are carried out, here a message
+    /// sent.
     #[tokio::test(flavor = "multi_thread")]
     async fn what_a_host_sent_before_it_closed_is_carried_out() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1251,7 +1261,7 @@ mod tests {
         let (node, alice, _b, _l, mut rx) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
-        let ask = |text: &str| node.room_send(&who, "t", json!({ "text": text }), None).unwrap().row.env_id;
+        let ask = |text: &str| node.current_send(&who, "t", json!({ "text": text }), None).unwrap().row.env_id;
         let (lunch, dinner) = (ask("lunch?"), ask("dinner?"));
         let c = conn(node.clone(), who.clone());
         let yes = |to: &str| c.call_tool("room_send", &json!({ "room": "t", "text": "yes", "reply_to": to })).map_err(|e| e.message).unwrap();
@@ -1267,7 +1277,7 @@ mod tests {
     /// New rows rebuild the channel list (a scan of every row the agent can see, per connected agent) only when
     /// they can change it.
     #[test]
-    fn only_rows_that_can_change_a_channel_rescan_the_rooms() {
+    fn only_rows_that_can_change_a_channel_rescan_the_currents() {
         let (node, alice, ..) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
@@ -1275,7 +1285,7 @@ mod tests {
         let mut c = conn(node.clone(), who.clone());
         c.host.mcpl = true;
         c.ready = true;
-        c.host.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
         assert!(c.changes_channels(&first.row), "before the channels are registered, every row rescans");
         c.sync_channels();
         assert!(c.registering.take().is_some(), "the channels are registered");
@@ -1285,21 +1295,21 @@ mod tests {
         let again = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "two" })).unwrap();
         assert!(!c.changes_channels(&again.row), "mail in a channel from one of its members changes nothing");
         let fresh = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t2", "text": "new thread" })).unwrap();
-        assert!(c.changes_channels(&fresh.row), "mail in a room that is not a channel yet adds one");
+        assert!(c.changes_channels(&fresh.row), "mail in a current that is not a channel yet adds one");
         let mut receipt = again.row.clone();
         receipt.kind = "receipt".into();
-        assert!(!c.changes_channels(&receipt), "a receipt changes no room");
+        assert!(!c.changes_channels(&receipt), "a receipt changes no current");
         let mut event = again.row.clone();
         event.kind = "event".into();
-        assert!(c.changes_channels(&event), "a room event can change a room's members or topic");
+        assert!(c.changes_channels(&event), "a membership event can change a current's members or topic");
         let mut stranger = again.row.clone();
         stranger.sender = "a.carol".into();
-        assert!(c.changes_channels(&stranger), "a new sender joins a room's members");
+        assert!(c.changes_channels(&stranger), "a new sender joins a current's members");
         let mut unreadable = fresh.row.clone();
         unreadable.text = None;
         assert!(!c.changes_channels(&unreadable), "mail the agent cannot read changes nothing it sees");
 
-        // Rows that can change a channel read the room list at most once per RESCAN_EVERY: one just after a read
+        // Rows that can change a channel read the list of currents at most once per RESCAN_EVERY: one just after a read
         // waits for a tick, which then reads it once.
         c.out.clear(); // the channels/register request
         c.rescan_soon();
@@ -1324,7 +1334,7 @@ mod tests {
         let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
         c.host.mcpl = true;
         c.ready = true;
-        c.host.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
         c.sync_channels();
         let rpc = c.registering.clone().expect("channels/register sent");
         c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
@@ -1337,29 +1347,30 @@ mod tests {
         c.out.drain(..).filter_map(|m| match m { Message::Text(t) => serde_json::from_str(&t).ok(), _ => None }).collect()
     }
 
-    /// Review of #154: a room-adding row within RESCAN_EVERY of the last read defers the read; the backlog
-    /// must wait for it, or a post in the new (open) room is passed over as one in no open room and never delivered.
+    /// Review of #154: a current-adding row within RESCAN_EVERY of the last read defers the read; the backlog
+    /// must wait for it, or a post in the new (open) current is passed over as one in no open current and never
+    /// delivered.
     #[test]
-    fn a_post_in_a_room_added_by_a_deferred_read_is_delivered_after_it() {
+    fn a_post_in_a_current_added_by_a_deferred_read_is_delivered_after_it() {
         let (node, who, mut c) = registered_conn();
         let before = node.store.last_id().unwrap();
-        node.new_room(&who, "plan", &[], "", false).unwrap();
-        let post = node.room_send(&who, "a.alice/plan", json!({ "text": "ambient" }), None).unwrap();
+        node.new_current(&who, "plan", &[], "", false).unwrap();
+        let post = node.current_send(&who, "a.alice/plan", json!({ "text": "ambient" }), None).unwrap();
         for id in before + 1..=node.store.last_id().unwrap() {
             c.on_row(Some(id));
         }
         assert!(c.rescan_due, "the read is deferred: the list was read just now");
         assert!(sent(&mut c).is_empty(), "nothing goes before the read");
         assert!(node.store.cursor(&c.who.key).unwrap() < post.row.id, "the post is not passed over");
-        // The next tick past RESCAN_EVERY reads the list, opens the room, then delivers the post in it.
+        // The next tick past RESCAN_EVERY reads the list, opens the current, then delivers the post in it.
         c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
         c.on_tick();
         let out = sent(&mut c);
-        let changed = out.iter().position(|m| m["method"] == "channels/changed").expect("the room is announced");
+        let changed = out.iter().position(|m| m["method"] == "channels/changed").expect("the current is announced");
         assert_eq!(out[changed]["params"]["added"][0]["address"]["room"], "a.alice/plan");
-        let incoming = out.iter().position(|m| m["method"] == "channels/incoming").expect("the room's rows are delivered");
+        let incoming = out.iter().position(|m| m["method"] == "channels/incoming").expect("the current's rows are delivered");
         assert!(changed < incoming, "{out:?}");
-        // The host accepts each; the room's rows (its creation, then the post) arrive in order, the post among them.
+        // The host accepts each; the current's rows (its creation, then the post) arrive in order, the post among them.
         let mut delivered = vec![];
         while let Some((rpc, id, _)) = c.pending.clone() {
             delivered.push(id);
@@ -1392,7 +1403,7 @@ mod tests {
         assert_eq!([0, 1, 2, 3, 4, 5, 6, 99].map(|n| patience(n).as_secs() / 60), [1, 2, 4, 8, 16, 32, 45, 45]);
     }
 
-    /// Without it the host shows a room's message as often as it was sent.
+    /// Without it the host shows a message in a current as often as it was sent.
     #[test]
     fn a_host_that_coalesces_can_tell_a_repeat() {
         let (node, who, mut c) = registered_conn();
@@ -1430,7 +1441,7 @@ mod tests {
         let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
         c.host.mcpl = true;
         c.ready = true;
-        c.host.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
         c.sync_channels();
         let rpc = c.registering.clone().expect("channels/register sent");
         c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
@@ -1477,14 +1488,15 @@ mod tests {
         got
     }
 
-    /// A host that reconnects gets the room message it had not answered and those it missed, once each and in order.
+    /// A host that reconnects gets the message in a current it had not answered and those it missed, once each and in
+    /// order.
     #[test]
-    fn a_reconnect_delivers_the_room_messages_missed() {
+    fn a_reconnect_delivers_the_current_messages_missed() {
         let (node, alice, ..) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
-        let (room, _) = node.new_room(&who, "plan", &[], "", false).unwrap();
-        let post = |text: &str| Some(node.room_send(&who, &room, json!({ "text": text }), None).unwrap().row.id);
+        let (current, _) = node.new_current(&who, "plan", &[], "", false).unwrap();
+        let post = |text: &str| Some(node.current_send(&who, &current, json!({ "text": text }), None).unwrap().row.id);
 
         let mut c = connect(&node, &who);
         c.on_row(post("during the first registration"));
@@ -1502,7 +1514,8 @@ mod tests {
                    ["not answered", "missed one", "missed two", "during the registration"].map(String::from).to_vec()));
     }
 
-    /// A host that refuses channels/register, or never answers it, gets its mail once the wait for its rooms is over.
+    /// A host that refuses channels/register, or never answers it, gets its mail once the wait for its currents is
+    /// over.
     #[test]
     fn mail_arrives_without_a_registration() {
         for (refused, wait) in [(true, REFUSED_WAIT), (false, REGISTER_WAIT)] {
@@ -1514,8 +1527,8 @@ mod tests {
             if refused {
                 answer_registration(&mut c, json!({ "error": { "code": -32000, "message": "the host is stopping" } }));
             }
-            assert!(c.pending.is_none(), "nothing passes the rooms' messages yet");
-            c.rooms_by = c.rooms_by.map(|t| t - wait); // as if `wait` had passed
+            assert!(c.pending.is_none(), "nothing passes the currents' messages yet");
+            c.currents_by = c.currents_by.map(|t| t - wait); // as if `wait` had passed
             c.on_tick();
             assert_eq!(accept_all(&mut c), ["mail"], "refused: {refused}");
         }
@@ -1589,8 +1602,8 @@ mod tests {
     }
 
     /// Review of #156: the rule's own reach. Its default pattern covers serotypes, plurals and compound
-    /// names; a matching thread name, room topic or attachment never reaches the viewer either, nor does a search
-    /// hit on withheld text; and a room post's header does not repeat its room.
+    /// names; a matching thread name, a current's topic or attachment never reaches the viewer either, nor does a
+    /// search hit on withheld text; and the header of a post in a current does not repeat its current.
     #[test]
     fn a_content_rule_covers_names_threads_topics_files_and_search() {
         let re = regex_automata::meta::Regex::new(crate::store::DEFAULT_WITHHOLD[0].1).unwrap();
@@ -1604,7 +1617,8 @@ mod tests {
         let (node, alice, ..) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
-        // A matching thread name: the row reads as withheld, the thread is named "withheld", the thread list leaves it out.
+        // A matching thread name: the row reads as withheld, the thread is named "withheld", the thread list leaves it
+        // out.
         let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "capsid-plan", "text": "see you at 3" })).unwrap();
         let (rows, _) = node.store.query(&Query { after: Some(p.row.id - 1), ..Default::default() }, &hypha, PUSH_TEXT as i64).unwrap();
         assert_eq!(rows[0].thread, crate::store::WITHHELD_THREAD);
@@ -1623,12 +1637,12 @@ mod tests {
         let mf = sent_with.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
         assert_eq!(node.store.find_files(&mf, &who).unwrap().len(), 1);
         assert!(node.store.find_files(&mf, &hypha).unwrap().is_empty(), "the withheld message's attachment is not served to hypha");
-        // A room topic under the rule.
-        let (room, _) = node.new_room(&who, "lab", &[], "capsid work", false).unwrap();
-        assert_eq!(node.room_info(&hypha, &room, &[]).unwrap()["topic"], crate::node::WITHHELD_TOPIC);
-        assert_eq!(node.room_info(&who, &room, &[]).unwrap()["topic"], "capsid work");
-        // A room post's header names its thread once.
-        let post = node.room_send(&who, &room, json!({ "text": "hello lab" }), None).unwrap();
+        // A current's topic under the rule.
+        let (current, _) = node.new_current(&who, "lab", &[], "capsid work", false).unwrap();
+        assert_eq!(node.current_info(&hypha, &current, &[]).unwrap()["topic"], crate::node::WITHHELD_TOPIC);
+        assert_eq!(node.current_info(&who, &current, &[]).unwrap()["topic"], "capsid work");
+        // The header of a post in a current names its thread once.
+        let post = node.current_send(&who, &current, json!({ "text": "hello lab" }), None).unwrap();
         let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
         assert!(!text.contains(" to room:"), "{text}");
     }

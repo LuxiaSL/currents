@@ -136,7 +136,7 @@ const PAGE = 200;
 const $ = id => document.getElementById(id);
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
-const S = { me: null, rooms: [], roomsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
+const S = { me: null, currents: [], currentsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
   nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0,
   names: {}, alertsOpen: false };
 let V = null; // the open conversation's elements
@@ -144,15 +144,15 @@ let V = null; // the open conversation's elements
 /* ---------- key and requests ---------- */
 function ssSet(k, v) { try { if (v == null) sessionStorage.removeItem(k); else sessionStorage.setItem(k, v); } catch (e) {} }
 const hashParams = () => new URLSearchParams(location.hash.replace(/^#/, ''));
-const showRoom = id => history.replaceState(null, '', location.pathname + location.search + (id ? '#room=' + encodeURIComponent(id) : ''));
+const showCurrent = id => history.replaceState(null, '', location.pathname + location.search + (id ? '#current=' + encodeURIComponent(id) : ''));
 const wide = () => window.matchMedia('(min-width: 701px)').matches;
 let KEY = null;
 (function () {
   const p = hashParams(), k = p.get('k');
   if (k) {
     KEY = k; ssSet('amui.k', k);
-    const room = p.get('room');
-    showRoom(room);
+    const current = p.get('current') || p.get('room');  // the old name, in a kept link
+    showCurrent(current);
   } else try { KEY = sessionStorage.getItem('amui.k'); } catch (e) {}
 })();
 function gate(title, intro) {
@@ -207,7 +207,7 @@ async function send(q) {
 function tick() {
   if (!C) return;
   ticks++;
-  if (S.me) { if (ticks % 2 === 0) pollRoom(); else if (ticks % 4 === 1) pollRooms(); }
+  if (S.me) { if (ticks % 2 === 0) pollCurrent(); else if (ticks % 4 === 1) pollCurrents(); }
   send(Q.shift() || { path: '/ui/api/ping' });
 }
 function startTicks() {
@@ -322,7 +322,7 @@ const lookup = (o, k) => (o && typeof o === 'object' && typeof o[k] === 'string'
 const listed = (k, a) => Array.isArray(S.names[k]) && S.names[k].some(x => norm(x) === norm(a));
 const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || a;
 const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
-function roomName(r) {
+function currentName(r) {
   const t = lookup(S.names.threads, r.id) || lookup(S.names.threads, r.label);
   if (t) return t;
   if (r.kind === 'dm' && isNode() && (r.members || []).length === 2) return r.members.map(dn).join(' and ');
@@ -340,14 +340,14 @@ function waitingOn(r) {
   const from = norm(l.from), shown = new Map(people(r).map(p => [norm(p), p]));
   return [...new Set(names.map(norm))].filter(n => n !== from && !listed('automatic', n)).map(n => shown.get(n) || n);
 }
-function roomSig(r) {
+function currentSig(r) {
   const l = r.last || {};
-  return [roomName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, people(r).join(','), r.id === S.cur, shortWhen(l.ts),
+  return [currentName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, people(r).join(','), r.id === S.cur, shortWhen(l.ts),
           S.namesRaw].join('\u0001');
 }
 function fillRow(b, r) {
   const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
-  top.append(el('span', 'n', roomName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
+  top.append(el('span', 'n', currentName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
   if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
   const kids = [top], ppl = people(r), alert = isAlert(r);
   if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
@@ -364,7 +364,7 @@ function fillRow(b, r) {
 }
 function renderList() {
   const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
-  const match = S.rooms.filter(r => (!q || roomName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+  const match = S.currents.filter(r => (!q || currentName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
     && (!who || people(r).some(p => norm(p) === who)));
   // Conversations; threads only automatic senders write in fold into one line at the top.
   const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
@@ -379,23 +379,23 @@ function renderList() {
     live.add(r.id);
     let row = S.rows.get(r.id);
     if (!row) {
-      const b = el('button'); b.type = 'button'; b.onclick = () => openRoom(r.id);
+      const b = el('button'); b.type = 'button'; b.onclick = () => openCurrent(r.id);
       row = { b, sig: '' }; S.rows.set(r.id, row);
     }
-    const sig = roomSig(r);
+    const sig = currentSig(r);
     if (row.sig !== sig) { fillRow(row.b, r); row.sig = sig; }
     if (row.b !== at) listEl.insertBefore(row.b, at); else at = at.nextSibling;
   }
-  for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.rooms.some(r => r.id === id)) S.rows.delete(id); }
-  if (!match.length) listEl.append(el('div', 'empty', S.rooms.length ? 'No thread matches.' : 'No mail yet.'));
+  for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.currents.some(r => r.id === id)) S.rows.delete(id); }
+  if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : 'No mail yet.'));
 }
 const alertsEl = el('button', 'alerts');
 alertsEl.type = 'button';
 alertsEl.onclick = () => { S.alertsOpen = !S.alertsOpen; renderList(); };
 // The newest conversation (desktop opens it at once).
-const newest = () => S.rooms.find(r => !isAlert(r)) || S.rooms[0];
+const newest = () => S.currents.find(r => !isAlert(r)) || S.currents[0];
 function fillWho() {
-  const all = [...new Set(S.rooms.flatMap(people))].sort((a, b) => dn(a).localeCompare(dn(b))), cur = whoEl.value;
+  const all = [...new Set(S.currents.flatMap(people))].sort((a, b) => dn(a).localeCompare(dn(b))), cur = whoEl.value;
   const have = [...whoEl.options].slice(1).map(o => o.value + '=' + o.textContent).join('\u0001');
   if (have === all.map(n => n + '=' + dn(n)).join('\u0001')) return;
   whoEl.replaceChildren(el('option', null, 'Everyone'), ...all.map(n => { const o = el('option', null, dn(n)); o.value = n; return o; }));
@@ -408,30 +408,30 @@ function foot() {
   const who = me.node_view ? 'All mail on ' + me.name + ', read only' : me.name + (me.post ? '' : ', read only');
   $('foot').textContent = who + '. ' + fresh;
 }
-let roomsBusy = false;
-async function pollRooms() {
-  if (roomsBusy) return;
-  roomsBusy = true;
+let currentsBusy = false;
+async function pollCurrents() {
+  if (currentsBusy) return;
+  currentsBusy = true;
   try {
-    const { j, raw } = await call('/ui/api/rooms');
+    const { j, raw } = await call('/ui/api/currents');
     S.okAt = Date.now();
-    if (raw !== S.roomsRaw) {
-      S.roomsRaw = raw; S.rooms = j.rooms || []; S.names = j.names || {};
+    if (raw !== S.currentsRaw) {
+      S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {};
       const nr = JSON.stringify(S.names); if (nr !== S.namesRaw) { S.namesRaw = nr; if (V) fillHead(); }
       fillWho();
     }
     renderList();
-  } catch (e) {} finally { roomsBusy = false; }
+  } catch (e) {} finally { currentsBusy = false; }
   foot();
 }
 
 /* ---------- open conversation ---------- */
 const canPost = () => !!(S.me && S.me.post);
-const meta = () => Object.assign({}, S.rooms.find(r => r.id === S.cur) || {}, S.info || {});
+const meta = () => Object.assign({}, S.currents.find(r => r.id === S.cur) || {}, S.info || {});
 function blank(text) { V = null; mainEl.replaceChildren(el('div', 'blank', text)); }
 function header(title, sub) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
-  back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeRoom;
+  back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeCurrent;
   t.append(el('b', null, title)); if (sub) t.append(el('span', null, sub));
   h.append(back, t);
   return h;
@@ -439,7 +439,7 @@ function header(title, sub) {
 function fillHead() {
   const r = meta(), ppl = people(r);
   const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
-  const h = header(roomName(r), sub);
+  const h = header(currentName(r), sub);
   V.head.replaceWith(h); V.head = h;
 }
 function composer(onSend, placeholder) {
@@ -480,9 +480,9 @@ function buildView() {
   fillHead();
   if (canPost()) {
     V.c = composer(async text => {
-      await call('/ui/api/messages', { room: S.cur, text, reply_to: S.replyTo || undefined });
-      setReply(null); V.pinned = true; await pollRoom(); pollRooms();
-    }, 'Message ' + roomName(meta()));
+      await call('/ui/api/messages', { current: S.cur, text, reply_to: S.replyTo || undefined });
+      setReply(null); V.pinned = true; await pollCurrent(); pollCurrents();
+    }, 'Message ' + currentName(meta()));
     mainEl.append(V.c.wrap);
   }
 }
@@ -604,70 +604,70 @@ function ingest(arr) {
   if (n) S.msgs = displayOrder([...S.byEnv.values()]);
   return n;
 }
-function setInfo(room) {
-  const raw = JSON.stringify(room || null);
+function setInfo(current) {
+  const raw = JSON.stringify(current || null);
   if (raw === S.infoRaw) return;
-  S.info = room || null; S.infoRaw = raw;
+  S.info = current || null; S.infoRaw = raw;
   if (V) fillHead();
 }
 async function markRead() {
   if (isNode() || !S.cur || !S.maxSeq || document.hidden || S.readAt === S.cur + ':' + S.maxSeq) return;
   S.readAt = S.cur + ':' + S.maxSeq;
   try {
-    await call('/ui/api/read', { room: S.cur, seq: S.maxSeq });
-    const r = S.rooms.find(x => x.id === S.cur); if (r) r.unread = 0;
+    await call('/ui/api/read', { current: S.cur, seq: S.maxSeq });
+    const r = S.currents.find(x => x.id === S.cur); if (r) r.unread = 0;
     renderList();
   } catch (e) {}
 }
-async function openRoom(id) {
+async function openCurrent(id) {
   if (!id) return;
   const token = ++S.token;
   Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false,
                      loaded: false, replyTo: null });
-  showRoom(id);
+  showCurrent(id);
   appEl.classList.add('open'); renderList(); buildView();
   V.msgs.append(el('div', 'blank', 'Loading…'));
   try {
-    const { j } = await call('/ui/api/messages?' + qs({ room: id, limit: PAGE }));
+    const { j } = await call('/ui/api/messages?' + qs({ current: id, limit: PAGE }));
     if (token !== S.token) return;
-    V.msgs.replaceChildren(); setInfo(j.room); ingest(j.messages); S.more = !!j.more; S.loaded = true;
+    V.msgs.replaceChildren(); setInfo(j.current); ingest(j.messages); S.more = !!j.more; S.loaded = true;
     V.pinned = true; sync(); markRead();
     if (V.c && wide()) V.c.ta.focus();
   } catch (e) {
     if (token === S.token && V) V.msgs.replaceChildren(el('div', 'blank', 'Could not open this thread: ' + e.message));
   }
 }
-function leaveRoom(open) { S.token++; S.cur = null; S.loaded = false; appEl.classList.toggle('open', open); renderList(); }
-function closeRoom() { leaveRoom(false); showRoom(null); blank(''); }
+function leaveCurrent(open) { S.token++; S.cur = null; S.loaded = false; appEl.classList.toggle('open', open); renderList(); }
+function closeCurrent() { leaveCurrent(false); showCurrent(null); blank(''); }
 async function loadEarlier() {
   if (!S.loaded || !S.msgs.length) return;
   const token = S.token;
   V.more.disabled = true;
   try {
-    const { j } = await call('/ui/api/messages?' + qs({ room: S.cur, limit: PAGE, before: S.msgs[0].seq }));
+    const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: PAGE, before: S.msgs[0].seq }));
     if (token !== S.token) return;
     S.more = !!j.more; ingest(j.messages); V.pinned = false; sync();
   } catch (e) {} finally { if (V) V.more.disabled = false; }
 }
-let roomBusy = false;
-async function pollRoom() {
-  if (roomBusy || !S.loaded || !S.cur) return;
-  roomBusy = true; const token = S.token;
+let currentBusy = false;
+async function pollCurrent() {
+  if (currentBusy || !S.loaded || !S.cur) return;
+  currentBusy = true; const token = S.token;
   try {
     for (let round = 0; round < 5; round++) {
-      const { j } = await call('/ui/api/messages?' + qs({ room: S.cur, limit: 100, since: S.maxSeq }));
+      const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }));
       if (token !== S.token) return;
-      setInfo(j.room);
+      setInfo(j.current);
       if (ingest(j.messages)) { sync(); markRead(); }
       if (!j.more) break;
     }
-  } catch (e) {} finally { roomBusy = false; }
+  } catch (e) {} finally { currentBusy = false; }
 }
 
 /* ---------- new conversation ---------- */
 function dmId(a, b) { a = a.trim().toLowerCase(); b = b.trim().toLowerCase(); return 'dm:' + (a <= b ? a + '+' + b : b + '+' + a); }
 function newConversation() {
-  leaveRoom(true);
+  leaveCurrent(true);
   const form = el('div', 'newform'), to = el('input', 'to'), name = el('input', 'rname');
   to.placeholder = 'To: a name, or several for a group'; to.setAttribute('list', 'people'); to.autocomplete = 'off'; to.spellcheck = false;
   name.placeholder = 'Group name (letters, digits, - . _)'; name.hidden = true; name.autocomplete = 'off'; name.spellcheck = false;
@@ -677,15 +677,15 @@ function newConversation() {
   const c = composer(async text => {
     const who = names();
     if (!who.length) throw new Error('say who it is for');
-    let room;
-    if (who.length === 1) room = dmId(S.me.name, who[0]);
+    let current;
+    if (who.length === 1) current = dmId(S.me.name, who[0]);
     else {
-      const r = (await call('/ui/api/rooms/new', { name: name.value.trim(), members: who })).j;
-      room = r.room;
+      const r = (await call('/ui/api/currents/new', { name: name.value.trim(), members: who })).j;
+      current = r.current;
       if (r.unknown && r.unknown.length) alert('Not on this network yet: ' + r.unknown.join(', '));
     }
-    await call('/ui/api/messages', { room, text });
-    S.roomsRaw = ''; await pollRooms(); openRoom(room);
+    await call('/ui/api/messages', { current, text });
+    S.currentsRaw = ''; await pollCurrents(); openCurrent(current);
   }, 'Message');
   V = null;
   mainEl.replaceChildren(header('New conversation', ''), form, el('div', 'blank'), c.wrap);
@@ -710,11 +710,11 @@ async function boot() {
   try { S.me = (await me).j; } catch (e) { return; }
   $('new').hidden = !canPost();
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
-  await pollRooms();
-  const want = hashParams().get('room');
-  if (want) openRoom(want);
-  else if (S.rooms.length && wide()) openRoom(newest().id);
-  else blank(S.rooms.length ? '' : 'No mail yet.');
+  await pollCurrents();
+  const want = (p => p.get('current') || p.get('room'))(hashParams());
+  if (want) openCurrent(want);
+  else if (S.currents.length && wide()) openCurrent(newest().id);
+  else blank(S.currents.length ? '' : 'No mail yet.');
   setInterval(foot, 1000);
 }
 boot();

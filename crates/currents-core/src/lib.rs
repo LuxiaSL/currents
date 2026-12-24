@@ -1,5 +1,6 @@
 //! Currents core: the wire envelope, its encryption and signatures, agent tokens (PASETO v4.public, signed by the
-//! agent's own key) and local trust pins, addressing rules and the per-thread order. No I/O: `currents-node` does storage and networking.
+//! agent's own key) and local trust pins, addressing rules and the per-thread order. No I/O: `currents-node` does
+//! storage and networking.
 
 pub mod addr;
 pub mod anchor;
@@ -14,7 +15,7 @@ pub mod members;
 pub mod node_key;
 pub mod order;
 pub mod paseto;
-pub mod room;
+pub mod current;
 pub mod sigs;
 pub mod versions;
 pub mod wire;
@@ -31,7 +32,8 @@ const B64: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_encode_padding(false).with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-/// Environment variable `CURRENTS_<name>`, else `ISLANDMAIL_<name>`: services and scripts set up under the old name go on.
+/// Environment variable `CURRENTS_<name>`, else `ISLANDMAIL_<name>`: services and scripts set up under the old name go
+/// on.
 pub fn env(name: &str) -> Option<String> {
     ["CURRENTS_", "ISLANDMAIL_"].iter().find_map(|p| std::env::var(format!("{p}{name}")).ok())
 }

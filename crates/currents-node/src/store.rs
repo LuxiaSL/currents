@@ -251,9 +251,9 @@ pub struct Row {
     pub files: String,
     pub readers: Option<String>,
     pub wrapped_to: String,
-    /// mail (plain), post (a room post), event (membership), grant (key grant: never shown).
+    /// mail (plain), post (a post in a current), event (membership), grant (key grant: never shown).
     pub kind: String,
-    /// The signed room fields (`currents_core::room::Meta` JSON), when the body had them.
+    /// The signed fields of a current (`currents_core::current::Meta` JSON), when the body had them.
     pub meta: Option<String>,
     /// ",name,name," of the agents mentioned.
     pub mentions: Option<String>,
@@ -274,7 +274,7 @@ pub struct Read<'a> {
     pub ck: &'a [u8; 32],
 }
 
-/// Room fields of a row, from its decrypted body.
+/// A current's fields of a row, from its decrypted body.
 #[derive(Default, Debug, Clone)]
 pub struct Extra {
     pub kind: &'static str,
@@ -286,13 +286,13 @@ pub struct Extra {
 }
 
 impl Extra {
-    pub fn of(meta_raw: &str, meta: &currents_core::room::Meta) -> Extra {
+    pub fn of(meta_raw: &str, meta: &currents_core::current::Meta) -> Extra {
         if meta.is_empty() {
             return Extra { kind: "mail", ..Default::default() };
         }
         let kind = if !meta.grant.is_empty() { "grant" } else if meta.event.is_some() { "event" }
                    else if meta.receipt.is_some() { "receipt" } else if meta.ui_consent.is_some() { "consent" }
-                   else if meta.room.is_some() { "post" } else { "mail" };
+                   else if meta.current.is_some() { "post" } else { "mail" };
         let mentions = (!meta.mentions.is_empty())
             .then(|| format!(",{},", meta.mentions.iter().map(|m| norm(m)).collect::<Vec<_>>().join(",")));
         Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), fresh: false }
@@ -313,9 +313,9 @@ pub fn public_files(files: &str) -> serde_json::Value {
 }
 
 impl Row {
-    /// The room this row is shown in: its thread, unless it is plain mail naming a room's thread (`room_shaped`).
-    pub fn room(&self) -> Option<&str> {
-        (self.kind != "mail" || !room_shaped(&self.thread)).then_some(self.thread.as_str())
+    /// The current this row is shown in: its thread, unless it is plain mail naming a current's thread (`room_shaped`).
+    pub fn current(&self) -> Option<&str> {
+        (self.kind != "mail" || !current_shaped(&self.thread)).then_some(self.thread.as_str())
     }
 
     /// Only originally wrapped keys can read. Private mail also requires the original addressed name.
@@ -343,16 +343,18 @@ impl Row {
         if self.len > shown {
             m["truncated"] = json!(self.len);
         }
-        let meta = self.meta.as_deref().and_then(|r| currents_core::room::Meta::parse(r).ok()).unwrap_or_default();
-        if let Some(r) = &meta.room {
-            m["room"] = json!(r);
+        let meta = self.meta.as_deref().and_then(|r| currents_core::current::Meta::parse(r).ok()).unwrap_or_default();
+        if let Some(r) = &meta.current {
+            m["current"] = json!(r);
+            m["room"] = json!(r); // the old name, which clients and hosts read
         }
         if !meta.mentions.is_empty() {
             m["mentions"] = json!(meta.mentions);
         }
-        let by_call = currents_core::room::room_mentions(&meta, &text);
+        let by_call = currents_core::current::current_mentions(&meta, &text);
         if !by_call.is_empty() {
-            m["room_mentions"] = json!(by_call);
+            m["current_mentions"] = json!(by_call);
+            m["room_mentions"] = json!(by_call); // the old name
         }
         if let Some(r) = &meta.reply_to {
             m["reply_to"] = json!(currents_core::short_id(r));
@@ -476,8 +478,8 @@ pub struct Store {
     /// Only for the small reads a refresh of the agents needs (`read_trust`), with 1 MiB of cache of its own. Searches
     /// can keep all of `readers` busy for seconds, and until that refresh is done a revoked session is still accepted.
     trust: Mutex<Connection>,
-    /// The one connection that writes (`conn`), its WAL, and when a write last waited in vain for that to be emptied: its
-    /// size, and how many of its pages could be copied. Used only with `db` in hand.
+    /// The one connection that writes (`conn`), its WAL, and when a write last waited in vain for that to be emptied:
+    /// its size, and how many of its pages could be copied. Used only with `db` in hand.
     db: Mutex<Connection>,
     wal: std::path::PathBuf,
     wal_stuck: Mutex<(u64, Option<i64>)>,
@@ -529,14 +531,15 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
 /// Kinds no reader is shown: key grants, receipts (shown with the message they are for) and view consents.
 pub const HIDDEN_KINDS: [&str; 3] = ["grant", "receipt", "consent"];
 
-/// A thread named like a CREATOR/NAME room or a DM. Anyone may name any thread, so plain mail (no room fields) in one
-/// is not a post in that room: it is shown as plain mail, never in the room (`Row::room`, `IN_ROOM`).
-pub fn room_shaped(thread: &str) -> bool {
-    currents_core::room::creator_of(thread).is_some() || currents_core::room::dm_pair(thread).is_some()
+/// A thread named like a CREATOR/NAME current or a DM. Anyone may name any thread, so plain mail (no fields of a
+/// current) in one is not a post in that current: it is shown as plain mail, never in the current (`Row::current`,
+/// `IN_CURRENT`).
+pub fn current_shaped(thread: &str) -> bool {
+    currents_core::current::creator_of(thread).is_some() || currents_core::current::dm_pair(thread).is_some()
 }
 
 /// `room_vis` and `row_keys` from the rows: what their triggers would have written had they been there from the start.
-const ROOM_VIS_FILL: &str = "
+const CURRENT_VIS_FILL: &str = "
 DELETE FROM room_vis;
 INSERT OR IGNORE INTO room_vis (key, thread, id, readers, sender, sender_sub, kind, mentions)
   SELECT a.value, m.thread, m.id, CASE WHEN m.mode = 'private' THEN coalesce(m.readers, '') END, m.sender, m.sender_sub,
@@ -553,8 +556,8 @@ INSERT OR IGNORE INTO row_keys (key, id) SELECT a.value, m.id FROM messages m, j
 INSERT OR IGNORE INTO row_keys (key, id) SELECT g.key, m.id FROM grants g JOIN messages m ON m.env_id = g.env_id;
 ";
 
-/// The rows a room's thread shows: everything but plain mail in a room-shaped thread (`room_shaped`).
-const IN_ROOM: &str = "NOT (kind = 'mail' AND room_shaped(thread))";
+/// The rows a current's thread shows: everything but plain mail in a current-shaped thread (`room_shaped`).
+const IN_CURRENT: &str = "NOT (kind = 'mail' AND room_shaped(thread))";
 
 /// A viewer sees a row its node can read, whose content key was wrapped to the viewer's key (in the envelope or
 /// in a key grant), private rows only when addressed to it; never a key grant itself. A node view sees every row this
@@ -591,8 +594,8 @@ pub struct Served {
 
 /// The rows a scoped peer is served (?5: `Served::scope`, or NULL for every row): those its node wrote, and those
 /// sealed to it: their audience (the keys their content key was wrapped to) or a later key grant names its node or one
-/// of its agents. That is its private mail and DMs, and the rooms it is a member of; never members mail (not sealed to
-/// a scoped node, `Node::recipients`), nor rows this node cannot open (their audience is unknown here).
+/// of its agents. That is its private mail and DMs, and the currents it is a member of; never members mail (not sealed
+/// to a scoped node, `Node::recipients`), nor rows this node cannot open (their audience is unknown here).
 const SCOPE_SQL: &str = "(?5 IS NULL OR node = json_extract(?5, '$.node')
     OR EXISTS (SELECT 1 FROM json_each(audience) a, json_each(?5, '$.keys') k WHERE a.value = k.value)
     OR env_id IN (SELECT g.env_id FROM grants g, json_each(?5, '$.keys') k WHERE g.key = k.value))";
@@ -617,8 +620,8 @@ impl Served {
     }
 }
 
-/// A `room_rows` row as JSON (both readings select the same columns).
-fn room_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+/// A `current_rows` row as JSON (both readings select the same columns).
+fn current_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
     Ok(json!({
         "room": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?, "seq": r.get::<_, i64>(2)?,
         "id": currents_core::short_id(&r.get::<_, String>(10)?),
@@ -716,8 +719,9 @@ fn live_rows(db: &Connection, me: &str, id: &str, other: &str) -> Result<Vec<Str
     Ok(keys)
 }
 
-/// Takes the store's lock and writes into it who has it. On a network disk the lock of a computer that went away can stay
-/// for hours: whoever finds it taken is told whose it is and when that node last gave a sign of life (`Store::alive`).
+/// Takes the store's lock and writes into it who has it. On a network disk the lock of a computer that went away can
+/// stay for hours: whoever finds it taken is told whose it is and when that node last gave a sign of life
+/// (`Store::alive`).
 fn lock_or_say_who(lock: &std::fs::File, path: &Path) -> Result<()> {
     use std::io::Write;
     match lock.try_lock() {
@@ -811,7 +815,8 @@ impl Store {
                             please let it finish", path.display());
         }
         if version == STORE_VERSION {
-            // Each on its own, not with all that follows: a start that is ended before the last one keeps those it has built.
+            // Each on its own, not with all that follows: a start that is ended before the last one keeps those it has
+            // built.
             for index in due {
                 db.execute_batch(index)?;
             }
@@ -852,19 +857,20 @@ impl Store {
         tx.execute_batch(&format!("PRAGMA user_version = {STORE_VERSION}"))?;
         // A store from before `room_vis`: fill it once from the rows (later rows reach it through its triggers).
         if !tx.prepare("SELECT 1 FROM settings WHERE k = 'room_vis'")?.exists([])? {
-            tx.execute_batch(ROOM_VIS_FILL)?;
+            tx.execute_batch(CURRENT_VIS_FILL)?;
             tx.execute("INSERT INTO settings (k, v) VALUES ('room_vis', '1')", [])?;
         }
-        // v0.2.0 to v0.4.1 converted a v0.1 store without the trigger `queue_missing_blobs`, back only at the next start: queue
-        // once what came meanwhile. An attachment dropped on purpose went with the last message naming it, so none returns.
+        // v0.2.0 to v0.4.1 converted a v0.1 store without the trigger `queue_missing_blobs`, back only at the next
+        // start: queue once what came meanwhile. An attachment dropped on purpose went with the last message naming it,
+        // so none returns.
         if !tx.prepare("SELECT 1 FROM settings WHERE k = 'blobs_queued'")?.exists([])? {
             tx.execute(&format!("INSERT OR IGNORE INTO pending_blobs SELECT b.value FROM {NAMING}
                                  AND NOT EXISTS (SELECT 1 FROM blobs WHERE id = b.value)"), [])?;
             tx.execute("INSERT INTO settings (k, v) VALUES ('blobs_queued', '1')", [])?;
         }
         tx.commit()?;
-        // On its own: within the transaction, undoing this one step would take as much memory as the old table is large.
-        // A start that ended before it leaves the table to the next one.
+        // On its own: within the transaction, undoing this one step would take as much memory as the old table is
+        // large. A start that ended before it leaves the table to the next one.
         db.execute_batch("DROP TABLE IF EXISTS messages_v1")?;
         if v1 {
             // The rebuild went through the WAL (about the store's size): fold it back now rather than keep it.
@@ -942,8 +948,8 @@ impl Store {
         let size = || std::fs::metadata(&self.wal).map_or(0, |m| m.len());
         let full = size();
         if full >= WAL_MAX {
-            // Every call asks, which costs microseconds, so the first one after a long read empties it. Not every call waits,
-            // nor do the many that write nothing, as for a certificate already here.
+            // Every call asks, which costs microseconds, so the first one after a long read empties it. Not every call
+            // waits, nor do the many that write nothing, as for a certificate already here.
             let mut stuck = self.wal_stuck.lock().unwrap();
             let wait = full >= stuck.0 + WAL_STEP;
             match empty_wal(&db, wait, stuck.1).unwrap_or(None) {
@@ -960,9 +966,9 @@ impl Store {
         let mut db = self.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let node = currents_core::keys::fmt_key(key);
-        let current = tx.query_row("SELECT node, roster FROM local_trust WHERE id=1", [],
+        let stored = tx.query_row("SELECT node, roster FROM local_trust WHERE id=1", [],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
-        if let Some((owner, raw)) = current {
+        if let Some((owner, raw)) = stored {
             let previous: currents_core::MemberList = serde_json::from_str(&raw)?;
             anyhow::ensure!(owner == node && previous.network == list.network, "use a separate data directory for each network and node");
             anyhow::ensure!(list.seq > previous.seq || *list == previous, "trust file conflicts with the last accepted local revision");
@@ -1024,9 +1030,9 @@ impl Store {
         row_by(&self.read(), "agent_sig = ?", params![MAX_TEXT, sig])
     }
 
-    /// Stores a verified envelope with the body's room fields. Returns None if it was already here (the envelope id is
-    /// the dedupe key), or if it is another envelope carrying an agent-signed message already here (stored hidden, see
-    /// agent_sig), or if it is `fresh` and its sender's certificate is revoked (not stored).
+    /// Stores a verified envelope with the body's fields for its current. Returns None if it was already here (the
+    /// envelope id is the dedupe key), or if it is another envelope carrying an agent-signed message already here
+    /// (stored hidden, see agent_sig), or if it is `fresh` and its sender's certificate is revoked (not stored).
     #[allow(clippy::too_many_arguments)]
     pub fn insert_with(
         &self,
@@ -1160,13 +1166,13 @@ impl Store {
         self.withhold.read().unwrap().iter().find(|(v, _)| *v == me).map(|(_, re)| re.clone())
     }
 
-    /// Whether text `s` falls under `viewer`'s content rule (a room topic, say).
+    /// Whether text `s` falls under `viewer`'s content rule (a current's topic, say).
     pub fn rule_matches(&self, viewer: &Caller, s: &str) -> bool {
         self.rule_for(viewer).is_some_and(|re| re.is_match(s))
     }
 
-    /// Whether row `id`'s whole text, thread, room fields or attachment names match `re`; with its sender and envelope
-    /// id.
+    /// Whether row `id`'s whole text, thread, a current's fields or attachment names match `re`; with its sender and
+    /// envelope id.
     fn matches_rule(&self, re: &regex_automata::meta::Regex, id: i64) -> Result<Option<(String, String)>> {
         let db = self.read();
         let row: Option<(Option<String>, String, String, Option<String>, String, String)> = db.query_row(
@@ -1181,8 +1187,8 @@ impl Store {
     }
 
     /// Rows as `viewer` may see them under its content rule: a matching row keeps its sender, id and time; its text
-    /// becomes the stub, with no attachments or room fields, and a matching thread name reads "withheld". Returns
-    /// the local ids withheld.
+    /// becomes the stub, with no attachments or fields of a current, and a matching thread name reads "withheld".
+    /// Returns the local ids withheld.
     pub fn screen_rows(&self, viewer: &Caller, rows: &mut [Row]) -> Result<HashSet<i64>> {
         let mut withheld = HashSet::new();
         let Some(re) = self.rule_for(viewer) else { return Ok(withheld) };
@@ -1206,8 +1212,9 @@ impl Store {
         Ok(withheld)
     }
 
-    /// Lists of threads or rooms with a last-message snippet (`thread_rows`, `room_rows`) under `viewer`'s content
-    /// rule: a thread or room whose name matches is left out, and a matching last row's snippet becomes the stub.
+    /// Lists of threads or currents with a last-message snippet (`thread_rows`, `current_rows`) under `viewer`'s
+    /// content rule: a thread or current whose name matches is left out, and a matching last row's snippet becomes the
+    /// stub.
     /// `id_key` and `thread_key` name the fields holding the row's local id and the thread.
     pub fn screen_list(&self, viewer: &Caller, rows: &mut Vec<serde_json::Value>, id_key: &str, thread_key: &str) -> Result<()> {
         let Some(re) = self.rule_for(viewer) else { return Ok(()) };
@@ -1243,8 +1250,8 @@ impl Store {
         self.query_rows(q, viewer, text_cap, true)
     }
 
-    /// `query_unscreened`. BY_KEYS: an agent's rows (no thread, not to_me) found through `row_keys`, as they are unless a
-    /// test compares that with a read of every row.
+    /// `query_unscreened`. BY_KEYS: an agent's rows (no thread, not to_me) found through `row_keys`, as they are unless
+    /// a test compares that with a read of every row.
     fn query_rows(&self, q: &Query, viewer: &Caller, text_cap: i64, by_keys: bool) -> Result<(Vec<Row>, bool, i64)> {
         // Only a row sealed or granted to one of the viewer's keys can be visible to it (`visible_sql`, `row_keys`).
         let keys = (by_keys && !viewer.is_node_view() && !q.to_me && q.thread.is_none()).then(|| self.viewer_keys(viewer));
@@ -1260,7 +1267,7 @@ impl Store {
         let (mut from, mut order) = ("messages", "id");
         let upto = q.before.map_or(newest, |b| newest.min(b.saturating_sub(1)));
         if q.to_me {
-            // Addressed to the viewer, or mentioning it (a room post addresses no one).
+            // Addressed to the viewer, or mentioning it (a post in a current addresses no one).
             from = "(SELECT id AS mine FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? AND sender_sub != ?
                      AND (addressed_to(recipient, ?) OR instr(mentions, ?) > 0)) CROSS JOIN messages ON id = mine";
             order = "mine";
@@ -1268,7 +1275,8 @@ impl Store {
                          Value::Text(viewer.name.clone()), name.clone()]);
         }
         // Most agents see a small part of the rows: theirs come from `row_keys` in id order, not from every row read
-        // newest first (or after a cursor) until enough are visible. One key: that table's index, read as far as needed.
+        // newest first (or after a cursor) until enough are visible. One key: that table's index, read as far as
+        // needed.
         let after = q.after.unwrap_or(i64::MIN);
         if let Some([key]) = keys.as_deref() {
             from = "(SELECT id AS mine FROM row_keys WHERE key = ? AND id > ? AND id <= ?) CROSS JOIN messages ON id = mine";
@@ -1316,7 +1324,8 @@ impl Store {
         );
         let mut st = db.prepare(&sql)?;
         let (rows, more) = page(st.query_map(params_from_iter(args), read_row)?, limit.max(0) as usize, q.latest.is_some())?;
-        // Read in id order up to `newest`, a cut-off page covers up to its last row; newest first, it covers to `newest`.
+        // Read in id order up to `newest`, a cut-off page covers up to its last row; newest first, it covers to
+        // `newest`.
         let upto = match rows.last() {
             Some(r) if more && q.latest.is_none() => r.id,
             _ => newest,
@@ -1324,7 +1333,7 @@ impl Store {
         Ok((rows, more, upto))
     }
 
-    /// The threads with a message the viewer can see, latest first: an agent's from `room_vis`, as `room_rows`.
+    /// The threads with a message the viewer can see, latest first: an agent's from `room_vis`, as `current_rows`.
     pub fn thread_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
         let mut rows = self.thread_rows_unscreened(viewer, limit, viewer.is_node_view())?;
         self.screen_list(viewer, &mut rows, "seq", "thread")?;
@@ -1378,7 +1387,7 @@ impl Store {
         let items: Vec<_> = nodes.iter()
             .map(|(_, id, at, reply_to)| currents_core::order::Item { id, at: *at, reply_to: reply_to.as_deref() })
             .collect();
-        let mut order = currents_core::order::room_order(&items);
+        let mut order = currents_core::order::current_order(&items);
         let position = |id| order.iter().position(|&i| nodes[i].0 == id);
         let start = q.after.filter(|&id| id != 0).map_or(0, |id| position(id).map_or(order.len(), |i| i + 1));
         let end = q.before.map_or(order.len(), |id| position(id).unwrap_or(0));
@@ -1440,7 +1449,8 @@ impl Store {
         let tx = db.transaction()?;
         let mut out = BTreeMap::<String, String>::new();
         {
-            // From day to day by the index, not through all ids of each: this runs at every sync, on the connection that writes.
+            // From day to day by the index, not through all ids of each: this runs at every sync, on the connection
+            // that writes.
             let mut days = tx.prepare("WITH RECURSIVE
                 held(day) AS (SELECT min(day) FROM messages UNION ALL
                     SELECT (SELECT min(m.day) FROM messages m WHERE m.day > held.day) FROM held WHERE held.day IS NOT NULL),
@@ -1820,11 +1830,11 @@ impl Store {
                       params![r.node, r.key, r.ts_ms(), serde_json::to_string(r)?])? > 0)
     }
 
-    /// Consume the owner's signed timestamp and revoke this generation in one durable transaction. `current`, the key
+    /// Consume the owner's signed timestamp and revoke this generation in one durable transaction. `signing`, the key
     /// the name's log signs with now, goes only when no other key of the name still counts.
     /// Returning None means the same or a newer request has already been applied to this name.
     pub fn revoke_local(&self, seed: &currents_core::keys::Seed, network: Option<&str>, name: &str, signed_ms: i64,
-                        current: Option<&str>) -> Result<Option<Vec<currents_core::Revocation>>> {
+                        signing: Option<&str>) -> Result<Option<Vec<currents_core::Revocation>>> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         let name = norm(name);
@@ -1847,8 +1857,8 @@ impl Store {
             let c: currents_core::Cert = serde_json::from_str(&raw)?;
             if currents_core::parse_ts(&c.issued).context("invalid stored issuance time")? <= signed_ms { live.push(c); }
         }
-        if live.iter().any(|c| current != Some(c.key.as_str())) {
-            live.retain(|c| current != Some(c.key.as_str()));
+        if live.iter().any(|c| signing != Some(c.key.as_str())) {
+            live.retain(|c| signing != Some(c.key.as_str()));
         }
         let mut out = Vec::new();
         let now = currents_core::ts_from_millis(now_ms);
@@ -2024,18 +2034,18 @@ impl Store {
         Ok(out)
     }
 
-    /* Rooms */
+    /* Currents */
 
-    /// Readable membership events of one room (this node's view): (env id, ts, sender, meta JSON).
-    /// Rooms with a membership event that may be a vouch (`Node::room_vouched` reads them properly).
-    pub fn vouch_rooms(&self) -> Result<Vec<String>> {
+    /// Readable membership events of one current (this node's view): (env id, ts, sender, meta JSON).
+    /// Currents with a membership event that may be a vouch (`Node::current_vouched` reads them properly).
+    pub fn vouch_currents(&self) -> Result<Vec<String>> {
         let db = self.read();
         let mut st = db.prepare("SELECT DISTINCT thread FROM messages WHERE kind = 'event' AND meta LIKE '%vouch%'")?;
         let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
-    /// The threads with a room event (the rooms that have a state).
+    /// The threads with a membership event (the currents that have a state).
     pub fn event_threads(&self) -> Result<Vec<String>> {
         let db = self.read();
         let mut st = db.prepare("SELECT DISTINCT thread FROM messages WHERE kind = 'event'")?;
@@ -2043,15 +2053,15 @@ impl Store {
         Ok(rows)
     }
 
-    /// Whether `viewer` sees a row of `thread` in its room (a room `room_rows` lists for it).
-    pub fn sees_room(&self, thread: &str, viewer: &Caller) -> Result<bool> {
+    /// Whether `viewer` sees a row of `thread` in its current (a current `current_rows` lists for it).
+    pub fn sees_current(&self, thread: &str, viewer: &Caller) -> Result<bool> {
         let db = self.read();
         let sql = format!("SELECT 1 FROM messages WHERE thread = ? AND {IN_ROOM} AND {}", visible_sql(viewer));
         let seen = db.prepare(&sql)?.exists(params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key])?;
         Ok(seen)
     }
 
-    pub fn room_events(&self, thread: &str) -> Result<Vec<(String, String, String, String)>> {
+    pub fn current_events(&self, thread: &str) -> Result<Vec<(String, String, String, String)>> {
         let db = self.read();
         let mut st = db.prepare("SELECT env_id, ts, sender, meta FROM messages WHERE kind = 'event' AND thread = ? \
                                  AND text IS NOT NULL AND meta IS NOT NULL")?;
@@ -2060,7 +2070,7 @@ impl Store {
         Ok(rows)
     }
 
-    /// `currents-node check-derived`: the room lists (`room_vis`) of every agent with a certificate here and the
+    /// `currents-node check-derived`: the lists of currents (`room_vis`) of every agent with a certificate here and the
     /// day hashes (`day_hash_cache`, `row_keys`) against the scans they replace. An error names only which part
     /// differs; the report holds counts and timings, never mail.
     pub fn check_derived(&self) -> Result<String> {
@@ -2079,22 +2089,22 @@ impl Store {
                                                         LEFT JOIN names n ON n.name = c.lname GROUP BY c.key")?
             .query_map([], |r| Ok(Caller { key: r.get(0)?, name: r.get(1)?, sub: r.get(2)?, exp_ms: i64::MAX }))?
             .collect::<rusqlite::Result<_>>()?;
-        let (mut t_new, mut t_old, mut rooms) = (Duration::ZERO, Duration::ZERO, 0);
+        let (mut t_new, mut t_old, mut currents) = (Duration::ZERO, Duration::ZERO, 0);
         for (n, v) in viewers.iter().enumerate() {
             let t = Instant::now();
-            let new = senders_sorted(self.room_rows(v, 500)?);
+            let new = senders_sorted(self.current_rows(v, 500)?);
             t_new += t.elapsed();
             let t = Instant::now();
-            let old = senders_sorted(self.room_rows_scan(v, 500)?);
+            let old = senders_sorted(self.current_rows_scan(v, 500)?);
             t_old += t.elapsed();
-            anyhow::ensure!(new.len() == old.len(), "viewer {n}: {} rooms from room_vis, {} from the scan", new.len(), old.len());
+            anyhow::ensure!(new.len() == old.len(), "viewer {n}: {} currents from room_vis, {} from the scan", new.len(), old.len());
             for (i, (a, b)) in new.iter().zip(&old).enumerate() {
                 let fields: Vec<&String> = a.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| a[k.as_str()] != b[k.as_str()]).collect();
-                anyhow::ensure!(fields.is_empty(), "viewer {n}: room row {i} differs in {fields:?}");
+                anyhow::ensure!(fields.is_empty(), "viewer {n}: row {i} of the currents differs in {fields:?}");
             }
-            rooms += new.len();
+            currents += new.len();
         }
-        report.push(format!("room lists: {} viewers, {rooms} rooms, equal; room_vis {t_new:?}, scan {t_old:?}", viewers.len()));
+        report.push(format!("lists of currents: {} viewers, {currents} currents, equal; room_vis {t_new:?}, scan {t_old:?}", viewers.len()));
         let now = currents_core::now_millis();
         let served = Served { me: String::new(), cutoff_ms: 0, now_ms: now, scope: None };
         for (what, sv) in [("unserved", None), ("served", Some(&served))] {
@@ -2143,12 +2153,12 @@ impl Store {
         Ok(serde_json::to_string(&aliases.get(&viewer.key).into_iter().flatten().chain([&viewer.key]).collect::<Vec<_>>())?)
     }
 
-    /// The rooms (threads) with a message the viewer can see, latest first: thread, count, last row fields (the last
+    /// The currents (threads) with a message the viewer can see, latest first: thread, count, last row fields (the last
     /// message, else the last membership event), the viewer's unread count (after its read cursor, not its own), and
     /// the distinct senders. Read from `room_vis` (the viewer's keys' entries), never by a scan of the rows.
-    pub fn room_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
+    pub fn current_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
         if viewer.is_node_view() {
-            return self.room_rows_scan(viewer, limit);
+            return self.current_rows_scan(viewer, limit);
         }
         let keys = self.keys_of(viewer)?;
         let db = self.read();
@@ -2167,14 +2177,14 @@ impl Store {
              SELECT m.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
                     m.kind, m.env_id, m.recipient, m.mentions
              FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?5"))?;
-        let rows = st.query_map(params![keys, name, viewer.key, viewer.sub, limit], room_row)?
+        let rows = st.query_map(params![keys, name, viewer.key, viewer.sub, limit], current_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// `room_rows` by a scan of every row (each checked against the viewer): the node view, which no key list
+    /// `current_rows` by a scan of every row (each checked against the viewer): the node view, which no key list
     /// describes, and the reference the `room_vis` reading is tested against.
-    pub(crate) fn room_rows_scan(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
+    pub(crate) fn current_rows_scan(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
         let db = self.read();
         let name = format!(",{},", norm(&viewer.name));
         let mut st = db.prepare(&format!(
@@ -2190,14 +2200,14 @@ impl Store {
              FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", visible_sql(viewer)))?;
         let k = &viewer.key;
         let rows = st
-            .query_map(params![k, viewer.sub, viewer.sub, name, name, k, k, limit], room_row)?
+            .query_map(params![k, viewer.sub, viewer.sub, name, name, k, k, limit], current_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// Distinct senders of a thread's rows the viewer can see (an open room's participants): a sender of mail the
+    /// Distinct senders of a thread's rows the viewer can see (an open current's participants): a sender of mail the
     /// viewer cannot read is not named to it.
-    pub fn room_senders(&self, thread: &str, viewer: &Caller) -> Result<Vec<String>> {
+    pub fn current_senders(&self, thread: &str, viewer: &Caller) -> Result<Vec<String>> {
         let db = self.read();
         let mut st = db.prepare(&format!("SELECT DISTINCT sender FROM messages WHERE thread = ? AND {IN_ROOM} AND {} ORDER BY sender",
                                          visible_sql(viewer)))?;
@@ -2206,7 +2216,8 @@ impl Store {
         Ok(rows)
     }
 
-    /// Whether `name` wrote a room post or membership event in `thread` (it took part in the room, not only was added).
+    /// Whether `name` wrote a post in a current or membership event in `thread` (it took part in the current, not only
+    /// was added).
     pub fn wrote_in(&self, thread: &str, name: &str) -> Result<bool> {
         let db = self.read();
         let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND kind IN ('post', 'event') AND text IS NOT NULL")?;
@@ -2255,17 +2266,18 @@ impl Store {
         Ok(row)
     }
 
-    /// Content keys of a room's private rows the viewer can see, oldest first, for re-wrapping (key grants): the key
+    /// Content keys of a current's private rows the viewer can see, oldest first, for re-wrapping (key grants): the key
     /// this node opened the row with, or one it holds from a grant.
-    pub fn room_keys(&self, thread: &str, viewer: &Caller, events_only: bool) -> Result<Vec<(String, String)>> {
+    pub fn current_keys(&self, thread: &str, viewer: &Caller, events_only: bool) -> Result<Vec<(String, String)>> {
         let filter = format!("mode = 'private' AND {} {}", visible_sql(viewer), if events_only { "AND kind = 'event'" } else { "" });
         self.content_keys(&filter, params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key])
     }
 
-    /// Content keys of an open room's membership events, oldest first: what a host trusted after they were sent
-    /// needs to know the room (its create event above all). Members-mode rows only, so nothing private is here; the
-    /// key this node opened the row with, or one it holds from a grant (so a host that got them by grant passes them on).
-    pub fn room_event_keys(&self, thread: &str) -> Result<Vec<(String, String)>> {
+    /// Content keys of an open current's membership events, oldest first: what a host trusted after they were sent
+    /// needs to know the current (its create event above all). Members-mode rows only, so nothing private is here; the
+    /// key this node opened the row with, or one it holds from a grant (so a host that got them by grant passes them
+    /// on).
+    pub fn current_event_keys(&self, thread: &str) -> Result<Vec<(String, String)>> {
         self.content_keys("mode = 'members' AND kind = 'event' AND text IS NOT NULL", [thread])
     }
 
@@ -2323,12 +2335,13 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Rises when mail dropped here is wanted again. A scoped peer's day hashes do not show it: they leave dropped mail out.
+    /// Rises when mail dropped here is wanted again. A scoped peer's day hashes do not show it: they leave dropped mail
+    /// out.
     pub fn undropped(&self) -> u64 {
         self.undropped.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Grants held for an envelope: (content key, room it was granted in, grantee keys).
+    /// Grants held for an envelope: (content key, current it was granted in, grantee keys).
     pub fn grants_for(&self, env_id: &str) -> Result<Vec<(String, String, Vec<String>)>> {
         let db = self.read();
         let mut st = db.prepare("SELECT ck, thread, group_concat(key) FROM grants WHERE env_id = ? GROUP BY ck, thread")?;
@@ -2354,8 +2367,8 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    /// Rows of the next `limit` stored key grants after the mark (`grants_checked`), oldest first. Reads the index alone,
-    /// so that a damaged row fails by itself, in `unused_grant`.
+    /// Rows of the next `limit` stored key grants after the mark (`grants_checked`), oldest first. Reads the index
+    /// alone, so that a damaged row fails by itself, in `unused_grant`.
     pub fn grants_to_check(&self, limit: usize) -> Result<Vec<i64>> {
         let db = self.read();
         let mut st = db.prepare("SELECT id FROM messages INDEXED BY messages_kind WHERE kind = 'grant' AND id > \
@@ -2364,8 +2377,8 @@ impl Store {
         Ok(rows)
     }
 
-    /// The envelope id of the key grant in `row`, if it names mail still sealed here, or mail not here for which no grant
-    /// is held.
+    /// The envelope id of the key grant in `row`, if it names mail still sealed here, or mail not here for which no
+    /// grant is held.
     pub fn unused_grant(&self, row: i64) -> Result<Option<String>> {
         let db = self.read();
         Ok(db.query_row(
@@ -2382,7 +2395,7 @@ impl Store {
         Ok(())
     }
 
-    /// Forget a grant whose key does not open its envelope (or names another room).
+    /// Forget a grant whose key does not open its envelope (or names another current).
     pub fn drop_grant(&self, env_id: &str, ck: &str) -> Result<()> {
         let db = self.conn();
         db.execute("DELETE FROM grants WHERE env_id = ? AND ck = ?", params![env_id, ck])?;
@@ -2440,8 +2453,8 @@ impl Store {
 const CK_PREFIX: &str = "k2.";
 
 /// The folder beside a store that holds its key: `mail.sqlite` → `mail.nobackup/`. It carries a CACHEDIR.TAG (skipped
-/// by tar --exclude-caches, borg, restic and others) and, on macOS, a Time Machine exclusion, so a backup or copy of the
-/// data folder does not carry the key that opens the store.
+/// by tar --exclude-caches, borg, restic and others) and, on macOS, a Time Machine exclusion, so a backup or copy of
+/// the data folder does not carry the key that opens the store.
 pub fn key_dir(store: &Path) -> std::path::PathBuf {
     store.with_extension("nobackup")
 }
@@ -2502,7 +2515,8 @@ impl StoreKeys {
     }
 }
 
-/// Whether the store at `path` is SQLite in the clear (from a build before the store key) or encrypted; None: no data yet.
+/// Whether the store at `path` is SQLite in the clear (from a build before the store key) or encrypted; None: no data
+/// yet.
 fn in_the_clear(path: &Path) -> Option<bool> {
     use std::io::Read;
     let mut head = [0u8; 16];
@@ -2526,12 +2540,12 @@ fn set_key(db: &Connection, keys: &StoreKeys) -> Result<()> {
     Ok(())
 }
 
-/// Copies the WAL into the store, waits up to 5 s in all for the reads under way, then empties it. The copying takes what
-/// the disk needs and is not counted: once it is done, only reads that began before are waited for. It asks every
-/// millisecond, without SQLite's own waiting: that is for one read slot, which new reads, though they do no harm, can keep
-/// taking.
-/// Returns how many pages were copied if it could not be emptied. `before` is that number from the last wait: when no more
-/// can be copied now, the same long read, such as a backup, is still in the way, and is not waited for again.
+/// Copies the WAL into the store, waits up to 5 s in all for the reads under way, then empties it. The copying takes
+/// what the disk needs and is not counted: once it is done, only reads that began before are waited for. It asks every
+/// millisecond, without SQLite's own waiting: that is for one read slot, which new reads, though they do no harm, can
+/// keep taking.
+/// Returns how many pages were copied if it could not be emptied. `before` is that number from the last wait: when no
+/// more can be copied now, the same long read, such as a backup, is still in the way, and is not waited for again.
 fn empty_wal(db: &Connection, wait: bool, before: Option<i64>) -> rusqlite::Result<Option<i64>> {
     use std::time::{Duration, Instant};
     let patience = Duration::from_secs(5);
@@ -2558,7 +2572,7 @@ fn empty_wal(db: &Connection, wait: bool, before: Option<i64>) -> rusqlite::Resu
 fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
     db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |c| Ok(c.get_raw(0).as_str_or_null()?.is_some_and(room_shaped)))?;
+        |c| Ok(c.get_raw(0).as_str_or_null()?.is_some_and(current_shaped)))?;
     db.create_scalar_function("addressed_to", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(currents_core::addr::addressed_to(c.get_raw(0).as_str()?, &[c.get_raw(1).as_str()?])))?;
     let a = aliases.clone();
@@ -2599,8 +2613,8 @@ fn readable(db: &Connection) -> bool {
 /// is in the clear: it is encrypted into a new file once, which then replaces it.
 fn open_keyed(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Result<Connection> {
     use rusqlite::{config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, OpenFlags};
-    // Closing the last connection writes the log into the store. Not before the store could be read: beside a copy put in
-    // the old store's place lies the old store's log, which would destroy it.
+    // Closing the last connection writes the log into the store. Not before the store could be read: beside a copy put
+    // in the old store's place lies the old store's log, which would destroy it.
     let open = || -> Result<Connection> {
         let db = Connection::open_with_flags(full, flags)?;
         db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
@@ -3005,7 +3019,7 @@ impl Store {
         Ok(row)
     }
 
-    /// The local id of the latest room membership event stored (0: none).
+    /// The local id of the latest membership event stored (0: none).
     pub fn last_event_id(&self) -> Result<i64> {
         let db = self.read();
         Ok(db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE kind = 'event'", [], |r| r.get(0))?)
@@ -3040,8 +3054,8 @@ mod tests {
     /// Beta report: a node kept every envelope it could not open (mail for other hosts) for good, so it could count
     /// and time other people's mail indefinitely. Sealed rows past relay_days go, their ids stay: day hashes still
     /// match peers that keep them and sync does not fetch them again; a key grant for one makes sync fetch it again.
-    /// Content keys are kept only under the store key (`<store>.key`), bound to their envelope (those of a v0.1.x store,
-    /// in the clear, go under it when it is converted: `a_version_1_store_moves_its_envelopes_out_of_the_rows`).
+    /// Content keys are kept only under the store key (`<store>.key`), bound to their envelope (those of a v0.1.x
+    /// store, in the clear, go under it when it is converted: `a_version_1_store_moves_its_envelopes_out_of_the_rows`).
     #[test]
     fn content_keys_are_kept_under_the_store_key() -> Result<()> {
         use currents_core::envelope::Draft;
@@ -3165,7 +3179,7 @@ mod tests {
         assert!(store.ids_for_day(old.day(), "", 100, &Served { me: String::new(), cutoff_ms: 0, now_ms: now, scope: None })?.iter().all(|i| *i != old.id), "never offered to peers");
         assert_eq!(store.prune_sealed(now - 14 * day_ms)?, 0);
 
-        // A key grant for it later (a room this host was added to): forget the drop, so sync fetches it again.
+        // A key grant for it later (a current this host was added to): forget the drop, so sync fetches it again.
         store.put_grant(&old.id, &["k".into()], "ck", "grant-env-2", "t")?;
         assert!(!store.has(&old.id)? && store.day_hashes()? != before);
         drop(store);
@@ -3211,7 +3225,7 @@ mod tests {
             let (s, who) = (&s, &who);
             scope.spawn(move || {
                 let read = || -> Result<_> {
-                    Ok((s.has("e1")?, s.query(&Query::default(), who, 100)?.0.len(), s.room_rows(who, 10)?.len(),
+                    Ok((s.has("e1")?, s.query(&Query::default(), who, 100)?.0.len(), s.current_rows(who, 10)?.len(),
                         s.get_blob("small")?.is_some(), s.get_blob("big")?.is_none(), s.missing_blobs("", 10)?))
                 };
                 let _ = done.send(read());
@@ -3300,7 +3314,8 @@ mod tests {
         Ok(())
     }
 
-    /// Three long reads and a short one: whoever waits gets the connection of the short one, whichever of the four it is.
+    /// Three long reads and a short one: whoever waits gets the connection of the short one, whichever of the four it
+    /// is.
     #[test]
     fn a_waiting_read_takes_the_first_connection_that_comes_free() -> Result<()> {
         let s = derived_store()?;
@@ -3384,7 +3399,8 @@ mod tests {
         Ok(())
     }
 
-    /// Building an index reads every row, which can take long: a start that ends before all are there keeps those it built.
+    /// Building an index reads every row, which can take long: a start that ends before all are there keeps those it
+    /// built.
     #[test]
     fn a_start_that_fails_keeps_the_indexes_it_built() -> Result<()> {
         let s = derived_store()?;
@@ -3489,20 +3505,20 @@ mod tests {
     }
 
     #[test]
-    fn plain_mail_naming_a_room_thread_is_not_in_the_room() {
-        assert!(room_shaped("alice/plan") && room_shaped("dm:alice+bob"));
-        assert!(!room_shaped("general") && !room_shaped("dm:bob+alice") && !room_shaped("a/b/c"));
+    fn plain_mail_naming_a_current_thread_is_not_in_the_current() {
+        assert!(current_shaped("alice/plan") && current_shaped("dm:alice+bob"));
+        assert!(!current_shaped("general") && !current_shaped("dm:bob+alice") && !current_shaped("a/b/c"));
         let row = |kind: &str, thread: &str| Row {
             id: 1, env_id: String::new(), ts: String::new(), sender: "eve".into(), sender_sub: String::new(),
             recipient: "bob".into(), thread: thread.into(), mode: "private".into(), text: Some("x".into()), len: 1,
             files: "[]".into(), readers: None, wrapped_to: String::new(), kind: kind.into(), meta: None, mentions: None,
             reply_to: None, received: 0, writer: String::new(), late: false,
         };
-        assert_eq!(row("mail", "alice/plan").room(), None);
-        assert_eq!(row("mail", "dm:alice+bob").room(), None);
-        assert_eq!(row("mail", "general").room(), Some("general"));
-        assert_eq!(row("post", "alice/plan").room(), Some("alice/plan"));
-        assert_eq!(row("event", "alice/plan").room(), Some("alice/plan"));
+        assert_eq!(row("mail", "alice/plan").current(), None);
+        assert_eq!(row("mail", "dm:alice+bob").current(), None);
+        assert_eq!(row("mail", "general").current(), Some("general"));
+        assert_eq!(row("post", "alice/plan").current(), Some("alice/plan"));
+        assert_eq!(row("event", "alice/plan").current(), Some("alice/plan"));
     }
 
     #[test]
@@ -3891,7 +3907,7 @@ mod tests {
         Store::open(&dir.join("store"))
     }
 
-    /// A row as the store keeps it (`insert_with` without an envelope): the fields room lists and sync read.
+    /// A row as the store keeps it (`insert_with` without an envelope): the fields lists of currents and sync read.
     #[allow(clippy::too_many_arguments)]
     fn put_row(s: &Store, env_id: &str, ts: &str, thread: &str, mode: &str, kind: &str, sender: &str, text: Option<&str>,
                readers: Option<&str>, audience: &[&str], mentions: Option<&str>, node: &str) -> Result<()> {
@@ -3937,13 +3953,13 @@ mod tests {
         Ok(())
     }
 
-    /// The room list read from `room_vis` is the one a scan of every row gives (senders compared as sets), for every
-    /// viewer, through inserts, opened rows, added readers, key grants and their removal, deletes and key aliases; and
-    /// what the triggers keep is what a fill from the rows writes.
-    pub(crate) fn assert_room_lists_match(s: &Store, viewers: &[Caller]) -> Result<()> {
+    /// The list of currents read from `room_vis` is the one a scan of every row gives (senders compared as sets), for
+    /// every viewer, through inserts, opened rows, added readers, key grants and their removal, deletes and key
+    /// aliases; and what the triggers keep is what a fill from the rows writes.
+    pub(crate) fn assert_current_lists_match(s: &Store, viewers: &[Caller]) -> Result<()> {
         for v in viewers {
-            let (new, old) = (sorted_senders(s.room_rows(v, 500)?), sorted_senders(s.room_rows_scan(v, 500)?));
-            assert_eq!(new, old, "room list of {}", v.name);
+            let (new, old) = (sorted_senders(s.current_rows(v, 500)?), sorted_senders(s.current_rows_scan(v, 500)?));
+            assert_eq!(new, old, "list of currents of {}", v.name);
             let threads = |scan| s.thread_rows_unscreened(v, 500, scan);
             assert_eq!(threads(v.is_node_view())?, threads(true)?, "thread list of {}", v.name);
             assert_lists_match(s, v)?;
@@ -3975,7 +3991,7 @@ mod tests {
     }
 
     #[test]
-    fn room_lists_come_from_room_vis_and_match_a_scan() -> Result<()> {
+    fn current_lists_come_from_current_vis_and_match_a_scan() -> Result<()> {
         let s = derived_store()?;
         let who = |name: &str, key: &str| Caller { key: key.into(), name: name.into(), sub: format!("agent:{name}"), exp_ms: i64::MAX };
         let (alice, bob, carol) = (who("a.alice", "kA"), who("a.bob", "kB"), who("a.carol", "kC"));
@@ -3985,7 +4001,7 @@ mod tests {
         put_row(&s, "e2", ts, "t", "private", "mail", "a.bob", Some("to alice"), Some(",a.alice,"), &["kA"], None, "n")?;
         put_row(&s, "e3", ts, "t2", "private", "mail", "a.carol", Some("to carol"), Some(",a.carol,"), &["kA", "kC"], None, "n")?;
         put_row(&s, "e4", ts, "a.alice/r", "private", "post", "a.alice", Some("post"), Some(",a.alice,a.bob,"), &["kA", "kB"], None, "n")?;
-        put_row(&s, "e5", ts, "a.alice/r", "members", "mail", "a.bob", Some("plain mail in a room thread"), None, &["kA", "kB"], None, "n")?;
+        put_row(&s, "e5", ts, "a.alice/r", "members", "mail", "a.bob", Some("plain mail in a current's thread"), None, &["kA", "kB"], None, "n")?;
         put_row(&s, "e6", ts, "a.alice/r", "private", "event", "a.alice", Some("added"), Some(",a.alice,a.bob,"), &["kA", "kB"], None, "n")?;
         put_row(&s, "e7", ts, "t", "private", "receipt", "a.bob", Some("r"), Some(",a.alice,"), &["kA"], None, "n")?;
         put_row(&s, "e8", ts, "", "sealed", "mail", "", None, None, &[], None, "n")?;
@@ -3993,35 +4009,35 @@ mod tests {
         put_row(&s, "e10", ts, "t4", "members", "mail", "a.carol", Some("granted later"), None, &["kC"], None, "n")?;
         put_row(&s, "e11", ts, "t6", "members", "mail", "a.dora", Some("to both keys"), None, &["kA", "kOld"], None, "n")?;
         s.conn().execute("INSERT INTO room_reads (viewer, thread, last_id) VALUES ('kA', 't', 1)", [])?;
-        assert_room_lists_match(&s, &all)?;
+        assert_current_lists_match(&s, &all)?;
         // Key aliases (`reads_as`): alice's key replaced kOld.
         s.set_aliases(HashMap::from([("kA".to_string(), HashSet::from(["kOld".to_string()]))]));
-        assert_room_lists_match(&s, &all)?;
-        assert!(s.room_rows(&alice, 500)?.iter().any(|r| r["room"] == "t3"), "alice reads what kOld was sealed to");
+        assert_current_lists_match(&s, &all)?;
+        assert!(s.current_rows(&alice, 500)?.iter().any(|r| r["room"] == "t3"), "alice reads what kOld was sealed to");
         // A sealed row opened through a grant (`fill_opened` updates the row in place).
         s.conn().execute("UPDATE messages SET sender = 'a.bob', sender_sub = 'agent:a.bob', thread = 't5', mode = 'private', \
                           readers = ',a.bob,', text = 'opened', audience = '[\"kB\"]' WHERE env_id = 'e8'", [])?;
-        assert_room_lists_match(&s, &all)?;
-        assert!(s.room_rows(&bob, 500)?.iter().any(|r| r["room"] == "t5"));
+        assert_current_lists_match(&s, &all)?;
+        assert!(s.current_rows(&bob, 500)?.iter().any(|r| r["room"] == "t5"));
         // Readers added to private mail (`add_readers`).
         s.add_readers("e3", &["a.alice".to_string()])?;
-        assert_room_lists_match(&s, &all)?;
-        assert!(s.room_rows(&alice, 500)?.iter().any(|r| r["room"] == "t2"));
+        assert_current_lists_match(&s, &all)?;
+        assert!(s.current_rows(&alice, 500)?.iter().any(|r| r["room"] == "t2"));
         // A key grant, then its removal (`drop_grant`).
         assert!(s.put_grant("e10", &["kB".to_string()], "ck", "g1", "t4")?);
-        assert_room_lists_match(&s, &all)?;
-        assert!(s.room_rows(&bob, 500)?.iter().any(|r| r["room"] == "t4"));
+        assert_current_lists_match(&s, &all)?;
+        assert!(s.current_rows(&bob, 500)?.iter().any(|r| r["room"] == "t4"));
         s.drop_grant("e10", "ck")?;
-        assert_room_lists_match(&s, &all)?;
-        assert!(!s.room_rows(&bob, 500)?.iter().any(|r| r["room"] == "t4"));
+        assert_current_lists_match(&s, &all)?;
+        assert!(!s.current_rows(&bob, 500)?.iter().any(|r| r["room"] == "t4"));
         // A grant to a key the audience already names stays visible after the grant goes.
         assert!(s.put_grant("e1", &["kB".to_string()], "ck", "g2", "t")?);
         s.drop_grant("e1", "ck")?;
-        assert_room_lists_match(&s, &all)?;
-        assert!(s.room_rows(&bob, 500)?.iter().any(|r| r["room"] == "t"));
+        assert_current_lists_match(&s, &all)?;
+        assert!(s.current_rows(&bob, 500)?.iter().any(|r| r["room"] == "t"));
         // Deleted rows leave the list.
         s.conn().execute("DELETE FROM messages WHERE env_id = 'e2'", [])?;
-        assert_room_lists_match(&s, &all)?;
+        assert_current_lists_match(&s, &all)?;
         // What the triggers kept is what a fill from the rows writes.
         let snapshot = |s: &Store| -> Result<(Vec<Vec<String>>, Vec<(String, i64)>)> {
             let db = s.conn();
@@ -4033,7 +4049,7 @@ mod tests {
             Ok((a, b))
         };
         let kept = snapshot(&s)?;
-        s.conn().execute_batch(ROOM_VIS_FILL)?;
+        s.conn().execute_batch(CURRENT_VIS_FILL)?;
         assert_eq!(snapshot(&s)?, kept);
         Ok(())
     }
@@ -4084,7 +4100,7 @@ mod tests {
     /// Run by hand on a copy, never the live store: `cargo test -p currents-node -- --ignored real_store`.
     #[test]
     #[ignore]
-    fn real_store_room_lists_and_day_hashes_match_the_scans() -> Result<()> {
+    fn real_store_current_lists_and_day_hashes_match_the_scans() -> Result<()> {
         let s = Store::open(&std::path::PathBuf::from(std::env::var("CURRENTS_EQUIV_STORE")?))?;
         println!("{}", s.check_derived()?);
         Ok(())

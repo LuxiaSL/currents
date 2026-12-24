@@ -64,7 +64,7 @@ async fn main() -> Result<()> {
             return store::backup(&cfg.data_dir.join("mail.sqlite"), Path::new(&args[2]));
         }
         Some("check-derived") if args.len() == 2 => {
-            // The store's derived tables (room lists, day hashes) against the scans they replace. It locks the
+            // The store's derived tables (lists of currents, day hashes) against the scans they replace. It locks the
             // store: run it on a copy (or with the node stopped).
             let cfg = config::Config::load(Path::new(&args[1]))?;
             store::Store::open(&cfg.data_dir.join("mail.sqlite"))?.check_derived()?
@@ -98,14 +98,14 @@ fn revoke(path: &Path, name: &str) -> Result<()> {
     anyhow::ensure!(head.starts_with("HTTP/1.1 200"), "node refused: {}", json.trim());
     let v: serde_json::Value = serde_json::from_str(json.trim()).context("node answer is not JSON")?;
     let revoked = v["revoked"].as_array().cloned().unwrap_or_default();
-    let current = v["current"].as_str();
-    if revoked.is_empty() && current.is_none() {
+    let goes_on = v["current"].as_str();
+    if revoked.is_empty() && goes_on.is_none() {
         println!("this node has no live certificate for {name}");
     }
     for r in revoked {
         println!("revoked {} {}", r["name"].as_str().unwrap_or(""), r["key"].as_str().unwrap_or(""));
     }
-    if let Some(key) = current {
+    if let Some(key) = goes_on {
         println!("{name} goes on with {key}; to revoke that key too, run this again");
     }
     Ok(())

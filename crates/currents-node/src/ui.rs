@@ -1,8 +1,8 @@
-//! The room view at /ui. The page itself is public (it holds no data). An agent mints a view key with its own agent
-//! token (`currents.py ui`); a view reads what that agent may read and moves its read cursors, for at most 12 hours.
-//! A posting key (`currents.py ui --post`) also posts, starts rooms and replies as the agent: the node signs with the
-//! agent key lent for that session. A node view key (`currents.py ui --node`, minted with the node's own key) reads
-//! every room this node holds, never posts, and gets message text with secret-shaped strings masked (`mask`).
+//! The view of the currents at /ui. The page itself is public (it holds no data). An agent mints a view key with its
+//! own agent token (`currents.py ui`); a view reads what that agent may read and moves its read cursors, for at most 12
+//! hours. A posting key (`currents.py ui --post`) also posts, starts currents and replies as the agent: the node signs
+//! with the agent key lent for that session. A node view key (`currents.py ui --node`, minted with the node's own key)
+//! reads every current this node holds, never posts, and gets message text with secret-shaped strings masked (`mask`).
 //!
 //! Whatever carries the page's calls sees only ciphertext. The key K stays in the link's fragment; page and node
 //! derive from it an id and one AES-256-GCM key per direction. Each call is `POST /ui/api/x` with
@@ -23,7 +23,7 @@ use currents_core::now_millis;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use crate::api::{blocking, json_resp, messages_json, params, parse_json, AppState};
+use crate::api::{blocking, json_resp, messages_json, named_current, params, parse_json, AppState};
 use crate::node::{ApiError, Caller};
 use crate::store::{Query, MAX_TEXT};
 
@@ -154,11 +154,13 @@ fn data_routes(state: AppState, full: bool) -> Router {
     let r = Router::new()
         .route("/ui/api/ping", get(|| async { json_resp(json!({}), 200) }))
         .route("/ui/api/me", get(me))
-        .route("/ui/api/rooms", get(rooms))
+        .route("/ui/api/currents", get(|s: State<AppState>, v: Viewer| currents(s, v, "currents")))
+        .route("/ui/api/rooms", get(|s: State<AppState>, v: Viewer| currents(s, v, "rooms"))) // the old name
         .route("/ui/api/files/{id}", get(file));
     let r = if full {
         r.route("/ui/api/messages", get(messages).post(post))
-            .route("/ui/api/rooms/new", posted(new_room))
+            .route("/ui/api/currents/new", posted(new_current))
+            .route("/ui/api/rooms/new", posted(new_current)) // the old name
             .route("/ui/api/read", posted(mark_read))
     } else {
         r.route("/ui/api/messages", get(messages))
@@ -236,17 +238,17 @@ async fn me(State(s): State<AppState>, Viewer(who): Viewer, parts: axum::http::E
                          "expires": currents_core::ts_from_millis(who.exp_ms), "post": post, "agents": agents }), 200))
 }
 
-/// POST /ui/api/messages {room, text, reply_to?}: post in a room as the key's agent.
+/// POST /ui/api/messages {current, text, reply_to?}: post in a current as the key's agent.
 async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
-    let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?.to_string();
+    let current = named_current(&v).ok_or_else(|| ApiError::new(400, "current is required"))?.to_string();
     let text = v["text"].as_str().unwrap_or("").to_string();
     if text.trim().is_empty() {
         return Err(ApiError::new(400, "nothing to send"));
     }
     let reply_to = v["reply_to"].as_str().map(String::from);
     let out = blocking(&s.node, move |n| {
-        let p = n.awaiting_kem(|n| n.room_send(&who, &room, json!({ "text": text, "reply_to": reply_to }), None))?;
+        let p = n.awaiting_kem(|n| n.current_send(&who, &current, json!({ "text": text, "reply_to": reply_to }), None))?;
         let mut out = json!({ "message": messages_json(n, &[p.row], &who).pop() });
         if let Some(sealed) = &p.sealed {
             out["sealed"] = sealed.json();
@@ -256,8 +258,9 @@ async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Re
     Ok(json_resp(out, 201))
 }
 
-/// POST /ui/api/rooms/new {name, members: [..], topic?}: a private room NAME of the key's agent with those members.
-async fn new_room(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
+/// POST /ui/api/currents/new {name, members: [..], topic?}: a private current NAME of the key's agent with those
+/// members.
+async fn new_current(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let name = v["name"].as_str().unwrap_or("").to_string();
     let members: Vec<String> = match &v["members"] {
@@ -266,25 +269,25 @@ async fn new_room(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -
         _ => Vec::new(),
     };
     let topic = v["topic"].as_str().unwrap_or("").to_string();
-    let (room, unknown) = blocking(&s.node, move |n| n.new_room(&who, &name, &members, &topic, false)).await?;
-    Ok(json_resp(json!({ "room": room, "unknown": unknown }), 201))
+    let (current, unknown) = blocking(&s.node, move |n| n.new_current(&who, &name, &members, &topic, false)).await?;
+    Ok(json_resp(json!({ "current": current, "room": current, "unknown": unknown }), 201))
 }
 
-/// POST /ui/api/read {room, seq}: the viewer has seen the room up to `seq` (clears its unread count).
+/// POST /ui/api/read {current, seq}: the viewer has seen the current up to `seq` (clears its unread count).
 async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
-    let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?.to_string();
+    let current = named_current(&v).ok_or_else(|| ApiError::new(400, "current is required"))?.to_string();
     let seq = v["seq"].as_i64().filter(|&i| i >= 0).ok_or_else(|| ApiError::new(400, "seq is required"))?;
     if who.is_node_view() {
         return Err(ApiError::new(403, "a node view is read-only"));
     }
-    blocking(&s.node, move |n| Ok(n.store.mark_read(&who, &room, seq)?)).await?;
+    blocking(&s.node, move |n| Ok(n.store.mark_read(&who, &current, seq)?)).await?;
     Ok(json_resp(json!({ "ok": true }), 200))
 }
 
-async fn rooms(State(s): State<AppState>, Viewer(who): Viewer) -> Result<Response, ApiError> {
+async fn currents(State(s): State<AppState>, Viewer(who): Viewer, key: &'static str) -> Result<Response, ApiError> {
     let node_view = who.is_node_view();
-    let mut out = json!({ "rooms": blocking(&s.node, move |n| n.rooms(&who)).await? });
+    let mut out = json!({ key: blocking(&s.node, move |n| n.currents(&who)).await? });
     if node_view {
         mask_json(&mut out);
     }
@@ -307,25 +310,26 @@ fn names(path: Option<&std::path::Path>) -> serde_json::Value {
     }
 }
 
-/// GET /ui/api/messages?room=ID&limit=N[&before=SEQ][&after=SEQ]: one room in display order (`before`/`after` are the
-/// seq of a message in that order). `since=SEQ` instead returns what arrived after that seq, in arrival order, for
+/// GET /ui/api/messages?current=ID&limit=N[&before=SEQ][&after=SEQ]: one current in display order (`before`/`after` are
+/// the seq of a message in that order). `since=SEQ` instead returns what arrived after that seq, in arrival order, for
 /// the page to merge into its own copy of the display order.
 async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
-    let room = p.get("room").ok_or_else(|| ApiError::new(400, "missing room"))?.clone();
+    let current = p.get("current").or_else(|| p.get("room")).ok_or_else(|| ApiError::new(400, "missing current"))?.clone();
     let num = |k: &str| p.get(k).and_then(|v| v.parse::<i64>().ok()).filter(|&v| v >= 0);
     let limit = num("limit").unwrap_or(60).clamp(1, 500);
     let since = num("since");
     let q = match (since, num("after")) {
-        (Some(since), _) => Query { after: Some(since), limit: Some(limit), thread: Some(room.clone()), ..Default::default() },
+        (Some(since), _) => Query { after: Some(since), limit: Some(limit), thread: Some(current.clone()), ..Default::default() },
         (None, Some(after)) => Query { after: Some(after), limit: Some(limit), ..Default::default() },
         (None, None) => Query { before: num("before"), latest: Some(limit), ..Default::default() },
     };
     let node_view = who.is_node_view();
     let mut out = blocking(&s.node, move |n| {
         let (rows, more) = if since.is_some() { n.store.query(&q, &who, MAX_TEXT)? }
-                           else { n.store.thread_causal(&room, &who, &q, MAX_TEXT)? };
-        Ok(json!({ "room": n.room_view(&who, &room)?, "messages": messages_json(n, &rows, &who), "more": more }))
+                           else { n.store.thread_causal(&current, &who, &q, MAX_TEXT)? };
+        let info = n.current_view(&who, &current)?;
+        Ok(json!({ "current": info, "room": info, "messages": messages_json(n, &rows, &who), "more": more }))
     }).await?;
     if node_view {
         mask_json(&mut out);

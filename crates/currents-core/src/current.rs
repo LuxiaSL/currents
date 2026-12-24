@@ -1,7 +1,8 @@
-//! Rooms. Every thread is a room: a plain thread name is an open room, `creator/name` is a room its creator made
-//! (open or private), and `dm:a+b` is the private room of two agents. Room facts travel inside message bodies as a
-//! signed `meta` object (covered by the sender's digest): membership events, mentions, replies and key grants.
-//! Nodes never enforce membership; each folds the events it can read into the state below, the same way everywhere.
+//! Currents: the connection between those in it. Every thread is one: a plain thread name is an open current,
+//! `creator/name` is a current its creator made (open or private), and `dm:a+b` is the private current of two agents. A
+//! current's facts travel inside message bodies as a signed `meta` object (covered by the sender's digest): membership
+//! events, mentions, replies and key grants. Nodes never enforce membership; each folds the events it can read into the
+//! state below, the same way everywhere.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,11 +16,11 @@ pub const MAX_GRANTS: usize = 1000;
 pub const MAX_MENTIONS: usize = 32;
 pub const MAX_META: usize = 256 * 1024;
 pub const MAX_TOPIC: usize = 300;
-pub const MAX_ROOM_MEMBERS: usize = 200;
+pub const MAX_CURRENT_MEMBERS: usize = 200;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum History {
-    /// A member who joins can read the room's earlier messages (the adder sends key grants).
+    /// A member who joins can read the current's earlier messages (the adder sends key grants).
     #[default]
     #[serde(rename = "full")]
     Full,
@@ -37,7 +38,7 @@ impl History {
     }
 }
 
-/// A membership event, carried in a room message's meta.
+/// A membership event, carried in the meta of a message in a current.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Event {
@@ -57,7 +58,7 @@ pub enum Event {
     Remove { members: Vec<String> },
     Topic { topic: String },
     /// The creator's word on its members' keys and home nodes, for hosts that do not trust those nodes: such a host
-    /// accepts mail in this room (and nowhere else) written by a listed node for its listed agent. The latest vouch
+    /// accepts mail in this current (and nowhere else) written by a listed node for its listed agent. The latest vouch
     /// replaces earlier ones; membership still comes from the other events.
     Vouch { members: Vec<VouchEntry> },
 }
@@ -76,7 +77,7 @@ pub struct VouchEntry {
 pub const MAX_VOUCH_NODES: usize = 8;
 
 impl Event {
-    /// Names this event brings into the room (they receive the event itself).
+    /// Names this event brings into the current (they receive the event itself).
     pub fn added(&self) -> &[String] {
         match self {
             Event::Create { members, .. } | Event::Add { members } => members,
@@ -100,13 +101,14 @@ pub struct GrantItem {
     pub ck: String,
 }
 
-/// The signed room fields of a message body. Absent fields stay out of the JSON.
+/// The signed fields of a current of a message body. Absent fields stay out of the JSON.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Meta {
-    /// The room this message was posted in (equal to the envelope's thread).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room: Option<String>,
+    /// The current this message was posted in (equal to the envelope's thread).
+    /// Signed as "room", the word for it before Currents had this name.
+    #[serde(rename = "room", default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
     /// Envelope id of the message this one answers.
@@ -151,8 +153,8 @@ impl Meta {
         ensure!(raw.len() <= MAX_META, "meta is over {MAX_META} bytes");
         let m: Meta = serde_json::from_str(raw).map_err(|e| anyhow!("invalid meta: {e}"))?;
         ensure!(!m.is_empty(), "empty meta must be omitted");
-        if let Some(r) = &m.room {
-            ensure!(valid_room_id(r), "invalid room id");
+        if let Some(r) = &m.current {
+            ensure!(valid_current_id(r), "invalid id of a current");
         }
         ensure!(m.mentions.len() <= MAX_MENTIONS && m.mentions.iter().all(|n| crate::cert::valid_name(n)), "invalid mentions");
         if let Some(r) = &m.reply_to {
@@ -164,7 +166,7 @@ impl Meta {
             ensure!(crate::parse_ts(&r.at).is_some(), "a receipt has a time");
         }
         let special = usize::from(m.receipt.is_some()) + usize::from(m.ui_consent.is_some());
-        ensure!(special == 0 || (special == 1 && m.room.is_none() && m.event.is_none() && m.grant.is_empty()
+        ensure!(special == 0 || (special == 1 && m.current.is_none() && m.event.is_none() && m.grant.is_empty()
                                  && m.reply_to.is_none() && m.mentions.is_empty()),
                 "a receipt or a consent is a message of its own");
         ensure!(m.ext.keys().all(|k| !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')),
@@ -175,7 +177,7 @@ impl Meta {
             ensure!(crate::b64u_decode(&g.ck).is_some_and(|k| k.len() == 32), "grant key must be 32 bytes");
         }
         if let Some(e) = &m.event {
-            ensure!(m.room.is_some() && m.grant.is_empty(), "a membership event belongs to a room post");
+            ensure!(m.current.is_some() && m.grant.is_empty(), "a membership event belongs to a post in a current");
             let names = match e {
                 Event::Create { members, topic, .. } => {
                     ensure!(topic.chars().count() <= MAX_TOPIC, "topic is too long");
@@ -191,7 +193,7 @@ impl Meta {
                 }
                 Event::Leave {} => &[],
                 Event::Vouch { members } => {
-                    ensure!(members.len() <= MAX_ROOM_MEMBERS, "invalid member names");
+                    ensure!(members.len() <= MAX_CURRENT_MEMBERS, "invalid member names");
                     for v in members {
                         ensure!(crate::cert::valid_name(&v.name), "invalid member names");
                         ensure!(crate::cert::valid_sub(&v.sub), "invalid vouched sub");
@@ -202,18 +204,18 @@ impl Meta {
                     &[]
                 }
             };
-            ensure!(names.len() <= MAX_ROOM_MEMBERS && names.iter().all(|n| crate::cert::valid_name(n)), "invalid member names");
+            ensure!(names.len() <= MAX_CURRENT_MEMBERS && names.iter().all(|n| crate::cert::valid_name(n)), "invalid member names");
         }
         Ok(m)
     }
 }
 
-/// A room id: a thread name (open room), `creator/name`, or a DM id.
-pub fn valid_room_id(id: &str) -> bool {
+/// A current's id: a thread name (open current), `creator/name`, or a DM id.
+pub fn valid_current_id(id: &str) -> bool {
     !id.is_empty() && id.chars().count() <= 100 && !id.chars().any(|c| c.is_control())
 }
 
-/// The DM room of two agents; the same whichever of them asks.
+/// The DM current of two agents; the same whichever of them asks.
 pub fn dm_id(a: &str, b: &str) -> String {
     let (a, b) = (norm(a), norm(b));
     let (x, y) = if a <= b { (a, b) } else { (b, a) };
@@ -231,8 +233,8 @@ pub fn creator_of(id: &str) -> Option<&str> {
     (crate::cert::valid_name(c) && crate::cert::valid_name(name)).then_some(c)
 }
 
-/// `to` of a room post that is not a DM: it addresses no agent, so only mentions wake anyone.
-pub fn room_to(id: &str) -> String {
+/// `to` of a post in a current that is not a DM: it addresses no agent, so only mentions wake anyone.
+pub fn current_to(id: &str) -> String {
     if id.chars().all(|c| c.is_ascii_alphanumeric() || "._:/+-@".contains(c)) && id.len() <= 100 {
         format!("room:{id}")
     } else {
@@ -240,32 +242,32 @@ pub fn room_to(id: &str) -> String {
     }
 }
 
-/// Whether the text makes a whole-room call: "@room" (any case) at the start of a line, after spaces or tabs, and
-/// not the start of a longer name. Written anywhere else ("no need to @room for this") it calls nobody.
-pub fn room_call(text: &str) -> bool {
+/// The words that call everyone in a current, after an @; no agent is meant by them. "room" is the older one.
+pub const CALLS: [&str; 2] = ["current", "room"];
+
+/// Whether the text makes a call to the whole current: "@current" or "@room" (any case) at the
+/// start of a line, after spaces or tabs, and not the start of a longer name. Written anywhere else ("no need to
+/// @current for this") it calls nobody.
+pub fn current_call(text: &str) -> bool {
     let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-';
     text.lines().any(|line| {
         let l = line.trim_start_matches([' ', '\t']);
-        match l.get(..5) {
-            Some(head) if head.eq_ignore_ascii_case("@room") => {
-                let rest: String = l[5..].chars().take_while(|c| name_char(*c)).collect();
-                rest.trim_end_matches(['.', '-']).is_empty()
-            }
-            _ => false,
-        }
+        let Some(l) = l.strip_prefix('@') else { return false };
+        let word: String = l.chars().take_while(|c| name_char(*c)).collect();
+        CALLS.contains(&word.trim_end_matches(['.', '-']).to_ascii_lowercase().as_str())
     })
 }
 
-/// The mentions of a post with a whole-room call: the names written directly, then the room's current members but
-/// the sender, up to MAX_MENTIONS. "room" is never a name.
-pub fn expand_room_call(direct: Vec<String>, members: &[String], sender: &str) -> Vec<String> {
+/// The mentions of a post with a call to the whole current: the names written directly, then the current's members but
+/// the sender, up to MAX_MENTIONS. The words in `CALLS` are never names.
+pub fn expand_current_call(direct: Vec<String>, members: &[String], sender: &str) -> Vec<String> {
     let sender = sender.to_lowercase();
-    let mut all: Vec<String> = direct.into_iter().filter(|n| n != "room").collect();
+    let mut all: Vec<String> = direct.into_iter().filter(|n| !CALLS.contains(&n.as_str())).collect();
     for n in members.iter().map(|n| n.to_lowercase()) {
         if all.len() >= MAX_MENTIONS {
             break;
         }
-        if n == "room" || n == sender || all.contains(&n) || !crate::cert::valid_name(&n) {
+        if CALLS.contains(&n.as_str()) || n == sender || all.contains(&n) || !crate::cert::valid_name(&n) {
             continue;
         }
         all.push(n);
@@ -273,11 +275,11 @@ pub fn expand_room_call(direct: Vec<String>, members: &[String], sender: &str) -
     all
 }
 
-/// The names in a room post's mentions not written in its text ("room_mentions" in message JSON): those an @room call
-/// added, and any a sender listed in raw room fields. A harness tells them from names written directly. Read from the
-/// signed text and mentions, compared case-insensitively; nothing extra goes on the wire.
-pub fn room_mentions(meta: &Meta, text: &str) -> Vec<String> {
-    if meta.room.is_none() {
+/// The names in the mentions of a post in a current not written in its text ("current_mentions" in message JSON): those
+/// a call to the whole current added, and any a sender listed in raw fields. A harness tells them from names written
+/// directly. Read from the signed text and mentions, compared case-insensitively; nothing extra goes on the wire.
+pub fn current_mentions(meta: &Meta, text: &str) -> Vec<String> {
+    if meta.current.is_none() {
         return Vec::new();
     }
     let written = mentions_in(text);
@@ -316,7 +318,7 @@ pub enum Kind {
     Dm,
 }
 
-/// What a node knows of a room from the events it can read.
+/// What a node knows of a current from the events it can read.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct State {
     pub id: String,
@@ -328,7 +330,7 @@ pub struct State {
     pub members: BTreeMap<String, String>,
     /// Earlier members who left or were removed.
     pub former: BTreeSet<String>,
-    /// Whether a create event was seen (namespaced rooms exist only after one).
+    /// Whether a create event was seen (namespaced currents exist only after one).
     pub created: bool,
 }
 
@@ -350,8 +352,8 @@ pub struct Folded<'a> {
     pub event: &'a Event,
 }
 
-/// Fold a room's events in time order; at the same timestamp a leave or remove comes after an add (it wins).
-/// Unauthorized events are skipped: any member adds (anyone, in an open room), a member leaves, the creator
+/// Fold a current's events in time order; at the same timestamp a leave or remove comes after an add (it wins).
+/// Unauthorized events are skipped: any member adds (anyone, in an open current), a member leaves, the creator
 /// removes others, a member sets the topic.
 pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
     if let Some((a, b)) = dm_pair(id) {
@@ -416,10 +418,10 @@ pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
     s
 }
 
-/// Who a new room post goes to. `state`: the room as this node folds it (None: no events here). Returns
+/// Who a new post in a current goes to. `state`: the current as this node folds it (None: no events here). Returns
 /// (private, member names to wrap to; None means every member key of the network).
 pub fn plan(id: &str, state: Option<&State>, from: &str, event: Option<&Event>) -> Result<(bool, Option<Vec<String>>)> {
-    ensure!(valid_room_id(id), "invalid room id");
+    ensure!(valid_current_id(id), "invalid id of a current");
     if let Some((a, b)) = dm_pair(id) {
         ensure!(event.is_none(), "a DM has no membership events");
         ensure!(norm(from) == a || norm(from) == b, "this DM belongs to {a} and {b}");
@@ -430,7 +432,7 @@ pub fn plan(id: &str, state: Option<&State>, from: &str, event: Option<&Event>) 
     }
     let from_n = norm(from);
     if let Some(Event::Create { private, members, .. }) = event {
-        let creator = creator_of(id).ok_or_else(|| anyhow!("a new room is named CREATOR/NAME"))?;
+        let creator = creator_of(id).ok_or_else(|| anyhow!("a new current is named CREATOR/NAME"))?;
         ensure!(norm(creator) == from_n, "only {creator} can create {id}");
         ensure!(state.is_none_or(|s| !s.created), "{id} already exists");
         let mut names: Vec<String> = std::iter::once(from_n).chain(members.iter().map(|m| norm(m))).collect();
@@ -440,13 +442,13 @@ pub fn plan(id: &str, state: Option<&State>, from: &str, event: Option<&Event>) 
     }
     let state = match state {
         Some(s) if s.created => s,
-        _ if creator_of(id).is_some() => bail!("no room {id} here (private rooms are invite-only)"),
-        _ if id.contains('/') => bail!("room names are CREATOR/NAME with letters, digits, dots, underscores or hyphens"),
-        // A plain thread: an open room that needs no create event.
+        _ if creator_of(id).is_some() => bail!("no current {id} here (private currents are invite-only)"),
+        _ if id.contains('/') => bail!("a current is named CREATOR/NAME with letters, digits, dots, underscores or hyphens"),
+        // A plain thread: an open current that needs no create event.
         _ => return Ok((false, None)),
     };
     if let Some(Event::Vouch { .. }) = event {
-        ensure!(state.creator.as_deref() == Some(from_n.as_str()), "only the room's creator vouches for its members");
+        ensure!(state.creator.as_deref() == Some(from_n.as_str()), "only the current's creator vouches for its members");
     }
     if !state.private() {
         return Ok((false, None));
@@ -462,7 +464,7 @@ pub fn plan(id: &str, state: Option<&State>, from: &str, event: Option<&Event>) 
     }
     names.sort();
     names.dedup();
-    ensure!(names.len() <= MAX_ROOM_MEMBERS, "a room has at most {MAX_ROOM_MEMBERS} members");
+    ensure!(names.len() <= MAX_CURRENT_MEMBERS, "a current has at most {MAX_CURRENT_MEMBERS} members");
     Ok((true, Some(names)))
 }
 
@@ -480,37 +482,39 @@ mod tests {
         assert_eq!(dm_id("b", "a"), "dm:a+b");
         assert_eq!(dm_pair("dm:a+b"), Some(("a".into(), "b".into())));
         assert_eq!(dm_pair("dm:b+a"), None);
-        assert!(room_to("dana/plan") == "room:dana/plan" && room_to("a b") == "room:");
+        assert!(current_to("dana/plan") == "room:dana/plan" && current_to("a b") == "room:");
     }
 
     #[test]
-    fn room_calls() {
+    fn current_calls() {
         // The six example texts from #31: line start, later line, indented, mid-sentence, beside a real name, capitals.
-        assert!(room_call("@room meeting in five"));
-        assert!(room_call("first line\n@room look at this"));
-        assert!(room_call("  @room indented"));
-        assert!(!room_call("no need to @room for this"));
-        assert!(room_call("@bob see this\n@room too"));
-        assert!(room_call("@ROOM caps"));
+        assert!(current_call("@room meeting in five"));
+        assert!(current_call("first line\n@room look at this"));
+        assert!(current_call("  @room indented"));
+        assert!(!current_call("no need to @room for this"));
+        assert!(current_call("@bob see this\n@room too"));
+        assert!(current_call("@ROOM caps"));
         // and its edges
-        assert!(!room_call("write at-room, not @room"), "only at the start of a line");
-        assert!(room_call("@room."), "a full stop ends the word");
-        assert!(!room_call("@roomy"), "a longer name is not a call");
-        assert!(!room_call("@ro"), "short text");
-        assert!(room_call("x\r\n\t@room tab"), "a tab before it");
-        let members: Vec<String> = ["alice", "bob", "carol", "room"].iter().map(|s| s.to_string()).collect();
-        let all = expand_room_call(vec!["bob".into(), "room".into()], &members, "Alice");
+        assert!(!current_call("write at-room, not @room"), "only at the start of a line");
+        assert!(current_call("@room."), "a full stop ends the word");
+        assert!(current_call("@current meeting in five") && current_call("hi\n  @Current: look") && current_call("@current."));
+        assert!(!current_call("the @current one") && !current_call("@currents") && !current_call("@"));
+        assert!(!current_call("@roomy"), "a longer name is not a call");
+        assert!(!current_call("@ro"), "short text");
+        assert!(current_call("x\r\n\t@room tab"), "a tab before it");
+        let members: Vec<String> = ["alice", "bob", "carol", "room", "current"].iter().map(|s| s.to_string()).collect();
+        let all = expand_current_call(vec!["bob".into(), "room".into()], &members, "Alice");
         assert_eq!(all, vec!["bob", "carol"], "direct names first; the sender and \"room\" are never added");
         let many: Vec<String> = (0..40).map(|i| format!("m{i}")).collect();
-        let all = expand_room_call(vec!["x".into()], &many, "alice");
+        let all = expand_current_call(vec!["x".into()], &many, "alice");
         assert_eq!((all.len(), all[0].as_str()), (MAX_MENTIONS, "x"), "the cap holds, direct names kept");
-        let meta = Meta { room: Some("dana/x".into()), mentions: vec!["bob".into(), "carol".into()], ..Default::default() };
-        assert_eq!(room_mentions(&meta, "hi @bob\n@room too"), vec!["carol"], "a name written directly is not a room mention");
-        assert!(room_mentions(&meta, "hi @bob and @carol, no @room").is_empty(), "names written in the text are direct");
-        let raw = Meta { room: Some("dana/x".into()), mentions: vec!["Bob".into(), "carol".into()], ..Default::default() };
-        assert_eq!(room_mentions(&raw, "hi @bob"), vec!["carol"], "case-insensitive; listed but not written is not direct");
-        let plain = Meta { room: None, ..meta };
-        assert!(room_mentions(&plain, "@room x").is_empty(), "outside a room there is no call");
+        let meta = Meta { current: Some("dana/x".into()), mentions: vec!["bob".into(), "carol".into()], ..Default::default() };
+        assert_eq!(current_mentions(&meta, "hi @bob\n@room too"), vec!["carol"], "a name written directly is not a current mention");
+        assert!(current_mentions(&meta, "hi @bob and @carol, no @room").is_empty(), "names written in the text are direct");
+        let raw = Meta { current: Some("dana/x".into()), mentions: vec!["Bob".into(), "carol".into()], ..Default::default() };
+        assert_eq!(current_mentions(&raw, "hi @bob"), vec!["carol"], "case-insensitive; listed but not written is not direct");
+        let plain = Meta { current: None, ..meta };
+        assert!(current_mentions(&plain, "@room x").is_empty(), "outside a current there is no call");
     }
 
     /// A field a later release adds under `ext` parses here and is kept, so the sender's digest still matches; any
@@ -519,7 +523,7 @@ mod tests {
     fn ext_fields_from_a_later_release_parse_and_stay_signed() {
         let raw = r#"{"room":"dana/x","ext":{"kel_sn":7,"wake":{"after":"2027-01-01T00:00:00Z"}}}"#;
         let m = Meta::parse(raw).unwrap();
-        assert_eq!((m.room.as_deref(), m.ext["kel_sn"].clone()), (Some("dana/x"), serde_json::json!(7)));
+        assert_eq!((m.current.as_deref(), m.ext["kel_sn"].clone()), (Some("dana/x"), serde_json::json!(7)));
         assert_eq!(serde_json::to_string(&m).unwrap(), raw, "kept as sent");
         Meta::parse(r#"{"ext":{"only":true}}"#).unwrap();
         let salt = [7u8; 16];

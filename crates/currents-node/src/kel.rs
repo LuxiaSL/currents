@@ -170,8 +170,8 @@ fn agent_for(list: &MemberList, s: &State, k: PublicKey, certs: &[Cert], at_ms: 
                  pinned: pin.is_some(), hybrid: s.era(&k).map(|e| e.key.clone()).filter(|k| k.is_hybrid()) })
 }
 
-/// The agents a log speaks for, at `at_ms`: entries for the log's earlier and void keys go, and the key allowed at that time
-/// (`allowed`) comes in, with its homes from certificates for it. Agents of names no log speaks for are unchanged.
+/// The agents a log speaks for, at `at_ms`: entries for the log's earlier and void keys go, and the key allowed at that
+/// time (`allowed`) comes in, with its homes from certificates for it. Agents of names no log speaks for are unchanged.
 pub fn apply(view: &KelView, list: &MemberList, mut agents: Vec<Agent>, certs: &[Cert], at_ms: i64,
              allowed: &dyn Fn(&State) -> Vec<PublicKey>) -> Vec<Agent> {
     for s in view.states.values() {
@@ -425,7 +425,8 @@ impl Node {
         }
         let beside = log.events.values().map(|c| &c[0]).filter(|h| h.prev == e.prev && h.kind() == e.kind()).count();
         ensure!(beside < MAX_CANDIDATES, "already two candidates after its previous event");
-        // The log as far as it stands, or would past a fork with one receipted side: `e` follows it, or what waits there.
+        // The log as far as it stands, or would past a fork with one receipted side: `e` follows it, or what waits
+        // there.
         let s = log.resolve(&e.aid, currents_core::now_millis().max(0) as u64)?;
         let line = log.past_fork(&s).filter(|_| s.status == Status::Frozen).unwrap_or(s);
         let mut from = prev;
@@ -436,9 +437,9 @@ impl Node {
         Ok(())
     }
 
-    /// POST /api/kel/vouches (the operator of a witness node): vouch for a recovery, under the witness policy, then take
-    /// the vouch and the recovery (gossiped on). A vouch is the operator's word that the agent lost both its keys; the
-    /// recovery takes effect 72 h after it was made unless a receipted rotation predates that.
+    /// POST /api/kel/vouches (the operator of a witness node): vouch for a recovery, under the witness policy, then
+    /// take the vouch and the recovery (gossiped on). A vouch is the operator's word that the agent lost both its keys;
+    /// the recovery takes effect 72 h after it was made unless a receipted rotation predates that.
     pub fn kel_vouch(&self, raw: &[u8]) -> Result<Value> {
         let Object::Event(e) = Object::decode(raw)? else { bail!("expected a recovery event") };
         ensure!(matches!(e.payload, Payload::Recovery { .. }), "expected a recovery event, not a {}",
@@ -579,8 +580,8 @@ impl Node {
         out
     }
 
-    /// GET /api/kel?name=: the log that speaks for `name` here, its state and its objects. `past`: frozen by a fork with
-    /// one receipted side, the state after that side, which the agent's next rotation builds on.
+    /// GET /api/kel?name=: the log that speaks for `name` here, its state and its objects. `past`: frozen by a fork
+    /// with one receipted side, the state after that side, which the agent's next rotation builds on.
     pub fn kel_info(&self, name: &str) -> Result<Option<Value>> {
         let view = self.kel_view();
         let Some(s) = view.of(name) else { return Ok(None) };
@@ -811,7 +812,8 @@ mod tests {
         e
     }
 
-    /// A rotation after `head` from `cur` to `key`, revealing `reveal`, committing to `next`; co-signed by `cur` if given.
+    /// A rotation after `head` from `cur` to `key`, revealing `reveal`, committing to `next`; co-signed by `cur` if
+    /// given.
     fn rotate(head: &Event, cur: Option<&Seed>, reveal: &Seed, key: &Seed, next: &Seed, w: Witnesses, ts: u64) -> Event {
         let kp = |s: &Seed| KeyPair::ed25519(s.clone());
         let mut e = Event { net: head.net, aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts,
@@ -1212,7 +1214,7 @@ mod tests {
     /// Rotations of the other branch that came before the receipts take no room from the agent's next one, and none is
     /// taken after them.
     #[test]
-    fn the_other_branch_of_a_fork_takes_no_room_from_the_agents() {
+    fn the_other_branch_of_a_fork_takes_no_current_from_the_agents() {
         let (node, alice, node_b, _list, _rx) = setup();
         let w = Witnesses::new(vec![node.seed.public(), node_b.public()]).unwrap();
         let (r1, k1, r2, k2, r3) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());

@@ -45,9 +45,9 @@ const MAX_HYBRID_KEYS: usize = 1000;
 /// A `get` answer stops adding envelopes past this many bytes (it always carries at least one), so it stays under
 /// 64 MiB even when every envelope is near the size limit (200 of those are ~110 MiB); the asker requests the rest.
 const GET_BUDGET: usize = 32 << 20;
-/// A sync stores what it fetched once it has all of it, oldest first, or in parts when that is more than this many bytes
-/// or takes longer than this: a long backlog, or a thin link, then brings the newest days' mail first, and a session
-/// cut off is not all for nothing.
+/// A sync stores what it fetched once it has all of it, oldest first, or in parts when that is more than this many
+/// bytes or takes longer than this: a long backlog, or a thin link, then brings the newest days' mail first, and a
+/// session cut off is not all for nothing.
 const HOLD_BYTES: usize = 64 << 20;
 const HOLD_TIME: Duration = Duration::from_secs(60);
 /// A `Compared` day is compared anew after this: a peer whose `relay_days` changed lists more, and no hash shows it.
@@ -458,8 +458,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             // A node with receipts off counts as one that sends, reads and fetches none.
             r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied(), currents_core::now_millis());
             if scope.is_some() { r.caps.push("scoped".into()); }
-            r.encryption_key = node.current_encryption_key();
-            r.hybrid_key = node.current_hybrid_key();
+            r.encryption_key = node.encryption_key_in_use();
+            r.hybrid_key = node.hybrid_key_in_use();
             r.kems = node.kem_records();
             let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
             r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
@@ -673,7 +673,8 @@ fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Ro
 }
 
 /// Stores envelopes oldest first, those of the same millisecond by id. Returns how many were new here. One session at a
-/// time: the sessions after an absence all bring the same mail, and two storing it at once would each charge its writer.
+/// time: the sessions after an absence all bring the same mail, and two storing it at once would each charge its
+/// writer.
 fn take_in_order(node: &Node, mut envs: Vec<Envelope>, source: &str) -> usize {
     envs.sort_by(|a, b| (&a.ts, &a.id).cmp(&(&b.ts, &b.id)));
     let _one = node.storing.lock().unwrap_or_else(|e| e.into_inner());
@@ -734,8 +735,9 @@ struct Kept {
     compared: BTreeMap<String, Compared>,
 }
 
-/// Attachments a peer did not have, or had damaged: when it was asked last, and how long it is not asked again: 30 s, then each time twice
-/// as long, up to a day. One nobody holds any more would otherwise be asked for at every sync for good.
+/// Attachments a peer did not have, or had damaged: when it was asked last, and how long it is not asked again: 30 s,
+/// then each time twice as long, up to a day. One nobody holds any more would otherwise be asked for at every sync for
+/// good.
 #[derive(Default)]
 struct Lacking(HashMap<String, (std::time::Instant, Duration)>);
 
@@ -984,8 +986,8 @@ impl Ctx {
             (kel, more) = (page.kel, page.kel_more);
         }
         let theirs = call(&conn, &network, &Req::Days).await?.days;
-        // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff: old
-        // mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good
+        // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff:
+        // old mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good
         // (`Compared`).
         let (n2, peer_key, undropped) = (node.clone(), *peer.as_bytes(), node.store.undropped());
         let mine = tokio::task::spawn_blocking(move || {
@@ -1074,8 +1076,8 @@ impl Ctx {
         }.await;
         added += store(held).await?; // also when the peer stopped answering halfway
         fetched?;
-        // Receipts last, once this exchange brought the certificates and mail they refer to. One fetch per sync, whether
-        // or not anything is held, acknowledging the last: the exchange looks the same.
+        // Receipts last, once this exchange brought the certificates and mail they refer to. One fetch per sync,
+        // whether or not anything is held, acknowledging the last: the exchange looks the same.
         if fetches_receipts && !node.opts.no_receipts {
             let ack = node.receipt_acks.lock().unwrap().remove(&key).unwrap_or_default();
             let mut held = call(&conn, &network, &Req::Receipts { ack }).await?.held;
@@ -1442,7 +1444,7 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
         woken.resync.notify_one();
     })));
 
-    // Room adds for joins with invites from held identities (invite.rs), once the joined agents' keys are here.
+    // Adds to currents for joins with invites from held identities (invite.rs), once the joined agents' keys are here.
     let held = node.clone();
     tasks.push(tokio::spawn(async move {
         loop {
@@ -1650,8 +1652,8 @@ mod tests {
         assert!(take(&node, whole, "sync from another").is_some());
     }
 
-    /// A date far ahead, from one peer, does not keep out the letter itself from another: neither one written into a copy
-    /// nor, as a v1 id allows, one that another trusted node signed.
+    /// A date far ahead, from one peer, does not keep out the letter itself from another: neither one written into a
+    /// copy nor, as a v1 id allows, one that another trusted node signed.
     #[test]
     fn a_forged_date_does_not_keep_the_letter_out() {
         use crate::node::tests::{envelope_at, junk, setup, throwaway};
@@ -1957,7 +1959,8 @@ mod tests {
         }).await.context("the v1 answer did not reach the v2 writer")??;
         assert_eq!(got.text.as_deref(), Some("classical answer"));
         // Peers reach each other at the trust file's relay URL, so nothing here waits for iroh to pick a home relay:
-        // that needs a net report whose one HTTP latency probe (3 s budget) answered, and a miss is retried only 20-26 s later.
+        // that needs a net report whose one HTTP latency probe (3 s budget) answered, and a miss is retried only 20-26
+        // s later.
         let remote = &net.endpoint;
         assert!(remote.addr().ip_addrs().next().is_none());
         let at_relay = EndpointAddr::new(remote.id()).with_relay_url(url.parse()?);
@@ -2433,8 +2436,8 @@ mod tests {
         assert!(lacking.0.is_empty());
     }
 
-    /// A peer whose copy of an attachment is not what its id says, which can be 100 MiB, is not asked for it at every sync.
-    /// The other attachments it has still come.
+    /// A peer whose copy of an attachment is not what its id says, which can be 100 MiB, is not asked for it at every
+    /// sync. The other attachments it has still come.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_attachment_that_does_not_match_its_id_is_not_fetched_at_every_sync() -> Result<()> {
         const WHOLE: [u8; 40] = [7; 40];
@@ -2489,8 +2492,8 @@ mod tests {
         Ok(())
     }
 
-    /// A day that stays different is compared id by id once, not at every sync: here a peer holds mail this node refuses,
-    /// more than one page of ids.
+    /// A day that stays different is compared id by id once, not at every sync: here a peer holds mail this node
+    /// refuses, more than one page of ids.
     /// New mail of that day still comes with the next sync, and the refused mail once this node would take it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_day_that_stays_different_is_compared_once() -> Result<()> {
@@ -2584,9 +2587,9 @@ mod tests {
         Ok(())
     }
 
-    /// A node that was off gets more than two batches of one day, and some of the evening before, in one sync. It stores
-    /// them in the order they were written, though their ids (the order they are fetched in) are random; each two
-    /// written in the same millisecond, by id. Agents read, and are pushed, mail in the order it was stored.
+    /// A node that was off gets more than two batches of one day, and some of the evening before, in one sync. It
+    /// stores them in the order they were written, though their ids (the order they are fetched in) are random; each
+    /// two written in the same millisecond, by id. Agents read, and are pushed, mail in the order it was stored.
     #[tokio::test(flavor = "multi_thread")]
     async fn mail_missed_while_away_is_stored_in_the_order_it_was_written() -> Result<()> {
         use crate::node::tests::envelope_dated;
@@ -2665,8 +2668,8 @@ mod tests {
         Ok(())
     }
 
-    /// Two peers hold the same missed mail, nearly all of its writer's share. Both sync with the node that was away at once,
-    /// and the writer is charged for each message once: all of it comes in the first round, in order.
+    /// Two peers hold the same missed mail, nearly all of its writer's share. Both sync with the node that was away at
+    /// once, and the writer is charged for each message once: all of it comes in the first round, in order.
     #[tokio::test(flavor = "multi_thread")]
     async fn mail_two_peers_bring_at_once_is_charged_once() -> Result<()> {
         use crate::node::tests::envelope_dated;

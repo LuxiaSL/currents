@@ -2,8 +2,8 @@
 //! server's command. This node stands between the two, a server to the host and a host to the server. So the host may
 //! start before the other agent is there, and after a break the node connects again and begins a new session.
 //!
-//! Only what is named here goes through: the tools, their calls, and pushes if the host takes them. A friend's server is
-//! not one's own: it gets no hook into the agent's context, no inference, and no words in the host's instructions.
+//! Only what is named here goes through: the tools, their calls, and pushes if the host takes them. A friend's server
+//! is not one's own: it gets no hook into the agent's context, no inference, and no words in the host's instructions.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -46,7 +46,8 @@ pub async fn handler(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQ
     Ok(ws.on_upgrade(move |socket| run(socket, s.node, who, id, replaced)))
 }
 
-/// The node's end of the connection to the server: what goes there, and what comes (`Program`, seen from the other side).
+/// The node's end of the connection to the server: what goes there, and what comes (`Program`, seen from the other
+/// side).
 struct Wire {
     put: mpsc::UnboundedSender<Message>,
     get: mpsc::Receiver<Message>,
@@ -171,7 +172,8 @@ struct Between {
     status: u16,
     /// The number of the last question this node asked or push it handed on.
     count: u64,
-    /// The host's questions that the server has not answered, by their id. One for the tools says whether it asks for a further page.
+    /// The host's questions that the server has not answered, by their id. One for the tools says whether it asks for a
+    /// further page.
     asked: HashMap<String, (Value, Option<bool>)>,
     /// The host's questions for the tools, from before the server was there.
     waiting: Vec<(Value, Instant)>,

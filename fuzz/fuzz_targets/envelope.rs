@@ -23,7 +23,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(Some(o)) = e.open_for([key]) {
             let _ = e.verify_opened(&o, &l, &agents);
             let _ = e.check_body(&o.header, &o.body);
-            let _ = currents_core::room::Meta::parse(&o.body.meta);
+            let _ = currents_core::current::Meta::parse(&o.body.meta);
             assert_eq!(e.open_with(&o.ck).unwrap().header, o.header);
         }
     }
