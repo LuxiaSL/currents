@@ -1398,6 +1398,27 @@ def networks():
     print("ok: identities are per network; join refuses reuse before spending the invite, unless asked")
 
 
+def lost_peers():
+    """whoami names the peers the node has not synced with for a while; nothing with an older node, or when all is well."""
+    im = load()
+    im.load_identity = lambda name, create=True: {"name": "t.alice"}
+    me = {"name": "t.alice", "sub": "agent:t.alice", "island": "net"}
+
+    def whoami(**more):
+        im.api = lambda *a, **k: dict(me, **more)
+        out, real = io.StringIO(), sys.stdout
+        sys.stdout = out
+        try:
+            im.cmd_whoami(type("A", (), {"as_": None})())
+        finally:
+            sys.stdout = real
+        return out.getvalue().splitlines()
+    assert len(whoami()) == len(whoami(unsynced=[])) == 1
+    got = whoami(unsynced=[{"node": "lab\npc", "minutes": 1925}, {"node": "pod", "minutes": 11}])
+    assert len(got) == 3 and "node lab pc has worked for 32 h" in got[1] and "node pod has worked for 11 min" in got[2], got
+    print("ok: whoami names the peers no sync has worked with")
+
+
 def wake_rooms():
     """notify wake (Antigravity) ends for what the hooks would show: also an ordinary post in a room set to all, once
     the room is quiet; not for the agent's own post, one already shown, or a room left at mentions."""
@@ -1660,4 +1681,5 @@ if __name__ == "__main__":
     codex_queue()
     queue_batches()
     wake_rooms()
+    lost_peers()
     networks()

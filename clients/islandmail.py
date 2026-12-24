@@ -815,6 +815,10 @@ def cmd_whoami(a):
     ident = load_identity(a.as_)
     me = api(ident, "GET", "/api/me")
     print("%s (%s) on %s; mailbox at %s" % (me["name"], me["sub"], me["island"], MAIL))
+    for n in me.get("unsynced") or []:  # an older node does not say
+        t = n["minutes"]
+        print("no sync with node %s has worked for %s: mail between it and this node may be waiting (this node keeps "
+              "trying; its log has the last error)" % (_one_line(n["node"]), "%d min" % t if t < 120 else "%d h" % (t // 60)))
 
 
 def cmd_send(a):

@@ -13,6 +13,11 @@ refused. One exception, so that adding a field needs no new envelope version: a 
 map, signed by the sender with the rest of the message, whose keys a node does not know it keeps and ignores.
 Unknown config keys are ignored with a warning.
 
+If no sync with a peer has worked for ten minutes, the node logs a warning, `no sync with NAME (...) has worked for 12 min`,
+with the last error, again every six hours, and one line when it works again. `whoami` shows the same while it lasts. The
+node dials such a peer again at every sync (`"sync_secs"`; a dial without an answer takes 30 seconds). The peer may just
+be switched off. Nothing is said of a peer this node has no address or relay for and never synced with.
+
 The node logs at `info`; `RUST_LOG` adds to that (`RUST_LOG=iroh_gossip::net=debug` shows a quiet target again).
 `refused connection from non-member`, `kept sealed: no key here` and `refused envelope ... (skipped until trust
 changes)` are routine; look into other warnings and every `ERROR`. Kept at debug: gossip dials that fail because a
