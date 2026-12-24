@@ -436,7 +436,9 @@ impl Conn {
         if text.len() > MAX_WS_FRAME {
             return self.close(1009, "frame too large");
         }
-        let lines: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
+        // A frame is one message, which its host may have written over many lines, or a message for each line.
+        let whole = text.contains('\n') && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
+        let lines: Vec<&str> = if whole { vec![text] } else { text.split('\n').filter(|l| !l.trim().is_empty()).collect() };
         if lines.len() > MAX_RPCS_PER_FRAME {
             return self.send(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600,
                 "message": format!("at most {MAX_RPCS_PER_FRAME} messages per frame") } }));
@@ -603,9 +605,12 @@ impl Conn {
                 let current = channel_current(params);
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match self.node.awaiting_kem(|n| n.current_send(&self.who, current, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None)) {
+                match self.node.awaiting_kem(|n| n.channel_answer(&self.who, current, &text.join("\n"), params["replyTo"].as_str())) {
                     Ok(p) => {
                         let mut r = json!({ "delivered": true, "messageId": currents_core::short_id(&p.row.env_id) });
+                        if p.row.mode == "private" && p.row.recipient != format!("room:{current}") {
+                            r["to"] = json!(p.row.recipient); // one agent alone reads it: a DM, or the answer to a private letter
+                        }
                         if let Some(sealed) = &p.sealed {
                             r["sealed"] = sealed.json();
                         }
@@ -976,7 +981,11 @@ impl Conn {
     }
 
     fn incoming_message(&self, r: &Row) -> Value {
-        let (tags, meta) = self.tags(r);
+        let (tags, mut meta) = self.tags(r);
+        // The history of a channel has the agent's own words, quoted like all others: the host can't tell them by the text.
+        if r.sender_sub == self.who.sub {
+            meta["own"] = json!(true);
+        }
         let id = currents_core::short_id(&r.env_id);
         let mut m = json!({ "channelId": format!("room:{}", r.thread), "messageId": id,
                 "author": { "id": r.sender_sub, "name": r.sender }, "timestamp": r.ts,
@@ -1415,6 +1424,30 @@ mod tests {
             assert_eq!(first["eventId"].is_string() && first["coalesce"]["key"] == first["messageId"], told, "{can}");
             assert_eq!(first, again);
         }
+    }
+
+    /// A host may write one message over many lines (assemblome 0.2.4 passed its settings on as they were written:
+    /// "parse error" for each line, and receipts stayed on); a frame with a message for each line works as before.
+    #[test]
+    fn a_frame_is_one_message_over_many_lines_or_one_for_each_line() {
+        let (_node, _who, mut c) = registered_conn();
+        c.frame("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"params\":{\n  \"send\": false\r\n}\n}");
+        let answers = sent(&mut c);
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert!(answers[0]["id"] == 7 && answers[0]["error"].is_null(), "{answers:?}");
+        c.frame("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\nnot json\n");
+        let answers = sent(&mut c);
+        assert_eq!(answers.iter().map(|a| a["id"].clone()).collect::<Vec<_>>(), [json!(8), json!(9), Value::Null]);
+        assert_eq!(answers[2]["error"]["code"], -32700);
+    }
+
+    /// The history of a channel holds the agent's own messages, and says which they are.
+    #[test]
+    fn the_agents_own_messages_are_marked() {
+        let (node, who, c) = registered_conn();
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "mine" })).unwrap();
+        assert!(c.incoming_message(&p.row)["metadata"].get("own").is_none(), "another agent's");
+        assert_eq!(conn(node, who).incoming_message(&p.row)["metadata"]["own"], true);
     }
 
     #[test]
