@@ -1101,7 +1101,7 @@ def current_api(ident, method, what, query="", body=None, key=None):
             out = api(ident, method, "/api/" + name + what + query, body)
             return out[key.replace("current", name)] if key else out
         except Fail as e:
-            if name == "room" or not str(e).startswith("404 no such endpoint"):
+            if name == "room" or not str(e).startswith("404 /api/%s%s: no such endpoint" % (name, what)):  # as http_error says it
                 raise
 
 

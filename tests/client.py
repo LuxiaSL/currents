@@ -1419,9 +1419,9 @@ def old_words():
         def api(ident, method, path, body=None, **kw):
             asked.append(path)
             if not new and path.startswith("/api/current"):
-                raise im.Fail("404 no such endpoint")
+                raise im.Fail("404 %s: no such endpoint" % path.split("?")[0])
             if path.endswith("id=gone"):
-                raise im.Fail("404 no current gone here")
+                raise im.Fail("404 %s: no current gone here" % path.split("?")[0])
             word = "current" if new else "room"
             assert body is None or body[word] == "a/b", body
             return {word + "s": [1], word: {"id": "a/b"}, "note": ""}

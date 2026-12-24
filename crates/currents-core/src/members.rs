@@ -356,7 +356,7 @@ pub(crate) mod tests {
     fn pins_may_name_a_key_event_log() {
         let mut l = list(&[("a.bob", &Seed::generate())], &[&Seed::generate()]);
         let raw = serde_json::to_string(&l).unwrap();
-        assert!(!raw.contains("aid") && !raw.contains("kel_sn"), "absent fields are not written");
+        assert!(!raw.contains("\"aid\"") && !raw.contains("\"kel_sn\""), "absent fields are not written");
         let aid = crate::kel::fmt_aid(&[7; 32]);
         l.members[0].aid = Some(aid.clone());
         l.members[0].kel_sn = Some(3);
