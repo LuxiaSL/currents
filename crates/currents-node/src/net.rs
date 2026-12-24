@@ -2343,6 +2343,7 @@ mod tests {
         Ok(out)
     }
 
+    /// Not to be kept: iroh frees the port once the last copy of an endpoint is gone, and the next network needs it.
     fn endpoint_of(node: &Node) -> Option<Endpoint> {
         node.dialer.lock().unwrap().as_ref().map(|d| d.endpoint.clone())
     }
@@ -2356,12 +2357,10 @@ mod tests {
         let up = kept(stopped(&[list.clone(), list], &seeds, &[])?, CLOSELY).await?;
         let synced = |of: usize, with: usize| up[of].0.synced.lock().unwrap().contains_key(&seeds[with].public());
         until("both have synced", || synced(0, 1) && synced(1, 0)).await;
-        let old = endpoint_of(&up[0].0).unwrap();
-        old.close().await;
+        endpoint_of(&up[0].0).unwrap().close().await;
         until("a new endpoint", || endpoint_of(&up[0].0).is_some_and(|e| !e.is_closed())).await;
         for (node, _) in &up { node.synced.lock().unwrap().clear(); }
         until("both have synced again", || synced(0, 1) && synced(1, 0)).await;
-        assert!(old.is_closed());
         for (_, keeper) in up { keeper.shutdown().await; }
         Ok(())
     }
@@ -2376,8 +2375,8 @@ mod tests {
         let soon = Watch { alone: Duration::from_secs(1), ..CLOSELY };
         let mut up = kept(nodes, soon).await?;
         let (node, peer) = (up[0].0.clone(), seeds[1].public());
-        let old = endpoint_of(&node).unwrap();
-        until("the first network is closed", || old.is_closed()).await;
+        let closed = endpoint_of(&node).unwrap().closed();
+        tokio::time::timeout(Duration::from_secs(180), closed).await.context("the first network stays")?;
         until("the next one is there", || endpoint_of(&node).is_some_and(|e| !e.is_closed())).await;
         up.extend(kept(vec![off], CLOSELY).await?);
         until("the peer is found", || node.synced.lock().unwrap().contains_key(&peer)).await;
