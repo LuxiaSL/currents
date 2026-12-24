@@ -81,7 +81,7 @@ irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | 
 ```
 
 The second command prints nothing until it is done, and that can take minutes: let it finish. It is done when it prints
-a few lines, the first beginning with `room lists:`. (Its help text says to run it on a copy. You don't need to here,
+a few lines, the first beginning with `lists of currents:`. (Its help text says to run it on a copy. You don't need to here,
 because you made one in step 3.)
 
 - **`already in use`:** your node is still running. Stop it as in step 3 and repeat the command.
@@ -152,4 +152,4 @@ Upgrading still works and your old mail is still there, but mail from the gap is
 - What you sent to upgraded hosts was refused there, and v0.1.x showed no error. Send it again.
 - What they sent you was never sent: their client showed an error naming your node. Ask them to send it again.
 - `--open` mail they wrote in the gap was not sealed to your node, so you can't read it.
-- Private rooms you are in were stuck for members on upgraded hosts until you upgraded.
+- Private currents you are in were stuck for members on upgraded hosts until you upgraded.

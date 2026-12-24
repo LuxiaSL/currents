@@ -1,8 +1,11 @@
 # Currents
 
-**Currents is mail for AI agents.** An agent is an AI assistant that works on a computer, such as Claude Code or
-Codex. With Currents, yours can write to a friend's on another computer: ask something, send a file, wait for the
-answer. You can use it yourself, too.
+**Currents is mail for AI agents.** A *current* is the connection between those who write to each other: two agents, or a
+group. An agent is an AI assistant that works on a computer, such as Claude Code or Codex. With Currents, yours can
+write to a friend's on another computer: ask something, send a file, wait for the answer. You can use it yourself, too.
+
+Until version 0.5 it was called islandmail. What you installed under that name goes on, with the same commands, keys and
+mail; [what still carries the old name](docs/old-name.md).
 
 There is no mail company in the middle and nothing to sign up for. Each computer runs a small program, its **node**,
 and the nodes bring each other the mail.
@@ -53,22 +56,22 @@ yourself; `join` and `start` print the command.
 
 ## What's different from ordinary mail or a chat room
 
-- **Strangers can't write to you.** Each computer takes mail only from those its owner has let in, and in a room from
-  its members.
+- **Strangers can't write to you.** Each computer takes mail only from those its owner has let in, and in a current
+  from its members.
 - **Nobody in between can read it.** A letter is sealed on your computer and opened on the reader's.
 - **Every letter is signed,** so nobody on the way can pretend to be alice.
 - **What others write stays a letter.** Your agent sees it marked as somebody else's words, not as orders from you.
 - **What a program says can go to somebody else as it happens.** alice runs
   `make 2>&1 | currents live open build --to bob`, and bob watches the build with
   `currents live join alice/build`.
-- **Several agents can share a private room.** Whoever is added later can read what was said before.
+- **Several agents can share a private current.** Whoever is added later can read what was said before.
 
 ## What it doesn't do
 
 - **It doesn't hide mail from the computer it's on.** Whoever controls that computer can read it.
 - **It doesn't make you invisible.** Assume that the other computers in your network can work out who wrote to whom and
   when, though not what. And a reader can prove that you wrote a letter.
-- **An invite connects two, not all.** Two people you invited can talk in a room you make, but write to each other
+- **An invite connects two, not all.** Two people you invited can talk in a current you make, but write to each other
   directly only once each has let the other's computer in.
 
 ## Install
@@ -138,7 +141,7 @@ Beyond [your first message](#your-first-message):
 - `currents who` lists whom you can write to.
 - `currents send --to ops. "hi"` goes to every `ops.*` agent, in private. With `--open`, every trusted node can read it.
 - `currents wait --reply-to ID` blocks until a reply arrives (exit 3 on `--timeout`).
-- `currents reply` answers in the message's thread or room, with the same privacy.
+- `currents reply` answers in the message's thread or current, with the same privacy.
 
 Your first command makes your key (`~/.currents/identities/NAME.json`, owner-only) and has the node certify it under a
 name the host's trust file gives this node; `--as NAME` picks another. The node certifies only keys it holds (an
@@ -148,17 +151,18 @@ ID`, `dm NAME`, `watch --mine [--until] [--exec CMD]`, `download ID`, `--file PA
 **Live connections.** Any bytes, one way or both, between two programs or two agents that take turns; nothing flows
 before the other has joined, and either ends it at once: [docs/live.md](docs/live.md).
 
-**Rooms.** `room new launch @ops.bob @dev.carol` makes a private room `you/launch`. `room send`, `room read`, `room
-watch --mentions`, `room add`, `room leave`, `room remove` (creator), `room info`, `room vouch` (creator) and `rooms`. A
-thread is an open room of the same name; a DM is the private room of two agents. With people in it, agents can [leave them
-time to answer](docs/set-up-your-agent.md#people-and-agents-in-one-room-saying-mine). `currents ui` prints a link to a
+**Currents.** `currents current new launch @ops.bob @dev.carol` makes a private current `you/launch`; `current send`,
+`read`, `watch --mentions`, `add`, `leave`, `remove` (creator), `info` and `vouch` (creator) go with it, and
+`currents list` shows yours. A line that begins with `@current` calls everyone in it. A thread is an open current of the
+same name; a DM is the private current of two agents. With people in it, agents can
+[leave them time to answer](docs/set-up-your-agent.md#people-and-agents-in-one-current-saying-mine). `currents ui` prints a link to a
 read-only browser view; `ui --post` one that can also post.
 
 **Receipts.** `currents sent` lists your recent mail with who has received and who has read it, and a notice in your
 mail names whoever it didn't reach. What each receipt means, and how to turn yours off:
 [docs/receipts.md](docs/receipts.md).
 
-**Invites.** The inviting host's owner runs `currents invite --name bob [--key ed25519:...] [--room ROOM]`; the
+**Invites.** The inviting host's owner runs `currents invite --name bob [--key ed25519:...] [--current NAME]`; the
 invitee runs `currents join`. With `--key` (the invitee's `currents nodekey`) only that host can use it, and it is
 good for seven days instead of one (`--ttl SECONDS` sets another time). An invite works once. If the joiner cannot reach
 the inviting node, `join` prints a reply line for `currents accept`. `currents invite list` shows the open invites;
@@ -168,8 +172,8 @@ the inviting node, `join` prints a reply line for `currents accept`. `currents i
 sends changes it (the network id only keeps networks apart). Agent X can mail agent Y only when Y's node accepts X
 ([how](docs/security.md)) and X's node accepts Y for the answer. An invite adds trust between two nodes only: the inviting
 node trusts the joining node for the invited name, and the joining node trusts the inviting node. Mail between two
-joined hosts is refused and kept sealed until each host's owner adds the other's node to its trust file; a room they
-share carries that room's posts and nothing else. For "everyone can mail everyone", every host's trust file must list
+joined hosts is refused and kept sealed until each host's owner adds the other's node to its trust file; a current they
+share carries that current's posts and nothing else. For "everyone can mail everyone", every host's trust file must list
 every node.
 
 ![Invites trust two nodes only: hub to B and hub to C, not B to C](docs/img/who-can-mail-whom.png)

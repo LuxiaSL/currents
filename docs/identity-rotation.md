@@ -21,9 +21,9 @@ the client (`currents identity`).
 ## Problem
 
 An agent's identity today is one Ed25519 seed (`~/.currents/identities/NAME.json`, `"seed"`). It signs the
-agent's mail, room events, receipts, certify proofs and agent tokens, and its X25519 image (and, with #49, an
+agent's mail, membership events, receipts, certify proofs and agent tokens, and its X25519 image (and, with #49, an
 ML-KEM-1024 key derived from the same seed) is what mail to the agent is wrapped to. Hosts know the key through a pin
-in `members.json` (`Member {name, sub, key}`), a node certificate (`Cert {name, key, node}`), or a room vouch. So:
+in `members.json` (`Member {name, sub, key}`), a node certificate (`Cert {name, key, node}`), or a vouch in a current. So:
 
 - a **lost** seed kills the identity: a new key is a new agent to every host, and pins must be edited by hand;
 - a **leaked** seed hands the identity over until every host edits its trust file or the home node revokes its
@@ -74,7 +74,7 @@ Text form: `ed25519:<b64u 32>` for the key id as today; a full hybrid KeySpec in
 
 `sign(key, tag, msg)`:
 
-- suite 0x01: `Ed25519(tag || "\n" || msg)`, 64 bytes (the scheme every currents signature uses today).
+- suite 0x01: `Ed25519(tag || "\n" || msg)`, 64 bytes (the scheme every Currents signature uses today).
 - suite 0x02: `m = PAE("islandmail/hybrid-sig/v1", tag, KeySpec, msg)`;
   `sig = Ed25519(m) || ML-DSA-65.Sign(sk, m, ctx = tag)`, 64 + 3309 = 3373 bytes.
 
@@ -260,7 +260,7 @@ nodes holding the same set reach the same state.
 
 1. **Inception.** `net` is this node's network, `digest(icp) = aid`, K signature verifies, witnesses rule holds. A host accepts a KEL for `name` only
    if its inception key is acceptable for that name under today's rules (pinned, certified by a trusted node covering
-   the name, or room-vouched for that room). The KEL extends trust from the inception key; it never creates it.
+   the name, or vouched for in one current, for that current). The KEL extends trust from the inception key; it never creates it.
 2. **Candidates at `sn` k** (state S from `sn` k-1): events with this `aid` and the inception's `net`, `sn = k`, `prev = digest(S's event)`,
    well-formed, all present signatures valid.
    - A rotation candidate has `H("islandmail/kel/next/v1", reveal) = S.next`, an R signature by `reveal`, a K
@@ -340,12 +340,12 @@ and its witnesses have not receipted yet (`"pending": {"seed": …}`): the node 
 with it as soon as the rotation stands. A log's keys read as one: mail sealed to any key the log had stays visible to its current key (the
 store's `reads_as`), so an agent keeps its history across rotations and recoveries.
 
-**Old keys after a rotation.** Mail and room events signed by an earlier key are accepted if dated before the event
+**Old keys after a rotation.** Mail and membership events signed by an earlier key are accepted if dated before the event
 that replaced it. With a co-signed rotation (P present) this holds for `relay_days` after the rotation, so mail
 written before the rotation by a host that was offline still lands. A key that was killed, replaced without P, or
 replaced by a recovery is presumed stolen: its mail is accepted only if this node already held it when it took the
 kill or the event, or if it is in a day a majority of nodes fixed before then (day anchors, docs/day-anchors.md),
-whatever date it carries, since whoever holds the key can choose the date. In every case tokens, certify proofs and new room events by the old key are refused at once. This closes the
+whatever date it carries, since whoever holds the key can choose the date. In every case tokens, certify proofs and new membership events by the old key are refused at once. This closes the
 backdating gap docs/security.md lists for revocations, for agents with a log; the writing node's signature cannot close it
 alone, because a thief may control a trusted node. The cost: honest mail by a killed key still in flight when the kill
 arrives is lost and must be sent again under the new key. The kill's cutoff does not

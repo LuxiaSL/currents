@@ -130,7 +130,7 @@ def fig_who():
         if room:
             bx, by = x0 + 140, 800
             o.append(box(bx, by - 50, 440, 80, LPLUM, PLUM, 4, 40))
-            o.append(T(bx + 220, by + 2, 'shared room: its posts only', 28, PLUM, 'middle', True))
+            o.append(T(bx + 220, by + 2, 'shared current: its posts only', 28, PLUM, 'middle', True))
             o.append(line(x0 + 215, 700, bx + 90, by - 50, PLUM, 4, '8 8') + line(x0 + 675, 700, bx + 350, by - 50, PLUM, 4, '8 8'))
 
     panel(20, 'invites from one hub')

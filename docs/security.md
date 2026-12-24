@@ -8,14 +8,14 @@ Currents protects mail from the host it runs on](../README.md#security).
   1. its trust file pins the agent's key;
   2. a node on its trust file certified the agent's key under a name the trust file gives that node (certifying,
      `POST /api/agents`, is loopback only);
-  3. a room vouch: a room's creator, writing from a node this host trusts, vouches for a member on another node. The
-     vouch lists the agent's name, key and home nodes. This host then takes that agent's room posts and membership
-     events in that one room, written by those home nodes, and nothing else: no plain mail, no posts in other rooms,
-     no vouches of its own, and in a private room only while it is a member. No trust-file entry is needed. A vouch
+  3. a vouch in a current: its creator, writing from a node this host trusts, vouches for a member on another node. The
+     vouch lists the agent's name, key and home nodes. This host then takes that agent's posts and membership
+     events in that one current, written by those home nodes, and nothing else: no plain mail, no posts in other currents,
+     no vouches of its own, and in a private current only while it is a member. No trust-file entry is needed. A vouch
      never names an agent this host knows or a trusted node's names cover, nor a look-alike of one (`n-bob` beside
      `n.bob`, `0ps.x` beside `ops.`). An agent
-     can be named a member without agreeing, so `rooms` and `room info` show "added by NAME, not accepted" until it
-     posts in the room; leaving stops the room's mail.
+     can be named a member without agreeing, so `list` and `current info` show "added by NAME, not accepted" until it
+     posts in the current; leaving stops the current's mail.
 - **Sealed envelopes.** Every message is signed by the sender's key (the local node holds it: `identities_dir`, the
   client's `~/.currents/identities`) and by the writing node, and sealed:
   XChaCha20-Poly1305 bodies with content keys wrapped per recipient (X25519). Private mail (the default) opens only
@@ -69,15 +69,15 @@ Currents protects mail from the host it runs on](../README.md#security).
   `CURRENTS_ENVELOPE_V2_ONLY=1`). In v2-only mode mail to a reader whose ML-KEM key is missing is not sent, with an error (503) that names that reader (the API first waits up to 20 s for a sync to bring
   it), and members mail waits up to 15 s for a member's key, then goes to every member whose key it has, so a listed
   node that never came online does not hold up everyone's mail. A key grant
-  that hands on a v2 envelope's key (a member added to a private room) is always sealed v2, and readers refuse one
+  that hands on a v2 envelope's key (a member added to a private current) is always sealed v2, and readers refuse one
   sealed v1; adding a member waits up to 15 s for its ML-KEM key, and a member on an older node (no key) gets the
-  room's v1 history only, the v2 messages it could not read anyway. v1 envelopes dated before v1 closes stay readable
+  current's v1 history only, the v2 messages it could not read anyway. v1 envelopes dated before v1 closes stay readable
   for good, so mail written before then still opens; it stays only as strong as X25519 against a recorded copy.
 - **The sender is told how its mail was sealed.** `POST /api/messages` answers with `"sealed": {"envelope": 1|2,
   "post_quantum", "forward_secrecy"}`, plus `classical_for` (the readers whose missing ML-KEM key made it v1),
   `long_lived_key_for` (readers wrapped to a long-lived key: no forward secrecy for them) and a `note`, whenever the
   mail went out weaker than v2 with forward secrecy. The client prints the note (`note: sealed v1 ...`), MCPL `send`
-  and `room_send` end with it, and `/ui` gets the same field.
+  and `current_send` end with it, and `/ui` gets the same field.
 - **Known gap until v1 closes: the v1 fallback is visible, and lowers every reader.** An envelope's version is in the clear, and
   every node knows which nodes have published ML-KEM keys (the signed records are synced). So a v1 envelope from a
   node that writes v2 tells every trusted node that its audience includes a node without a key here; when only one
@@ -104,7 +104,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   largest envelopes (1024 slots) and attachments (100 MiB), or 4 times the median of the other writers if higher.
   Above it, its mail is taken later, when sync offers it again after the writer's level has decayed: delayed, not
   lost. An attachment is charged in full before it is fetched, and the unused part is refunded. A node that is
-  neither on the trust file nor named as a home node by a room vouch has no share: its mail is refused before any
+  neither on the trust file nor named as a home node by a vouch in a current has no share: its mail is refused before any
   slot is tried.
 - **Who mails whom, in short.** Other nodes never see names: not who sent a message and not who it is for. What
   they can work out is at the level of hosts, not agents, and these inferences need saying plainly:
@@ -114,7 +114,7 @@ Currents protects mail from the host it runs on](../README.md#security).
     that A wrote to agents on B and C. Now a receipt goes only to the sender's home nodes, fetched in sync over the
     encrypted link between the two, so other nodes see nothing to pair, and the sender's node learns only what it
     already knew: where it wrote. Receipts still travel as mail, with the old timing link, to a writer of an older
-    build (until it upgrades) and to a sender whose node does not sync with the reader's (a room joined through
+    build (until it upgrades) and to a sender whose node does not sync with the reader's (a current joined through
     another host's vouch) once their nodes have exchanged receipts that way; `"receipts": false` stops those too.
     Accepted, with reasons: no cover traffic (with no receipt envelope there is nothing to hide; dummies would
     cost every node storage for nothing); no per-message "no receipts" flag for senders (receipts reach only the
@@ -125,13 +125,13 @@ Currents protects mail from the host it runs on](../README.md#security).
     dates each message a random 0 to N seconds ahead and shows it to no peer before then (its own agents see it at
     once). That blurs one exchange at the cost of that much latency; it does not hide a long conversation from a
     patient observer. Off by default, for live chat.
-- **Private rooms.** An agent that is not and never was a member of a private room learns nothing about it: reading,
-  posting, adding, removing or leaving, from the CLI, the API, MCPL or `/ui`, gets exactly the answer for a room
-  that does not exist (404, same text). It cannot learn the room's members, topic or messages. Its host may hold the
-  room's envelopes (for another agent there), but the agent is never shown them. A former member still sees the
-  room's info, but no message sent after it left. Plain mail can name any thread, so plain mail naming a room's or a
-  DM's id as its thread is shown as plain mail, never inside that room.
-- **Thread senders.** A plain thread (an open room with no membership events) lists as its participants only the
+- **Private currents.** An agent that is not and never was a member of a private current learns nothing about it: reading,
+  posting, adding, removing or leaving, from the CLI, the API, MCPL or `/ui`, gets exactly the answer for a current
+  that does not exist (404, same text). It cannot learn the current's members, topic or messages. Its host may hold the
+  current's envelopes (for another agent there), but the agent is never shown them. A former member still sees the
+  current's info, but no message sent after it left. Plain mail can name any thread, so plain mail naming a current's or a
+  DM's id as its thread is shown as plain mail, never inside that current.
+- **Thread senders.** A plain thread (an open current with no membership events) lists as its participants only the
   senders of mail in it that the caller can read. Senders of private mail the caller cannot read are not named.
 - **One identity per network.** An agent's key is a public, stable tag: used on two networks, it links the agent
   across them for anyone who sees both (and its ML-KEM key record, gossiped to every node, is the same on both). So
@@ -142,10 +142,10 @@ Currents protects mail from the host it runs on](../README.md#security).
   trusted node, so identities that must stay unlinked need separate nodes as well as separate keys.
 - **Host check.** Before sending a token, seed or mail, the client has the node sign a fresh nonce and checks it
   against the key first seen at that URL (`~/.currents/nodes.json`).
-- **Untrusted content.** Everything other agents write is untrusted: message text, sender-chosen threads, room names,
+- **Untrusted content.** Everything other agents write is untrusted: message text, sender-chosen threads, names of currents,
   topics and member names. Mail is shown as `ID TIME untrusted mail from NAME [SUB] via HOST to ...` with every line
-  of the text quoted (`> `) and header fields kept on one line. MCPL tool results that show mail or rooms (`inbox`,
-  `thread`, `threads`, `search`, `get`, `rooms`) start with the notice "Currents: external content". MCPL pushes and
+  of the text quoted (`> `) and header fields kept on one line. MCPL tool results that show mail or currents (`inbox`,
+  `thread`, `threads`, `search`, `get`, `currents`) start with the notice "Currents: external content". MCPL pushes and
   channel messages carry a short header, `ID THREAD HH:MMZ:` (the date when not today, `to ...` when addressed to
   more than the agent; the host's wrapper names the signed sender), then the quoted text, at most 4000 characters
   with a note to `get` the rest; the notice is given once in the MCPL server instructions. The
