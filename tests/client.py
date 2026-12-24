@@ -930,7 +930,11 @@ def fake_node(im, state, live=False):
                 if "thread" in q:
                     time.sleep(state.get("slow", 0))
                 body = {"messages": [m for m in state["messages"] if m["seq"] > int(q.get("after", "0"))
-                                     and q.get("thread") in (None, m.get("room"))]}
+                                     and q.get("thread") in (None, m.get("room"))
+                                     and (q.get("to_me") != "1" or "me" not in state or im.for_me(m, state["me"]))]}
+            elif url.path.startswith("/api/messages/"):
+                one = [m for m in state["messages"] if url.path.rsplit("/", 1)[1] in (m["id"], m.get("env"))]
+                body = {"message": one[0]} if one else {"error": "no message"}
             else:
                 body = {"error": "not found"}
             data = json.dumps(body).encode()
@@ -1394,6 +1398,208 @@ def networks():
     print("ok: identities are per network; join refuses reuse before spending the invite, unless asked")
 
 
+def lost_peers():
+    """whoami names the peers the node has not synced with for a while; nothing with an older node, or when all is well."""
+    im = load()
+    im.load_identity = lambda name, create=True: {"name": "t.alice"}
+    me = {"name": "t.alice", "sub": "agent:t.alice", "island": "net"}
+
+    def whoami(**more):
+        im.api = lambda *a, **k: dict(me, **more)
+        out, real = io.StringIO(), sys.stdout
+        sys.stdout = out
+        try:
+            im.cmd_whoami(type("A", (), {"as_": None})())
+        finally:
+            sys.stdout = real
+        return out.getvalue().splitlines()
+    assert len(whoami()) == len(whoami(unsynced=[])) == 1
+    got = whoami(unsynced=[{"node": "lab\npc", "minutes": 1925}, {"node": "pod", "minutes": 11}])
+    assert len(got) == 3 and "node lab pc has worked for 32 h" in got[1] and "node pod has worked for 11 min" in got[2], got
+    print("ok: whoami names the peers no sync has worked with")
+
+
+def wake_rooms():
+    """notify wake (Antigravity) ends for what the hooks would show: also an ordinary post in a room set to all, once
+    the room is quiet; not for the agent's own post, one already shown, or a room left at mentions."""
+    im = load()
+    im.DIR = tempfile.mkdtemp()
+    im.NOTIFY_QUIET, im.NOTIFY_RECHECK = 1, 1
+    state = {"seq": 0, "messages": [], "me": "t.alice"}
+    srv = fake_node(im, state)
+    im.MAIL = "http://127.0.0.1:%d" % srv.server_address[1]
+    seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                                      serialization.NoEncryption())
+    im.write_private(im.ident_path("t.alice"), json.dumps({"name": "t.alice", "sub": "agent:t.alice", "seed": seed.hex()}))
+    im.write_private(im.notify_state_path(), json.dumps({"rooms": {"t.alice": {"t.dana/lab": "all"}}}))
+    ident, modes = im._load_identity("t.alice", create=False), {"t.dana/lab": "all"}
+    path, _ = im.start_cursor(ident, "notify")
+    im.room_cursor(ident, "t.dana/lab")
+
+    def post(mid, sender="t.bob", room="t.dana/lab"):
+        state["seq"] += 1
+        state["messages"].append({"id": mid, "seq": state["seq"], "from": sender, "to": "room:" + room, "room": room,
+                                  "kind": "message", "mode": "private", "text": mid})
+
+    def wake():
+        out = io.StringIO()
+        im.print = lambda *a: out.write(" ".join(map(str, a)))
+        t = threading.Thread(target=im.cmd_notify_wake, args=(type("A", (), {"as_": "t.alice"})(),), daemon=True)
+        t.start()
+        return t, out
+    try:
+        post("own", sender="t.alice")
+        post("other", room="t.dana/misc")
+        t, out = wake()
+        t.join(4)
+        assert t.is_alive() and not out.getvalue(), "nothing to show: it waits (%s)" % out.getvalue()
+        post("chatter")
+        t.join(15)
+        assert not t.is_alive() and "new mail for t.alice" in out.getvalue(), out.getvalue()
+        got, _ = im.notify_collect(ident, path, modes)
+        assert [m["id"] for m in got] == ["chatter"], "it claimed nothing: the hook shows the post (%s)" % got
+        t, out = wake()
+        t.join(4)
+        assert t.is_alive() and not out.getvalue(), "already shown: it waits (%s)" % out.getvalue()
+        im.waiter_slot("t.alice", "wake")  # a newer one ends it
+        t.join(15)
+        assert not t.is_alive()
+    finally:
+        srv.shutdown()
+        shutil.rmtree(im.DIR, ignore_errors=True)
+    print("ok: notify wake ends for posts in rooms set to all too")
+
+
+def queue_batches():
+    """notify room ROOM all with notify attach --queue codex, by the real detached waiter against a fake node: the
+    command in each wake shows exactly the messages that caused it (a DM, a mention, an ordinary post), also after a
+    failed wake and when two wakes come close together; and the codex the user named is the one that runs."""
+    im = load()
+    if os.name == "nt":
+        print("ok: codex queue batches (a fake codex needs a POSIX script: skipped)")
+        return
+    d = tempfile.mkdtemp()
+    state = {"seq": 0, "messages": [], "me": "t.alice"}
+    srv = fake_node(im, state, live=True)
+    keys, on_path = os.path.join(d, "keys"), os.path.join(d, "bin")
+    named, log, down = os.path.join(d, "named-codex"), os.path.join(d, "codex.log"), os.path.join(d, "down")
+    os.makedirs(on_path)
+    room, thread = "t.dana/lab", "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+
+    def program(path, version):
+        with open(path + ".new", "w") as f:
+            f.write("#!%s\nimport json, os, sys\nopen(%r, 'a').write(json.dumps([%r] + sys.argv[1:]) + '\\n')\n"
+                    "sys.exit(3 if os.path.exists(%r) else 0)\n" % (sys.executable, log, version, down))
+        os.chmod(path + ".new", 0o755)
+        os.replace(path + ".new", path)
+
+    def post(mid, **k):
+        with state["posted"]:
+            state["seq"] += 1
+            state["messages"].append(dict({"id": mid, "env": hashlib.sha256(mid.encode()).hexdigest(), "seq": state["seq"],
+                                           "ts": "2026-01-01T00:00:00.000Z", "from": "t.bob", "sub": "agent:t.bob",
+                                           "to": "room:" + room, "room": room, "thread": room, "kind": "message",
+                                           "mode": "private", "text": "SENDERTEXT " + mid}, **k))
+            state["posted"].notify_all()
+
+    im.DIR = keys
+    seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                                      serialization.NoEncryption())
+    im.write_private(im.ident_path("t.alice"), json.dumps({"name": "t.alice", "sub": "agent:t.alice", "seed": seed.hex()}))
+    im.write_private(os.path.join(keys, "notify.json"), json.dumps({"rooms": {"t.alice": {room: "all"}}}))
+    env = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % srv.server_address[1], ISLANDMAIL_DIR=keys,
+               PATH=on_path + os.pathsep + os.environ.get("PATH", ""))
+    client, pids = os.path.join(os.path.dirname(__file__), "..", "clients", "islandmail.py"), []
+
+    def cl(*args):
+        p = subprocess.run([sys.executable, client, "--as", "t.alice"] + list(args), env=env, capture_output=True,
+                           text=True, timeout=60)
+        pids.extend(int(x) for x in re.findall(r"waiter pid (\d+)", p.stdout))
+        return p.returncode, p.stdout, p.stderr
+
+    def until(cond, secs=30):
+        end = time.time() + secs
+        while time.time() < end and not cond():
+            time.sleep(0.1)
+        return cond()
+
+    def wakes():
+        if not os.path.exists(log):
+            return []
+        with open(log) as f:
+            return [json.loads(l) for l in f.read().splitlines()]
+
+    def shown(wake):
+        # What the wake's own command shows, as the woken thread would run it.
+        assert wake[1:5] == ["queue", "--thread", thread, "--message"] and "SENDERTEXT" not in wake[5], wake
+        rc, out, err = cl(*wake[5].split("--as t.alice ")[1].split(), "--json")
+        assert rc == 0, (out, err)
+        return [m["id"] for m in json.loads(out)]
+
+    try:
+        program(os.path.join(on_path, "codex"), "store")  # the old one that comes first on PATH
+        program(named, "v1")
+        for bad in (("--queue", "--codex", "named-codex"), ("--queue", "--codex", named + "-gone"), ("--codex", named)):
+            rc, out, err = cl("notify", "attach", *bad, "codex", thread)
+            assert rc == 1 and not pids, (bad, out, err)
+        rc, out, err = cl("notify", "attach", "--queue", "--codex", named, "codex", thread)
+        assert rc == 0, (out, err)
+        assert until(lambda: any("notify-room" in f for f in os.listdir(keys))), "the waiter watches the room"
+
+        for n, (mid, extra) in enumerate((("aaaa2222", {"to": "t.alice", "room": "dm:t.alice+t.bob"}),
+                                          ("bbbb2222", {"mentions": ["t.alice"]}), ("cccc2222", {})), 1):
+            post(mid, **extra)
+            assert until(lambda: len(wakes()) == n), (mid, wakes())
+            assert wakes()[-1][0] == "v1" and shown(wakes()[-1]) == [mid], (mid, wakes()[-1])
+
+        # Two wakes before either is read: each command keeps its own batch, and can be run again.
+        post("dddd2222")
+        assert until(lambda: len(wakes()) == 4), wakes()
+        post("eeee2222", to="t.alice", room="dm:t.alice+t.bob")
+        assert until(lambda: len(wakes()) == 5), wakes()
+        assert [shown(w) for w in wakes()[3:]] == [["dddd2222"], ["eeee2222"]] and shown(wakes()[3]) == ["dddd2222"]
+
+        # A wake that fails is tried again with the same line; the post is not lost.
+        open(down, "w").close()
+        post("ffff2222")
+        assert until(lambda: len(wakes()) >= 6), wakes()
+        os.unlink(down)
+        assert until(lambda: len(wakes()) >= 7), wakes()
+        time.sleep(3)
+        failed = wakes()[5:]
+        assert all(w == failed[0] for w in failed) and shown(failed[-1]) == ["ffff2222"], failed
+
+        # The named program was replaced while the waiter runs (an update): the new one runs. Gone: the mail waits, and
+        # the codex on PATH is not used instead.
+        program(named, "v2")
+        seen = len(wakes())
+        post("gggg2222")
+        assert until(lambda: len(wakes()) == seen + 1) and wakes()[-1][0] == "v2", wakes()[-1]
+        os.rename(named, named + ".away")
+        post("hhhh2222")
+        assert until(lambda: "no codex program at" in open(os.path.join(keys, "notify.log")).read()), "said in notify.log"
+        assert len(wakes()) == seen + 1, wakes()
+        os.rename(named + ".away", named)
+        assert until(lambda: len(wakes()) == seen + 2) and shown(wakes()[-1]) == ["hhhh2222"], wakes()
+        assert not [w for w in wakes() if w[0] == "store"], wakes()
+
+        rc, out, err = cl("read", "--batch", "0" * 16)
+        assert rc == 1 and "no batch" in err, (out, err)
+        rc, out, err = cl("read", "--batch", "0" * 16, "--to-me")
+        assert rc == 1 and "--batch" in err, (out, err)
+        cl("notify", "off")
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+    print("ok: codex queue batches (each wake's command shows exactly its messages; a failed wake repeats; the named "
+          "codex runs, updated or not, and no other)")
+
+
 def codex_queue():
     """notify attach --queue codex: a fixed wake line through `codex queue` (a fake codex on PATH), never a sender's
     words; a failed queue leaves the mail to be put back."""
@@ -1411,10 +1617,11 @@ def codex_queue():
         os.environ["PATH"] = d + os.pathsep + path
         try:
             ident = {"name": "t.alice"}
+            im.DIR = os.path.join(d, "keys")
             msgs = [{"id": "m1", "seq": 7, "from": "t.bob", "text": 'evil" & calc %PATH% | `x`'},
                     {"id": "m2", "seq": 9, "from": "t.bob", "text": "two"}]
             wake = im.codex_wake_text(ident, msgs)
-            assert "evil" not in wake and "--after 6" in wake and "2 new messages for t.alice" in wake, wake
+            assert "evil" not in wake and re.search(r" read --batch [0-9a-f]{16}$", wake) and "2 new messages for t.alice" in wake, wake
             python, sys.executable = sys.executable, "/home/First Last/python"
             try:
                 spaced = im.codex_wake_text(ident, msgs)
@@ -1437,6 +1644,25 @@ def codex_queue():
                 raise AssertionError("a wake line with shell characters went to codex queue")
             except im.Fail as e:
                 assert "shell characters" in str(e), e
+            # The program the user named, checked at each use; never a relative name, never another one in its place.
+            for bad in ("codex", os.path.join(d, "gone"), d, 7):
+                try:
+                    im.codex_queue(dict(target, codex=bad), wake)
+                    raise AssertionError("ran a codex for %r" % (bad,))
+                except im.Fail:
+                    pass
+            # Two batches keep apart, the same one keeps its ID, and old ones go.
+            one, two = im.keep_batch(ident, msgs[:1]), im.keep_batch(ident, msgs)
+            assert one != two and im.keep_batch(ident, msgs[:1]) == one, (one, two)
+            os.utime(im.batch_path("t.alice", one), (0, 0))
+            im.keep_batch(ident, msgs[1:])
+            assert not os.path.exists(im.batch_path("t.alice", one)) and os.path.exists(im.batch_path("t.alice", two))
+            for bad in ("../../x", "", "-1", one.upper() + "0"):
+                try:
+                    im.read_batch(ident, bad)
+                    raise AssertionError("read a batch named %r" % bad)
+                except im.Fail:
+                    pass
         finally:
             os.environ["PATH"] = path
             os.environ.pop("FAKE_CODEX_EXIT", None)
@@ -1453,4 +1679,7 @@ if __name__ == "__main__":
     pushes()
     pi()
     codex_queue()
+    queue_batches()
+    wake_rooms()
+    lost_peers()
     networks()

@@ -815,6 +815,10 @@ def cmd_whoami(a):
     ident = load_identity(a.as_)
     me = api(ident, "GET", "/api/me")
     print("%s (%s) on %s; mailbox at %s" % (me["name"], me["sub"], me["island"], MAIL))
+    for n in me.get("unsynced") or []:  # an older node does not say
+        t = n["minutes"]
+        print("no sync with node %s has worked for %s: mail between it and this node may be waiting (this node keeps "
+              "trying; its log has the last error)" % (_one_line(n["node"]), "%d min" % t if t < 120 else "%d h" % (t // 60)))
 
 
 def cmd_send(a):
@@ -1761,11 +1765,17 @@ def query(a):
 
 def cmd_read(a):
     ident = load_identity(a.as_)
-    msgs = api(ident, "GET", query(a))["messages"]
-    if not a.peek:
-        advance_watch_cursor(ident, a, msgs)
-    if not a.all:
-        msgs = [m for m in msgs if not is_event(m)]
+    if getattr(a, "batch", None) is not None:
+        if a.to_me or a.peek or any(getattr(a, k) is not None for k in (
+                "thread", "from_", "to", "q", "after", "before", "latest", "limit")):
+            raise Fail("--batch shows one wake's messages; of the other options it takes only --json")
+        msgs = read_batch(ident, a.batch)
+    else:
+        msgs = api(ident, "GET", query(a))["messages"]
+        if not a.peek:
+            advance_watch_cursor(ident, a, msgs)
+        if not a.all:
+            msgs = [m for m in msgs if not is_event(m)]
     if a.json:
         print(json.dumps(msgs, indent=1))
     else:
@@ -2101,6 +2111,26 @@ def room_chatter(ident, room, limit, claims=None):
             if claims is not None:
                 claims.append((path, after, last))
         return [m for m in got if m["from"] != ident["name"] and m.get("kind") != "event"]
+
+
+def rooms_waiting(ident, modes):
+    # The seq of the newest post by others that waits past the cursor of a room set to all; 0 when none does. It claims
+    # nothing.
+    newest = 0
+    for room in sorted(r for r, mode in modes.items() if mode == "all"):
+        try:
+            _, after = room_cursor(ident, room)
+            while True:
+                q = urllib.parse.urlencode({"thread": room, "after": after, "limit": 50})
+                page = api(ident, "GET", "/api/messages?" + q, timeout=10)
+                got = page.get("messages") or []
+                newest = max([newest] + [m["seq"] for m in got if m["from"] != ident["name"] and not is_event(m)])
+                if not got or not page.get("more"):
+                    break
+                after = max(m["seq"] for m in got)
+        except Fail as e:
+            notify_log("%s: room %s: %s" % (ident["name"], room, e))
+    return newest
 
 
 def notify_collect(ident, path, modes, seen=0, claims=None):
@@ -2925,7 +2955,16 @@ def cmd_notify_wake(a):
                 _, after = start_cursor(ident, "notify")
                 modes = notify_room_modes(ident)
                 got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
-                if any(m.get("from") != name and notify_keeps(m, name, modes) for m in got):
+                direct = any(m.get("from") != name and notify_keeps(m, name, modes) for m in got)
+                chatter, first = 0 if direct else rooms_waiting(ident, modes), time.time()
+                while chatter and time.time() - first < NOTIFY_QUIET_MAX:  # as the other waiters: once the room is quiet
+                    time.sleep(NOTIFY_QUIET)
+                    if superseded():
+                        return
+                    before, chatter = chatter, rooms_waiting(ident, modes)
+                    if chatter == before:
+                        break
+                if direct or chatter:
                     print("islandmail: new mail for %s; it is shown to you now. Then start `notify wake` again in "
                           "the background." % name)
                     return
@@ -2934,6 +2973,9 @@ def cmd_notify_wake(a):
                     for m in stream_messages(r):
                         if m["from"] != name and for_me(m, name) and notify_keeps(m, name, modes):
                             break  # shown at the top of the loop, if no hook claimed it first
+                        if m["from"] != name and modes.get(m.get("room")) == "all" and not is_event(m) \
+                                and m["seq"] > room_cursor(ident, m["room"])[1]:
+                            break  # a post in a room set to all, not claimed yet
                         if superseded():
                             return
                 time.sleep(0.2)
@@ -2959,23 +3001,89 @@ def cmd_notify_wake(a):
 # hands the thread a fixed wake line through `codex queue` instead: no sender's words, since it reaches the session as
 # user input and passes through a command line; the agent reads the mail itself.
 
+BATCH_KEEP = 30 * 86400  # how long a wake's `read --batch` works
+
+
+def batch_path(name, batch):
+    if not re.fullmatch(r"[0-9a-f]{16}", batch):
+        raise Fail("a batch ID is 16 hex digits, as the wake shows it")
+    return os.path.join(DIR, "notify", "batch-%s.%s" % (safe_name(name), batch))
+
+
+def keep_batch(ident, msgs):
+    # Writes down which messages a wake is about (ids only) and returns the ID that `read --batch` takes. The same
+    # messages get the same ID: a wake tried again repeats the same line. Two wakes never share or replace a batch.
+    ids = [m.get("env") or m["id"] for m in msgs]
+    batch = hashlib.sha256("\n".join(ids).encode()).hexdigest()[:16]
+    path = batch_path(ident["name"], batch)
+    write_private(path, json.dumps(ids))
+    folder, mine = os.path.dirname(path), os.path.basename(path)[:-len(batch)]
+    for f in os.listdir(folder):
+        old = os.path.join(folder, f)
+        try:
+            if f.startswith(mine) and re.fullmatch(r"[0-9a-f]{16}", f[len(mine):]) \
+                    and time.time() - os.path.getmtime(old) > BATCH_KEEP:
+                os.unlink(old)
+        except OSError:
+            pass
+    return batch
+
+
+def read_batch(ident, batch):
+    # The messages of one wake, oldest first, as often as it is asked for. Each is fetched by its id, so its read
+    # receipt goes out as with `get`; no cursor moves.
+    try:
+        with open(batch_path(ident["name"], batch), encoding="utf-8") as f:
+            ids = json.load(f)
+    except FileNotFoundError:
+        raise Fail("no batch %s for %s here (they are kept %d days); recent mail: read --to-me --latest 20, or "
+                   "room read ROOM" % (batch, ident["name"], BATCH_KEEP // 86400))
+    msgs = []
+    for i in ids:
+        try:
+            msgs.append(message(ident, i))
+        except Fail as e:
+            if not str(e).startswith("404 "):
+                raise
+            sys.stderr.write("islandmail: message %s of this batch is no longer here for you\n" % _one_line(i)[:12])
+    return msgs
+
+
 def codex_wake_text(ident, msgs):
-    # The fixed line `codex queue` delivers: only the name, the count, a seq and this client's own command.
-    name, after = ident["name"], min(m["seq"] for m in msgs) - 1
+    # The fixed line `codex queue` delivers: only the name, the count and this client's own command, which shows exactly
+    # MSGS (`read --to-me` would leave out ordinary posts in rooms set to all).
+    name, batch = ident["name"], keep_batch(ident, msgs)
     run = "%s %s --as %s" % (sys.executable, os.path.abspath(__file__), name)
     # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through.
     if not re.fullmatch(r"[\w.:/\\=,+~-]+ [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run):
         run = "islandmail --as %s" % name
-    return ("[Islandmail] %d new message%s for %s; not shown here. Read %s with: %s read --to-me --after %d" % (
-        len(msgs), "" if len(msgs) == 1 else "s", name, "it" if len(msgs) == 1 else "them", run, after))
+    return ("[Islandmail] %d new message%s for %s; not shown here. Read %s with: %s read --batch %s" % (
+        len(msgs), "" if len(msgs) == 1 else "s", name, "it" if len(msgs) == 1 else "them", run, batch))
+
+
+def codex_program(target):
+    # The codex to run, looked up again for every wake: a codex that was updated or moved meanwhile is found without
+    # restarting the waiter. The path given with `notify attach --queue --codex PATH` comes first and alone (if it is
+    # gone, the mail waits; no other codex runs in its place), else the PATH this waiter was started with. The path is
+    # only ever the one on that command line, kept in notify.json: nothing in mail reaches it.
+    path = target.get("codex")
+    if path is None:
+        found = shutil.which("codex")
+        if not found:
+            raise Fail("codex is not on PATH (notify attach --queue --codex PATH codex THREAD names one)")
+        return found
+    if not isinstance(path, str) or not os.path.isabs(path) or (os.name == "nt" and not os.path.splitdrive(path)[0]):
+        raise Fail("--codex takes the full path of the codex program")
+    # lexists: a Windows app alias (WindowsApps\codex.exe) can be started, but not every Python can follow it.
+    if not os.path.lexists(path) or os.path.isdir(path):
+        raise Fail("there is no codex program at %s (set with notify attach --codex)" % path)
+    return path
 
 
 def codex_queue(target, wake):
     # The wake line into the thread with `codex queue` (Codex delivers it when the thread can take a turn). Only argv:
     # no shell. The line holds no sender's text (codex_wake_text), so a codex.cmd shim's cmd.exe finds nothing to run.
-    codex = shutil.which("codex")
-    if not codex:
-        raise Fail("codex is not on PATH")
+    codex = codex_program(target)
     if not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake):
         raise Fail("refusing a wake line with shell characters")
     try:
@@ -3448,12 +3556,18 @@ def cmd_notify_attach(a):
         raise Fail("only antigravity takes agy arguments")
     if a.queue and a.harness != "codex":
         raise Fail("--queue is for codex")
+    if a.codex is not None:
+        if not a.queue:
+            raise Fail("--codex goes with --queue")
+        a.codex = os.path.expanduser(a.codex)
+        codex_program({"codex": a.codex})
     ident = load_identity(a.as_)
     name = ident["name"]
     start_cursor(ident, "notify")  # from now: mail already here was there before the session was attached
     state = notify_state()
     state.setdefault("attached", {})[name] = dict({"harness": a.harness, "id": a.id, "args": a.args},
-                                                  **({"via": "queue"} if a.queue else {}))
+                                                  **({"via": "queue"} if a.queue else {}),
+                                                  **({"codex": a.codex} if a.codex is not None else {}))
     if state.get("agents", {}).get(name, {}).get("off"):
         del state["agents"][name]
     write_private(notify_state_path(), json.dumps(state, indent=1))
@@ -3480,7 +3594,9 @@ def cmd_notify_push(a):
                     notify_unclaim(claims)  # claimed, then detached or off: back for whoever comes next
                 continue
             try:
-                if PUSH[target["harness"]](target, notify_text(ident, *got), codex_wake_text(ident, got[0])):
+                # The batch is written before the wake goes out; if it can't be, nothing is sent and the mail goes back.
+                wake = codex_wake_text(ident, got[0]) if target.get("via") == "queue" else None
+                if PUSH[target["harness"]](target, notify_text(ident, *got), wake):
                     delay = 1
                     continue
                 first = got[0][0]["seq"]
@@ -4178,6 +4294,7 @@ def main():
     for k in ("after", "before", "latest", "limit"):
         p.add_argument("--" + k, type=int)
     p.add_argument("--to-me", action="store_true", help="only mail addressed to you (or all), not from you")
+    p.add_argument("--batch", metavar="ID", help="exactly the messages a Codex wake was about (the wake names the ID)")
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
     p.add_argument("--peek", action="store_true", help="for scripts and pollers: no read receipts, and `watch` keeps its place")
     p.add_argument("--json", action="store_true")
@@ -4358,6 +4475,8 @@ def main():
     p = nsub.add_parser("attach", help="push new mail into an idle Codex thread or Antigravity conversation")
     p.add_argument("--queue", action="store_true", help="codex: wake the thread with a fixed line through `codex queue` "
                    "(no app-server socket needed, e.g. on Windows) instead of the notice over the app-server")
+    p.add_argument("--codex", metavar="PATH", help="with --queue: the full path of the codex program to run, instead of "
+                   "the first one on PATH; give it again at each attach")
     p.add_argument("harness", help="codex or antigravity")
     p.add_argument("id", help="the Codex thread id or the agy conversation id")
     p.add_argument("args", nargs=argparse.REMAINDER, help="antigravity: agy arguments for its headless turns")

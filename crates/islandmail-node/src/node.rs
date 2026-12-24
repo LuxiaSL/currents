@@ -269,6 +269,8 @@ pub struct Node {
     pub pull: Mutex<HashSet<PublicKey>>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
+    /// The peers whose last sync failed, until one works again.
+    pub lost: Mutex<HashMap<PublicKey, crate::net::Lost>>,
     /// Row of the key grant that failed last in `retake_grants`.
     grant_failed: std::sync::atomic::AtomicI64,
     /// Held while a sync session stores what it fetched (`net::take_in_order`).
@@ -391,6 +393,7 @@ impl Node {
             pull: Mutex::new(HashSet::new()),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
+            lost: Mutex::default(),
             grant_failed: Default::default(),
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
@@ -3066,6 +3069,14 @@ impl Node {
         let named = parse_key(key).ok()
             .and_then(|k| self.members.read().unwrap().node_by_key(&k).map(|n| n.name.clone()));
         named.unwrap_or_else(|| format!("unknown node {}", key.chars().take(16).collect::<String>()))
+    }
+
+    /// The peers no sync has worked with for a while (`net::LOST_AFTER`), longest first: name and minutes.
+    pub fn lost_peers(&self, now: std::time::Instant) -> Vec<Value> {
+        let lost: Vec<_> = self.lost.lock().unwrap().iter().filter_map(|(k, l)| Some((l.long(now)?, *k))).collect();
+        let mut lost: Vec<_> = lost.into_iter().map(|(d, k)| (d.as_secs() / 60, self.host_name(&fmt_key(&k)))).collect();
+        lost.sort_by(|a, b| b.cmp(a));
+        lost.into_iter().map(|(minutes, node)| json!({ "node": node, "minutes": minutes })).collect()
     }
 }
 

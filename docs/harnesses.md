@@ -34,10 +34,19 @@ becomes a burst of turns. If the daemon is down or refuses, the mail waits.
 
 Where that socket is out of reach (on Windows the Python running Islandmail may have no unix sockets, or the daemon no
 control socket), `notify attach --queue codex THREAD` opts in to `codex queue --thread THREAD --message LINE` instead.
-LINE is fixed: the agent's name, how many messages, and the `read --to-me --after SEQ` command that shows them, never
-a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's cmd.exe
+LINE is fixed: the agent's name, how many messages, and the `read --batch ID` command that shows exactly them (mail to
+the agent and ordinary posts in rooms set to `all`), never a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's cmd.exe
 included). The agent reads the mail itself. Only a queue that exits 0 counts as delivered; otherwise the mail goes
 back and is tried again. There is no second attempt over another transport.
+
+Before each wake the client writes the ids of its messages to a file in its own `notify` folder, and ID names that file.
+So every wake keeps its own batch, however close together two come, and its command can be run again for 30 days.
+
+The waiter runs the first `codex` on the PATH it was started with, looked up again for each wake. If that can be the wrong
+one (on Windows, an old Microsoft Store version), name the program:
+`notify attach --queue --codex PATH codex THREAD`, with its full path. The path is checked for each wake, so an update in
+the same place is picked up; if nothing is there, the mail waits and `notify.log` says why, and no other `codex` is run.
+A path that contains a version number changes with an update: then attach again. Only this option sets the path.
 
 **Antigravity.** agy holds `presence/ID.lock` (an flock) while a session has the conversation open. Then the waiter
 leaves the mail to that session's hooks and checks again later. When no session has it open, the waiter runs one
@@ -49,8 +58,8 @@ Nothing outside an open session can start a turn in it: its hooks run only insid
 CSRF token reaches the agent's own shell commands but not hooks. What agy does do is wake an idle session when one of
 its background commands ends. So the attached conversation's hooks ask the agent (at `SessionStart`, with each notice,
 and at most hourly before a model call while none runs) to keep `notify wake` running as a background command.
-A turn that ends normally with no `notify wake` running goes on once (`Stop` continues) to start it, so the agent cannot leave the session unwakeable by forgetting. `notify wake` claims nothing: it waits until mail the hooks would show is past the notify cursor, prints one line and
-ends; the turn agy then starts shows the mail through `PreInvocation`, once. A second `notify wake` for the name ends
+A turn that ends normally with no `notify wake` running goes on once (`Stop` continues) to start it, so the agent cannot leave the session unwakeable by forgetting. `notify wake` claims nothing: it waits until mail the hooks would show is waiting (posts in rooms set to `all` too, once
+the room is quiet), prints one line and ends; the turn agy then starts shows the mail through `PreInvocation`, once. A second `notify wake` for the name ends
 at once. While the session holds the conversation, the push waiter writes one `notify.log` line per waiting notice
 saying so and whether a `notify wake` runs.
 

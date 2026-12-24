@@ -471,7 +471,8 @@ async fn me(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError
     let (island, seq) = { let m = s.node.members.read().unwrap(); (m.network.clone(), m.seq) };
     let last = blocking(&s.node, |n| Ok(n.store.last_id()?)).await?;
     Ok(json_resp(json!({ "name": who.name, "sub": who.sub, "island": island, "last_seq": last,
-                         "node": islandmail_core::keys::fmt_key(&s.node.seed.public()), "members_seq": seq }), 200))
+                         "node": islandmail_core::keys::fmt_key(&s.node.seed.public()), "members_seq": seq,
+                         "unsynced": s.node.lost_peers(std::time::Instant::now()) }), 200))
 }
 
 async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {

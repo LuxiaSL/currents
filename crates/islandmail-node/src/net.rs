@@ -16,7 +16,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, Se
 use iroh_gossip::api::{Event, GossipSender};
 use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 use iroh_gossip::proto::{HyparviewConfig, TopicId};
-use islandmail_core::keys::parse_key;
+use islandmail_core::keys::{fmt_key, parse_key, PublicKey};
 use islandmail_core::Envelope;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
@@ -768,6 +768,106 @@ struct Compared {
     at: std::time::Instant,
 }
 
+/// How long every sync with a peer must fail before the log (a warning) and `whoami` say so.
+pub const LOST_AFTER: Duration = Duration::from_secs(600);
+/// The warning comes again after this long, as long as no sync works.
+const LOST_AGAIN: Duration = Duration::from_secs(6 * 3600);
+
+/// A peer whose syncs have all failed since `since`.
+pub struct Lost {
+    since: std::time::Instant,
+    warned: Option<std::time::Instant>,
+    /// A failure was logged at info because the peer was scoped then. It may have failed before it was scoped.
+    told_scoped: bool,
+    /// This node has an address or a relay to dial it at, or has synced with it before. For any other peer (one that
+    /// can only dial us) failing is the normal state, and nothing is said.
+    dialable: bool,
+}
+
+impl Lost {
+    /// For how long, once that is worth telling.
+    pub fn long(&self, now: std::time::Instant) -> Option<Duration> {
+        Some(now.saturating_duration_since(self.since)).filter(|d| self.dialable && *d >= LOST_AFTER)
+    }
+
+    /// The same when a warning is due, which counts as given.
+    fn warn(&mut self, now: std::time::Instant) -> Option<Duration> {
+        let long = self.long(now)?;
+        if self.warned.is_some_and(|at| now.saturating_duration_since(at) < LOST_AGAIN) { return None; }
+        self.warned = Some(now);
+        Some(long)
+    }
+}
+
+/// Logs how a sync with `peer` that began at `began` ended, and keeps `Node::lost`.
+fn note_sync(node: &Node, peer: EndpointId, dialable: bool, began: std::time::Instant, now: std::time::Instant, ended: &Result<usize, String>) {
+    let key: &PublicKey = peer.as_bytes();
+    let (id, scoped) = (peer.fmt_short(), node.members.read().unwrap().is_scoped(key));
+    let error = match ended {
+        Ok(new) => {
+            if *new > 0 { tracing::info!("periodic sync with {id}: {new} new"); }
+            // A scoped node gets mail only through sync (no gossip), so a failing sync with one is logged at info at
+            // once: its first failure, and when it works again (the failures in between stay at debug).
+            match node.lost.lock().unwrap().remove(key) {
+                Some(l) if scoped && l.told_scoped => tracing::info!("periodic sync with scoped node {id} works again"),
+                Some(l) if l.warned.is_some() => tracing::info!("periodic sync with {id} works again after {} min",
+                                                                 now.saturating_duration_since(l.since).as_secs() / 60),
+                _ => {}
+            }
+            return;
+        }
+        Err(e) => e,
+    };
+    let (first, long) = {
+        let mut lost = node.lost.lock().unwrap();
+        let l = lost.entry(*key).or_insert(Lost { since: began, warned: None, told_scoped: false, dialable });
+        l.dialable = dialable;
+        let first = scoped && !l.told_scoped;
+        l.told_scoped |= scoped;
+        (first, l.warn(now))
+    };
+    if first {
+        tracing::info!("periodic sync with {id} failed (scoped node; later failures at debug): {error}");
+    } else {
+        tracing::debug!("periodic sync with {id} failed: {error}");
+    }
+    if let Some(long) = long {
+        tracing::warn!("no sync with {} ({id}) has worked for {} min, so mail between it and this node may be waiting; \
+                        still trying. Last error: {error}", node.host_name(&fmt_key(key)), long.as_secs() / 60);
+    }
+}
+
+/// The running sync sessions. A session that panicked ends like any other: were its peer still taken for busy, it would
+/// not be dialled again until the node restarts.
+struct Sessions<T> {
+    running: tokio::task::JoinSet<T>,
+    peers: HashMap<tokio::task::Id, EndpointId>,
+}
+
+impl<T: Send + 'static> Sessions<T> {
+    fn new() -> Self {
+        Sessions { running: tokio::task::JoinSet::new(), peers: HashMap::new() }
+    }
+
+    fn has(&self, peer: &[u8; 32]) -> bool {
+        self.peers.values().any(|p| p.as_bytes() == peer)
+    }
+
+    fn start(&mut self, peer: EndpointId, session: impl std::future::Future<Output = T> + Send + 'static) {
+        let id = self.running.spawn(session).id();
+        self.peers.insert(id, peer);
+    }
+
+    /// The next session that has ended, if any.
+    fn ended(&mut self) -> Option<(EndpointId, Result<T, tokio::task::JoinError>)> {
+        let (id, out) = match self.running.try_join_next_with_id()? {
+            Ok((id, out)) => (id, Ok(out)),
+            Err(e) => (e.id(), Err(e)),
+        };
+        Some((self.peers.remove(&id)?, out))
+    }
+}
+
 #[derive(Clone)]
 struct Ctx {
     endpoint: Endpoint,
@@ -1415,14 +1515,16 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
         let mut periodic = true;
         let mut next = tokio::time::Instant::now();
         let mut hints = std::collections::HashSet::<[u8; 32]>::new();
-        let mut running = tokio::task::JoinSet::new();
-        let mut busy = std::collections::BTreeSet::<EndpointId>::new();
-        let failing = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<EndpointId>::new()));
+        let mut sessions = Sessions::<Kept>::new();
         loop {
-            while let Some(done) = running.try_join_next() {
-                if let Ok((peer, kept)) = done {
-                    busy.remove(&peer);
-                    left.insert(peer, kept);
+            while let Some((peer, kept)) = sessions.ended() {
+                match kept {
+                    Ok(kept) => { left.insert(peer, kept); }
+                    Err(e) => {
+                        tracing::error!("the sync with {} broke off: {e}", peer.fmt_short());
+                        let now = std::time::Instant::now();
+                        note_sync(&c.node, peer, true, now, now, &Err(format!("the session broke off: {e}")));
+                    }
                 }
             }
             if periodic {
@@ -1430,41 +1532,34 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
                 next = tokio::time::Instant::now() + every;
             }
             hints.extend(c.node.pull.lock().unwrap().drain());
-            let peers = peers(&c.node, &c.lookup, &c.relays.read().unwrap().urls::<Vec<_>>());
+            let relays = c.relays.read().unwrap().urls::<Vec<_>>();
+            let peers = peers(&c.node, &c.lookup, &relays);
+            c.node.lost.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
             for &peer in &peers {
                 if !periodic && !hints.contains(peer.as_bytes()) { continue; }
-                if !busy.insert(peer) { continue; }
+                if sessions.has(peer.as_bytes()) { continue; }
                 hints.remove(peer.as_bytes());
+                let relayed = !relays.is_empty();
                 let c = c.clone();
                 let mut kept = left.remove(&peer).unwrap_or_default();
-                let failing = failing.clone();
-                running.spawn(async move {
-                    // A scoped node gets mail only through sync (no gossip), so a failing sync with one is logged at
-                    // info: its first failure, and when it works again (the failures in between stay at debug).
-                    let scoped = c.node.members.read().unwrap().is_scoped(peer.as_bytes());
-                    let res = tokio::time::timeout(SESSION_TIMEOUT, c.sync_with(peer, &mut kept)).await;
-                    let first = match &res {
-                        Ok(Ok(_)) => {
-                            if failing.lock().unwrap().remove(&peer) && scoped {
-                                tracing::info!("periodic sync with scoped node {} works again", peer.fmt_short());
-                            }
-                            false
-                        }
-                        _ => scoped && failing.lock().unwrap().insert(peer),
+                sessions.start(peer, async move {
+                    let began = std::time::Instant::now();
+                    let ended = match tokio::time::timeout(SESSION_TIMEOUT, c.sync_with(peer, &mut kept)).await {
+                        Ok(r) => r.map_err(|e| format!("{e:#}")),
+                        Err(_) => Err(format!("not done after {} s", SESSION_TIMEOUT.as_secs())),
                     };
-                    match res {
-                        Ok(Ok(k)) if k > 0 => tracing::info!("periodic sync with {}: {k} new", peer.fmt_short()),
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) if first => tracing::info!("periodic sync with {} failed (scoped node; later failures at debug): {e:#}", peer.fmt_short()),
-                        Ok(Err(e)) => tracing::debug!("periodic sync with {} failed: {e:#}", peer.fmt_short()),
-                        Err(_) if first => tracing::info!("periodic sync with {} timed out (scoped node; later failures at debug)", peer.fmt_short()),
-                        Err(_) => tracing::debug!("periodic sync with {} timed out", peer.fmt_short()),
-                    }
-                    (peer, kept)
+                    let key = peer.as_bytes();
+                    let dialable = relayed || c.node.members.read().unwrap().node_by_key(key).is_some_and(|n| !n.addrs.is_empty())
+                        || c.node.synced.lock().unwrap().contains_key(key);
+                    note_sync(&c.node, peer, dialable, began, std::time::Instant::now(), &ended);
+                    kept
                 });
             }
-            hints.retain(|k| busy.iter().any(|p| p.as_bytes() == k));
-            if periodic { let _ = c.sender.join_peers(peers).await; }
+            hints.retain(|k| sessions.has(k));
+            // Bounded: this loop is also what dials every peer again.
+            if periodic && tokio::time::timeout(Duration::from_secs(10), c.sender.join_peers(peers)).await.is_err() {
+                tracing::warn!("gossip did not take the peers to join within 10 s; syncing goes on");
+            }
             // A hint during an unfinished pull stays queued. Coalesce bursts and keep
             // periodic sync on its own deadline, including when other peers are slow.
             periodic = tokio::select! {
@@ -2004,6 +2099,64 @@ mod tests {
     fn day_anchor(seed: &Seed, network: &str, day: &str, hash: &str, ms: i64) -> islandmail_core::anchor::Anchor {
         let key = islandmail_core::sigs::KeyPair::new(seed.clone(), islandmail_core::sigs::SUITE_HYBRID).unwrap();
         islandmail_core::anchor::Anchor::sign(&key, network, day, hash, &islandmail_core::ts_from_millis(ms))
+    }
+
+    /// A session that panics (or is stopped) leaves its peer free for the next one.
+    #[tokio::test]
+    async fn a_session_that_panics_does_not_keep_its_peer_busy() {
+        let peer = |s: &Seed| EndpointId::from_bytes(&s.public()).unwrap();
+        let (a, b) = (peer(&Seed::generate()), peer(&Seed::generate()));
+        let mut sessions = Sessions::<u8>::new();
+        sessions.start(a, async { panic!("made up") });
+        sessions.start(b, async { 7 });
+        assert!(sessions.has(a.as_bytes()) && sessions.has(b.as_bytes()));
+        let mut ended = HashMap::new();
+        while ended.len() < 2 {
+            match sessions.ended() {
+                Some((p, out)) => { ended.insert(p, out.ok()); }
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        assert_eq!((ended[&a], ended[&b]), (None, Some(7)));
+        assert!(!sessions.has(a.as_bytes()) && !sessions.has(b.as_bytes()));
+    }
+
+    #[test]
+    fn a_lost_peer_is_warned_of_after_a_while_and_then_seldom() {
+        let start = std::time::Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut l = Lost { since: start, warned: None, told_scoped: false, dialable: true };
+        assert_eq!(l.warn(at(599)), None, "a short gap is not worth a warning");
+        assert_eq!(l.warn(at(600)), Some(Duration::from_secs(600)));
+        assert_eq!(l.warn(at(630)), None, "not at every sync");
+        assert_eq!(l.long(at(630)), Some(Duration::from_secs(630)), "but whoami goes on saying it");
+        assert_eq!(l.warn(at(600 + 6 * 3600)), Some(Duration::from_secs(600 + 6 * 3600)), "again hours later");
+        l.dialable = false;
+        assert_eq!((l.long(at(90_000)), l.warn(at(90_000))), (None, None), "a peer that can only dial us");
+    }
+
+    /// The real sync loop: a peer that is off is kept as lost since its first failed sync, and told of after
+    /// LOST_AFTER; once it is up, a sync works and it is lost no more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_is_off_is_lost_until_it_is_back() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        let mut nodes = stopped(&[list.clone(), list], &seeds, &[])?;
+        let off = nodes.pop().unwrap();
+        let mut up = running(nodes).await?;
+        let (node, peer) = (up[0].0.clone(), seeds[1].public());
+        until("the failed sync is noted", || node.lost.lock().unwrap().contains_key(&peer)).await;
+        let now = std::time::Instant::now();
+        assert!(node.lost_peers(now).is_empty(), "too soon to tell");
+        let told = node.lost_peers(now + LOST_AFTER);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0]["node"], node.host_name(&fmt_key(&peer)));
+        assert!(told[0]["minutes"].as_u64().unwrap() >= 10, "{told:?}");
+        up.extend(running(vec![off]).await?);
+        until("the peer is back", || node.lost.lock().unwrap().is_empty()).await;
+        assert!(node.lost_peers(std::time::Instant::now() + LOST_AFTER).is_empty());
+        for (_, net) in up { net.shutdown().await?; }
+        Ok(())
     }
 
     /// The limit only catches a hang: a busy machine may need its time.
