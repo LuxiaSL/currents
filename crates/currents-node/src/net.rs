@@ -676,7 +676,8 @@ enum Failed {
 #[derive(Clone, Copy)]
 struct Watch {
     look: Duration,
-    /// How long the sync loop may stand still, beyond two of its turns.
+    /// How long the sync loop may stand still, beyond two of its turns. This finds a loop that awaits something for
+    /// ever. One that blocks its thread on a lock can stop tokio's timers, and this watch with them.
     still: Duration,
     /// How long no peer was reached before the network is opened anew for the first time.
     alone: Duration,
@@ -2392,22 +2393,15 @@ mod tests {
         let list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
         let mut up = running(stopped(&[list.clone(), list], &seeds, &[])?).await?;
         let (_, whole) = up.pop().unwrap();
-        let (node, net) = up.pop().unwrap();
+        let (_, mut net) = up.pop().unwrap();
         let mut wait = CLOSELY.alone;
         let fine = tokio::time::timeout(Duration::from_secs(5), net.failed(&Watch { still: Duration::from_secs(60), ..CLOSELY }, &mut wait)).await;
         assert!(fine.is_err(), "a network that works is left alone");
 
-        let (held, release) = (tokio::sync::oneshot::channel::<()>(), std::sync::mpsc::channel::<()>());
-        let blocked = std::thread::spawn(move || {
-            let _lock = node.pull.lock().unwrap();
-            let _ = held.0.send(());
-            let _ = release.1.recv();
-        });
-        held.1.await?;
+        // As if the loop waited for ever: its turns are no longer counted where the watch looks.
+        net.turns = Arc::new(AtomicU64::new(0));
         let failed = tokio::time::timeout(Duration::from_secs(60), net.failed(&Watch { still: Duration::from_secs(1), ..CLOSELY }, &mut wait)).await?;
         assert!(matches!(failed, Failed::Broken(why) if why.contains("stands still")));
-        release.0.send(())?;
-        blocked.join().unwrap();
 
         assert!(net.ended().is_none());
         net.tasks[0].abort();
