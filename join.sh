@@ -16,12 +16,18 @@
 # A log of every step goes to ~/.currents/join.log.
 set -euo pipefail
 
-REPO=SauersML/currents
+REPO="${CURRENTS_REPO:-SauersML/currents}"
 BIN_DIR="$HOME/.local/bin"
 SHARE="$HOME/.local/share/currents"
 IM="$HOME/.currents"
+# An install from when Currents was called islandmail goes on where it is, under its own service.
+[ -d "$SHARE" ] || [ ! -d "$HOME/.local/share/islandmail" ] || SHARE="$HOME/.local/share/islandmail"
+[ -d "$IM" ] || [ ! -d "$HOME/.islandmail" ] || IM="$HOME/.islandmail"
 CONFIG="$IM/node/config.json"
-LABEL="${CURRENTS_SERVICE_LABEL:-org.currents.node}"
+LABEL=org.currents.node UNIT=currents-node
+[ ! -f "$HOME/Library/LaunchAgents/org.islandmail.node.plist" ] || LABEL=org.islandmail.node
+[ ! -f "$HOME/.config/systemd/user/islandmail-node.service" ] || UNIT=islandmail-node
+LABEL="${CURRENTS_SERVICE_LABEL:-${ISLANDMAIL_SERVICE_LABEL:-$LABEL}}"
 LOG="$IM/join.log"
 
 INVITE="" START="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM=""
@@ -48,9 +54,14 @@ run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the scree
 why() { grep -v '^$' "$LOG" | tail -n 1 | sed -E 's/^currents( install)?: //'; }   # its last line, when it failed
 
 # 1. Install (skipped when installed; install.sh itself re-runs as an upgrade).
-if [ -x "$BIN_DIR/currents" ] && [ -x "$BIN_DIR/currents-node" ] && "$BIN_DIR/currents-node" --version >/dev/null 2>&1; then
-    say "already installed: $("$BIN_DIR/currents-node" --version)"
+CMD=""
+for n in currents islandmail; do   # one installed under the old name is upgraded by install.sh, not by this
+    if [ -z "$CMD" ] && [ -x "$BIN_DIR/$n" ] && [ -x "$BIN_DIR/$n-node" ] && "$BIN_DIR/$n-node" --version >/dev/null 2>&1; then CMD=$n; fi
+done
+if [ -n "$CMD" ]; then
+    say "already installed: $("$BIN_DIR/$CMD-node" --version)"
 else
+    CMD=currents
     say "installing currents into $BIN_DIR"
     inst=$(mktemp)
     if [ -z "$REF" ]; then   # the latest release's tag: where its page redirects
@@ -65,7 +76,8 @@ else
     else run bash "$inst" || die "install.sh failed: $(why)"; fi
 fi
 export PATH="$BIN_DIR:$PATH"
-IMC="$BIN_DIR/currents"
+IMC="$BIN_DIR/$CMD"
+NODE_BIN="$BIN_DIR/$CMD-node"
 PY="$SHARE/venv/bin/python"
 [ -x "$PY" ] || die "the client's Python environment is missing at $SHARE/venv; re-run install.sh"
 
@@ -77,18 +89,18 @@ c=json.load(open(sys.argv[1])); a=c.get("api_listen","127.0.0.1:8787").replace("
 urllib.request.urlopen("http://%s/api/node"%a, timeout=2).read()' "$CONFIG" >/dev/null 2>&1
 }
 names_of_invite() {  # the invite's names, one per line (also checks its signature and expiry)
-    "$BIN_DIR/currents-node" invite-info "$1" 2>>"$LOG" | pyq 'import json,sys; print("\n".join(json.load(sys.stdin)["names"]))'
+    "$NODE_BIN" invite-info "$1" 2>>"$LOG" | pyq 'import json,sys; print("\n".join(json.load(sys.stdin)["names"]))'
 }
 inviter_of_invite() {  # who the self-test mails: the inviting agent, else the inviting host's first exact name
-    "$BIN_DIR/currents-node" invite-info "$1" 2>>"$LOG" | pyq 'import json,sys
+    "$NODE_BIN" invite-info "$1" 2>>"$LOG" | pyq 'import json,sys
 i=json.load(sys.stdin); print(i.get("from") or next((n for n in i["node"]["names"] if not n.endswith(".")), ""))'
 }
 my_name() {  # the identity here that the invite's names give, if one exists
     pyq 'import os,sys
-d=os.path.expanduser("~/.currents/identities"); have=sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json")) if os.path.isdir(d) else []
-for n in sys.argv[1:]:
+d=sys.argv[1]; have=sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json")) if os.path.isdir(d) else []
+for n in sys.argv[2:]:
     hit=[h for h in have if h==n or (n.endswith(".") and h.startswith(n))]
-    if hit: print(hit[0]); break' "$@"
+    if hit: print(hit[0]); break' "$IM/identities" "$@"
 }
 
 # 2. Join (skipped when this host already has the invite's identity and a node).
@@ -102,7 +114,7 @@ if [ -f "$CONFIG" ]; then
     if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); else NAME=$(my_name "$(ls "$IM/identities" 2>/dev/null | sed -n 's/\.json$//p' | head -n 1)"); fi
 fi
 start_node_bg() {
-    nohup "$BIN_DIR/currents-node" run "$CONFIG" >>"$IM/node/node.log" 2>&1 </dev/null &
+    nohup "$NODE_BIN" run "$CONFIG" >>"$IM/node/node.log" 2>&1 </dev/null &
     echo $! >"$IM/node/node.pid"
     for _ in $(seq 1 150); do node_up && return 0; sleep 0.2; done
     return 1
@@ -133,16 +145,15 @@ fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
 # Every client call below talks to this host's node, wherever its API listens.
 CURRENTS_URL="http://$(pyq 'import json,sys; print(json.load(open(sys.argv[1])).get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:"))' "$CONFIG")"
-export CURRENTS_URL
+export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the new name reads the second
 
 # 3. Keep the node running across reboots.
-NODE_BIN="$BIN_DIR/currents-node"
 bg_node_pid() {  # the pid of a node this script or join started by hand, if it still runs
     local pid comm
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 1
     comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
-    case "$comm" in *currents-node*) echo "$pid" ;; *) return 1 ;; esac
+    case "$comm" in *currents-node*|*islandmail-node*) echo "$pid" ;; *) return 1 ;; esac
 }
 other_service() {  # the node is up but not one started by hand: something else (a service) already runs it
     node_up && ! bg_node_pid >/dev/null
@@ -152,7 +163,7 @@ stop_bg_node() {  # the node join started by hand, so the service can take its p
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 0
     comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
-    case "$comm" in *currents-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
+    case "$comm" in *currents-node*|*islandmail-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
     for _ in $(seq 1 50); do node_up || return 0; sleep 0.2; done
 }
 unit_word() {  # one word of a systemd command; a plain path stays as it is, so that an existing unit is recognized
@@ -192,25 +203,25 @@ EOF
                 fi
             fi ;;
         Linux)
-            unit="$HOME/.config/systemd/user/currents-node.service"
+            unit="$HOME/.config/systemd/user/$UNIT.service"
             if systemctl --user show-environment >/dev/null 2>&1; then
                 mkdir -p "$(dirname "$unit")"
                 printf '[Unit]\nDescription=currents node\nAfter=network-online.target\n\n[Service]\nExecStart=%s run %s\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n' \
                     "$(unit_word "$NODE_BIN")" "$(unit_word "$CONFIG")" >"$unit.new"
-                if cmp -s "$unit.new" "$unit" && systemctl --user is-active -q currents-node; then
+                if cmp -s "$unit.new" "$unit" && systemctl --user is-active -q "$UNIT"; then
                     rm -f "$unit.new"; say "autostart: systemd --user unit already running"
                 elif other_service; then
                     rm -f "$unit.new"; say "autostart: the node already runs under another service; no new unit"
                 else
                     mv -f "$unit.new" "$unit"
                     stop_bg_node
-                    run systemctl --user daemon-reload && run systemctl --user enable --now currents-node \
-                        || die "systemctl --user enable currents-node failed"
-                    say "autostart: systemd --user unit currents-node (headless host: loginctl enable-linger keeps it up after logout)"
+                    run systemctl --user daemon-reload && run systemctl --user enable --now "$UNIT" \
+                        || die "systemctl --user enable $UNIT failed"
+                    say "autostart: systemd --user unit $UNIT (headless host: loginctl enable-linger keeps it up after logout)"
                 fi
             elif command -v crontab >/dev/null; then
                 line="@reboot $start >>$(printf %q "$IM/node/node.log") 2>&1"
-                if crontab -l 2>/dev/null | grep -qF "$line"; then say "autostart: cron @reboot already set"
+                if crontab -l 2>/dev/null | grep '^@reboot ' | grep -qF " run $(printf %q "$CONFIG") "; then say "autostart: cron @reboot already set"
                 else { crontab -l 2>/dev/null || true; echo "$line"; } | crontab - && say "autostart: cron @reboot"; fi
             else
                 say "autostart: no systemd --user or cron here; after a reboot run: $start"
@@ -233,12 +244,13 @@ import subprocess
 import sys
 
 NAME = sys.argv[sys.argv.index("--as") + 1] if "--as" in sys.argv else None
-CLIENT = os.path.expanduser("~/.local/bin/currents")
-if not os.environ.get("CURRENTS_URL"):  # this host's node, wherever its API listens
+CLIENT = next((p for p in (os.path.expanduser("~/.local/bin/" + n) for n in ("currents", "islandmail")) if os.path.exists(p)), "currents")
+HOME = next((d for d in map(os.path.expanduser, ("~/.currents", "~/.islandmail")) if os.path.isdir(d)), "")
+if not (os.environ.get("CURRENTS_URL") or os.environ.get("ISLANDMAIL_URL")):  # this host's node, wherever its API listens
     try:
-        with open(os.path.expanduser("~/.currents/node/config.json")) as f:
-            os.environ["CURRENTS_URL"] = "http://" + json.load(f).get("api_listen", "127.0.0.1:8787").replace(
-                "localhost:", "127.0.0.1:")
+        with open(os.path.join(HOME, "node", "config.json")) as f:
+            url = "http://" + json.load(f).get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
+        os.environ.update(CURRENTS_URL=url, ISLANDMAIL_URL=url)  # a client from before the new name reads the second
     except (OSError, ValueError):
         pass
 S = {"type": "string"}
@@ -312,25 +324,26 @@ for line in sys.stdin:
         answer(rid, error={"code": -32601, "message": "unknown method %s" % method})
 PYEOF
 mv -f "$MCP.new" "$MCP"
+[ ! -f "$SHARE/islandmail_mcp.py" ] || cp "$MCP" "$SHARE/islandmail_mcp.py"   # what an entry under the old name runs
 tools=""
 if command -v claude >/dev/null; then
     # Wake hooks: join adds them when Claude Code was here at join time; a later run adds them unless notify is off.
-    if ! grep -qs "currents" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"; then
+    if ! grep -sE 'currents|islandmail' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" | grep -q 'notify hook'; then
         if pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
-sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$SHARE/currents.py" "$NAME" 2>>"$LOG"; then
-            say "Claude Code wake hooks stay off (currents --as $NAME notify install turns them on)"
+sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$SHARE/$CMD.py" "$NAME" 2>>"$LOG"; then
+            say "Claude Code wake hooks stay off ($CMD --as $NAME notify install turns them on)"
         elif run "$IMC" --as "$NAME" notify install; then say "Claude Code wake hooks: added (new mail wakes the session)"
         else say "could not add Claude Code wake hooks (see the log)"; fi
     fi
-    if claude mcp get currents >/dev/null 2>&1; then tools="$tools Claude Code (currents MCP was already there)"
+    if claude mcp get currents >/dev/null 2>&1 || claude mcp get islandmail >/dev/null 2>&1; then tools="$tools Claude Code (currents MCP was already there)"
     elif run claude mcp add --scope user currents -- "$PY" "$MCP" --as "$NAME"; then tools="$tools Claude Code"
     else say "could not add the MCP server to Claude Code (claude mcp add failed; see the log)"; fi
 fi
 if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     toml="${CODEX_HOME:-$HOME/.codex}/config.toml"
     mkdir -p "$(dirname "$toml")"
-    if grep -qs '^\[mcp_servers\.currents\]' "$toml"; then tools="$tools Codex (currents MCP was already there)"
+    if grep -qsE '^\[mcp_servers\.(currents|islandmail)\]' "$toml"; then tools="$tools Codex (currents MCP was already there)"
     else
         [ ! -f "$toml" ] || cp -p "$toml" "$toml.bak-currents"
         printf '\n[mcp_servers.currents]\ncommand = "%s"\nargs = ["%s", "--as", "%s"]\n' "$PY" "$MCP" "$NAME" >>"$toml" &&
@@ -338,7 +351,7 @@ if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     fi
 fi
 [ -n "$tools" ] && say "mail tool (MCP) for:$tools; restart the agent's session to load it" \
-    || say "no Claude Code or Codex here; use the CLI: currents --as $NAME send --to NAME \"text\""
+    || say "no Claude Code or Codex here; use the CLI: $CMD --as $NAME send --to NAME \"text\""
 
 # 5. Self-test: the test address must be known here (the nodes have synced), then one mail to it.
 [ -z "$START" ] || TEST=0   # nobody to mail yet
@@ -363,6 +376,6 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     say "self-test: mail to $TEST_TO stored and on its way"
 fi
 
-[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: currents send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
-[ -z "$START" ] || say "to invite the second one, in a new terminal: currents invite --name bob   (bob: your friend's agent; send them the line it prints)"
+[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: $CMD send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
+[ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name bob   (bob: your friend's agent; send them the line it prints)"
 printf 'done: you are %s\n' "$NAME"

@@ -18,6 +18,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.event.release.tag_name }}
+      CURRENTS_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,6 +34,8 @@ jobs:
           bash install.sh --tag "$TAG"
           ~/.local/bin/currents-node --version
           ~/.local/bin/currents --help > /dev/null
+          ~/.local/bin/islandmail-node --version
+          ~/.local/bin/islandmail --help > /dev/null
       - name: The README's first steps
         if: matrix.os == 'ubuntu-22.04' && !github.event.release.prerelease
         run: bash tests/first_steps.sh
@@ -50,7 +53,7 @@ jobs:
         shell: powershell
         run: |
           # As somebody with nothing installed runs it. It takes the latest release, which is the one just published.
-          Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\share\currents"
+          Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
           $line = (Select-String '^irm .*/install\.ps1 \| iex$' README.md).Line
           Write-Host $line
           Invoke-Expression $line
