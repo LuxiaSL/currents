@@ -777,6 +777,8 @@ const LOST_AGAIN: Duration = Duration::from_secs(6 * 3600);
 pub struct Lost {
     since: std::time::Instant,
     warned: Option<std::time::Instant>,
+    /// A failure was logged at info because the peer was scoped then. It may have failed before it was scoped.
+    told_scoped: bool,
     /// This node has an address or a relay to dial it at, or has synced with it before. For any other peer (one that
     /// can only dial us) failing is the normal state, and nothing is said.
     dialable: bool,
@@ -807,7 +809,7 @@ fn note_sync(node: &Node, peer: EndpointId, dialable: bool, began: std::time::In
             // A scoped node gets mail only through sync (no gossip), so a failing sync with one is logged at info at
             // once: its first failure, and when it works again (the failures in between stay at debug).
             match node.lost.lock().unwrap().remove(key) {
-                Some(_) if scoped => tracing::info!("periodic sync with scoped node {id} works again"),
+                Some(l) if scoped && l.told_scoped => tracing::info!("periodic sync with scoped node {id} works again"),
                 Some(l) if l.warned.is_some() => tracing::info!("periodic sync with {id} works again after {} min",
                                                                  now.saturating_duration_since(l.since).as_secs() / 60),
                 _ => {}
@@ -818,12 +820,13 @@ fn note_sync(node: &Node, peer: EndpointId, dialable: bool, began: std::time::In
     };
     let (first, long) = {
         let mut lost = node.lost.lock().unwrap();
-        let first = !lost.contains_key(key);
-        let l = lost.entry(*key).or_insert(Lost { since: began, warned: None, dialable });
+        let l = lost.entry(*key).or_insert(Lost { since: began, warned: None, told_scoped: false, dialable });
         l.dialable = dialable;
+        let first = scoped && !l.told_scoped;
+        l.told_scoped |= scoped;
         (first, l.warn(now))
     };
-    if first && scoped {
+    if first {
         tracing::info!("periodic sync with {id} failed (scoped node; later failures at debug): {error}");
     } else {
         tracing::debug!("periodic sync with {id} failed: {error}");
@@ -2122,7 +2125,7 @@ mod tests {
     fn a_lost_peer_is_warned_of_after_a_while_and_then_seldom() {
         let start = std::time::Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
-        let mut l = Lost { since: start, warned: None, dialable: true };
+        let mut l = Lost { since: start, warned: None, told_scoped: false, dialable: true };
         assert_eq!(l.warn(at(599)), None, "a short gap is not worth a warning");
         assert_eq!(l.warn(at(600)), Some(Duration::from_secs(600)));
         assert_eq!(l.warn(at(630)), None, "not at every sync");
