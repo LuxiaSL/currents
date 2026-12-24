@@ -2552,7 +2552,7 @@ fn grantable(o: &Opened, thread: &str) -> Option<bool> {
 /// ",name1,name2," of the member names a private envelope is for: the sender and every member `to` addresses.
 /// What the host owner signs with the node key to revoke this node's certificates for `name`.
 /// The domain of the host owner's revocation request (`islandmail_core::statement` over name, node key, ts).
-pub const REVOKE_REQUEST: &str = "islandmail-revoke-request";
+pub const REVOKE_REQUEST: &str = islandmail_core::wire::REVOKE_REQUEST;
 
 /* Input validation */
 

@@ -27,7 +27,7 @@ use crate::node::{Node, OneCopy};
 
 pub const SYNC_ALPN: &[u8] = islandmail_core::versions::SYNC;
 /// The one protocol a key that is not on the trust file may use: present a reply to this node's invite (invite.rs).
-pub const JOIN_ALPN: &[u8] = b"islandmail/join/1";
+pub const JOIN_ALPN: &[u8] = islandmail_core::wire::JOIN_ALPN;
 const MAX_GOSSIP: usize = 1 << 20;
 /// HyParView neighbour slots. iroh-gossip's default of 5 is below our networks' node counts, and every periodic join
 /// from a node outside a full view evicts a random neighbour, which rejoins and evicts another: neighbours flap. Above

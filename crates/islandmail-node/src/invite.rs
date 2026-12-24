@@ -37,8 +37,8 @@ use crate::node::{ApiError, Node};
 
 pub const INVITE_PREFIX: &str = "im1";
 pub const REPLY_PREFIX: &str = "imr1";
-const INVITE_CTX: &[u8] = b"islandmail/invite/v1\n";
-const REPLY_CTX: &[u8] = b"islandmail/invite-reply/v1\n";
+const INVITE_CTX: &[u8] = islandmail_core::wire::INVITE;
+const REPLY_CTX: &[u8] = islandmail_core::wire::INVITE_REPLY;
 pub const MAX_INVITE_LIFE_MS: i64 = 7 * 24 * 3600 * 1000;
 const SKEW_MS: i64 = 300_000;
 const N0: u8 = 1;
@@ -313,7 +313,7 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
 
 /// The domain of what the host owner signs with the node key to ask for one step (`islandmail_core::statement` over
 /// action, node key, ts, arg): action is invite, join, accept, invites, revoke or vouch.
-pub const OPERATOR: &str = "islandmail-operator";
+pub const OPERATOR: &str = islandmail_core::wire::OPERATOR;
 
 pub(crate) fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Result<(), ApiError> {
     let (me, ts) = (node.seed.public(), arg_str(body, "ts"));

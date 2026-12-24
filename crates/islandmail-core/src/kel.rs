@@ -42,11 +42,11 @@ pub const ROLE_PRIOR: u8 = 3;
 pub const RECEIPT: u8 = 1;
 pub const VOUCH: u8 = 2;
 
-const SIG_TAG: &[u8] = b"islandmail/kel/v1";
-const KILL_TAG: &[u8] = b"islandmail/kel-kill/v1";
-const RECEIPT_TAG: &[u8] = b"islandmail/kel-receipt/v1";
-const EVENT_CONTEXT: &str = "islandmail/kel/event/v1";
-const NEXT_CONTEXT: &str = "islandmail/kel/next/v1";
+const SIG_TAG: &[u8] = crate::wire::KEL;
+const KILL_TAG: &[u8] = crate::wire::KEL_KILL;
+const RECEIPT_TAG: &[u8] = crate::wire::KEL_RECEIPT;
+const EVENT_CONTEXT: &str = crate::wire::KEL_EVENT;
+const NEXT_CONTEXT: &str = crate::wire::KEL_NEXT;
 const AID_TEXT: &str = "kel:";
 
 /// `H("islandmail/kel/next/v1", KeySpec)`: the commitment to a rotation key. The suite byte is inside the hash.

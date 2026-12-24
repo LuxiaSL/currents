@@ -27,8 +27,8 @@ pub const ED25519_SIG_LEN: usize = 64;
 pub const HYBRID_SIG_LEN: usize = 64 + MLDSA_SIG_LEN;
 
 /// The ML-DSA-65 key generation seed of an identity seed.
-pub const MLDSA_SEED_CONTEXT: &str = "islandmail v4 mldsa65 seed";
-const HYBRID_SIG_TAG: &[u8] = b"islandmail/hybrid-sig/v1";
+pub const MLDSA_SEED_CONTEXT: &str = crate::wire::MLDSA_SEED;
+const HYBRID_SIG_TAG: &[u8] = crate::wire::HYBRID_SIG;
 const HYBRID_TEXT: &str = "hyb65:";
 
 /// A public key with its suite: `suite u8 | ed25519_pk 32 | [ mldsa65_pk 1952 ]`.
@@ -159,7 +159,7 @@ fn hybrid_message(tag: &[u8], spec: &KeySpec, msg: &[u8]) -> Vec<u8> {
 
 /// The tag of agent signatures (envelopes, tokens, certify proofs) by a hybrid key. An Ed25519 key signs those bytes
 /// themselves, as before key event logs.
-pub const AGENT_TAG: &[u8] = b"islandmail/agent/v1";
+pub const AGENT_TAG: &[u8] = crate::wire::AGENT;
 
 /// An agent's signature over `msg` with its current key: Ed25519 alone, or hybrid when its log made the key hybrid.
 pub fn agent_sign(seed: &Seed, hybrid: bool, msg: &[u8]) -> Vec<u8> {

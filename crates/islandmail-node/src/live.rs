@@ -48,7 +48,7 @@ use tell::Wishes;
 #[cfg(test)]
 use tests::clock;
 
-pub const LIVE_ALPN: &[u8] = b"islandmail/live/1";
+pub const LIVE_ALPN: &[u8] = islandmail_core::wire::LIVE_ALPN;
 const MAX_HEAD: usize = 4096;
 /// Bytes read from a stream at once, and the most one WebSocket frame from a program may carry is four of these.
 const CHUNK: usize = 64 * 1024;
@@ -139,7 +139,7 @@ struct Terms<'a> {
 impl Terms<'_> {
     fn bytes(&self, role: &str) -> Vec<u8> {
         let a = self.ask;
-        serde_json::to_vec(&("islandmail/live/v1", role, &a.network, &a.opener, &a.name, &a.who, &self.nodes, self.reads, self.writes, self.until, &a.nonce, self.nonce))
+        serde_json::to_vec(&(islandmail_core::wire::LIVE_TERMS, role, &a.network, &a.opener, &a.name, &a.who, &self.nodes, self.reads, self.writes, self.until, &a.nonce, self.nonce))
             .expect("strings and booleans")
     }
 }

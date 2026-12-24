@@ -15,11 +15,11 @@ pub const VERSION_BOUND: u32 = 2;
 /// How far an issuance proof's timestamp may be from the node's clock.
 pub const CERTIFY_SKEW_MS: i64 = 300_000;
 
-const CERT: &str = "islandmail/agent-cert";
-const REVOKE: &str = "islandmail/agent-revoke";
+const CERT: &str = crate::wire::AGENT_CERT;
+const REVOKE: &str = crate::wire::AGENT_REVOKE;
 /// The domain of the statement an agent signs to ask its local node for a certificate (`crate::statement`), with
 /// fields name, key, node, ts.
-pub const CERTIFY: &str = "islandmail-certify";
+pub const CERTIFY: &str = crate::wire::CERTIFY;
 
 /// An agent name: 1-48 of [A-Za-z0-9._-], starting with a letter, digit or '_', not ending with '.', not a reserved
 /// word: "all" (everyone), "islandmail" (the node's own notices), "room" (room addresses).
@@ -29,7 +29,7 @@ pub fn valid_name(name: &str) -> bool {
         && b.len() <= 48
         && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
         && !name.ends_with('.')
-        && !["all", "islandmail", "room"].iter().any(|r| name.eq_ignore_ascii_case(r))
+        && !["all", crate::wire::NOTICE_SENDER, "room"].iter().any(|r| name.eq_ignore_ascii_case(r))
 }
 
 /// A namespace entry in a trust file: an exact agent name, or a prefix ending in '.' (e.g. "ops.").

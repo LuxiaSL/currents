@@ -19,9 +19,9 @@ pub const EK_LEN: usize = 1568;
 pub const CT_LEN: usize = 1568;
 
 /// The ML-KEM key of an identity (agent or node) seed.
-pub const IDENTITY_CONTEXT: &str = "islandmail v2 mlkem seed";
+pub const IDENTITY_CONTEXT: &str = crate::wire::MLKEM_SEED;
 /// The ML-KEM key of a node's per-epoch encryption seed (random, never derived from the identity).
-pub const EPOCH_CONTEXT: &str = "islandmail v2 epoch mlkem seed";
+pub const EPOCH_CONTEXT: &str = crate::wire::MLKEM_EPOCH_SEED;
 
 /// FIPS 203 (d || z) from a 32-byte seed under `context`.
 fn kem_seed(context: &str, seed: &[u8; 32]) -> Zeroizing<[u8; 64]> {
@@ -77,7 +77,7 @@ impl std::fmt::Debug for KemSecret {
 
 /// The digest of an encapsulation key that the hybrid wrap binds (BLAKE3 under its own context).
 fn ek_hash(ek: &[u8; EK_LEN]) -> [u8; 32] {
-    blake3::derive_key("islandmail v2 mlkem ek hash", ek)
+    blake3::derive_key(crate::wire::MLKEM_EK_HASH, ek)
 }
 
 /// An encapsulation key, checked as FIPS 203 requires (every coefficient below q).
@@ -160,7 +160,7 @@ impl IdentityKem {
 
     /// `crate::signed`, or for v1 the same PAE without the network.
     fn bytes(&self, network: Option<&str>) -> Vec<u8> {
-        const D: &str = "islandmail/identity-mlkem1024/v2";
+        const D: &str = crate::wire::IDENTITY_MLKEM;
         let f: [&[u8]; 2] = [self.key.as_bytes(), self.mlkem.as_bytes()];
         network.map_or_else(|| crate::paseto::pae(&[D.as_bytes(), f[0], f[1]]), |n| crate::signed(D, n, &f))
     }

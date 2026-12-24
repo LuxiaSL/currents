@@ -62,7 +62,7 @@ fn manifest() -> Value {
                 "tagOntology": {
                     "coreTags": ["chat:addressed", "chat:mention", "chat:reply", "chat:dm", "chat:private", "chat:ambient",
                                  "chat:from-agent", "chat:has-file", "chat:group"],
-                    "tags": { "islandmail:membership": { "desc": "someone joined, left, was added or removed, or set the topic", "facet": "lifecycle" } },
+                    "tags": { (islandmail_core::wire::TAG_MEMBERSHIP): { "desc": "someone joined, left, was added or removed, or set the topic", "facet": "lifecycle" } },
                     "open": true,
                 },
             },
@@ -818,7 +818,7 @@ impl Conn {
             "dm" => format!("@{} (dm)", r["label"].as_str().unwrap_or(id)),
             _ => format!("#{id}"),
         };
-        json!({ "id": format!("room:{id}"), "type": "islandmail.room", "label": label, "direction": "bidirectional",
+        json!({ "id": format!("room:{id}"), "type": islandmail_core::wire::CHANNEL_TYPE, "label": label, "direction": "bidirectional",
                 "address": { "room": id },
                 "metadata": { "kind": kind, "topic": r["topic"], "members": r["members"], "history": r["history"] },
                 "initiallyOpen": r["member"] == json!(true),
@@ -960,7 +960,7 @@ impl Conn {
         if !dm { t.push("chat:group"); }
         t.push("chat:from-agent");
         if r.files != "[]" { t.push("chat:has-file"); }
-        if r.kind == "event" { t.push("islandmail:membership"); }
+        if r.kind == "event" { t.push(islandmail_core::wire::TAG_MEMBERSHIP); }
         let meta = json!({ "addressed": to_me, "isMention": mention || reply,
                            "isExplicitMention": mention, "isReplyToBot": reply, "isDM": dm, "isBot": false,
                            "room": r.room(), "kind": r.kind });
@@ -1056,7 +1056,7 @@ impl Conn {
         let rpc = format!("push-{event_id}-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<6>()));
         let text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name);
         let (tags, meta) = self.tags(r);
-        let mut o = json!({ "server": "islandmail", "messageId": islandmail_core::short_id(&r.env_id), "seq": r.id, "thread": r.thread, "from": r.sender,
+        let mut o = json!({ "server": islandmail_core::wire::HOST_ORIGIN, "messageId": islandmail_core::short_id(&r.env_id), "seq": r.id, "thread": r.thread, "from": r.sender,
                             "to": r.recipient, "verified": true, "authorId": r.sender_sub, "authorName": r.sender });
         if let Some(room) = r.room() {
             o["channelId"] = json!(format!("room:{room}"));

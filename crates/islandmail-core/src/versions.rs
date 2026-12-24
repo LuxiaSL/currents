@@ -27,11 +27,11 @@ pub fn v1_closes_ms() -> i64 {
 pub const TRUST_FILE: u32 = 1;
 /// SQLite store (`PRAGMA user_version`). A node opens version 1 and moves its envelopes out of the rows.
 pub const STORE: i64 = 2;
-pub const SYNC: &[u8] = b"islandmail/sync/2";
+pub const SYNC: &[u8] = crate::wire::SYNC_ALPN;
 /// Key event log objects (`kel`): events, receipts and kills this build reads and writes.
 pub const KEL: u8 = crate::kel::VERSION;
 /// Gossip topic context.
-pub const GOSSIP_TOPIC: &str = "islandmail/local-trust/v2";
+pub const GOSSIP_TOPIC: &str = crate::wire::GOSSIP_TOPIC;
 
 /// The versions a node reports (GET /api/node).
 pub fn report() -> serde_json::Value {

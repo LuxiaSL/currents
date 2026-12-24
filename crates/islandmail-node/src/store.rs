@@ -2485,8 +2485,8 @@ impl StoreKeys {
             missing: restore that file, or move the store aside to start empty", store.display(), file.display());
         let seed = crate::config::read_or_create_seed(&file)?;
         Ok(StoreKeys {
-            db: zeroize::Zeroizing::new(blake3::derive_key("islandmail store database key v1", seed.bytes())),
-            ck: zeroize::Zeroizing::new(blake3::derive_key("islandmail store content keys v1", seed.bytes())),
+            db: zeroize::Zeroizing::new(blake3::derive_key(islandmail_core::wire::STORE_DB_KEY, seed.bytes())),
+            ck: zeroize::Zeroizing::new(blake3::derive_key(islandmail_core::wire::STORE_CONTENT_KEYS, seed.bytes())),
         })
     }
 
@@ -2758,13 +2758,13 @@ pub fn backup(path: &Path, dest: &Path) -> Result<()> {
 
 /// `k2.` || base64url(nonce || XChaCha20-Poly1305(store key, ck, AD = envelope id)).
 fn seal_ck(key: &[u8; 32], env_id: &str, ck: &[u8; 32]) -> Result<String> {
-    let ct = islandmail_core::crypto::encrypt(key, ck, &[b"islandmail/store-ck/v1\n", env_id.as_bytes()].concat())?;
+    let ct = islandmail_core::crypto::encrypt(key, ck, &[islandmail_core::wire::STORE_CONTENT_KEY, env_id.as_bytes()].concat())?;
     Ok(format!("{CK_PREFIX}{}", islandmail_core::b64u(&ct)))
 }
 
 fn open_ck(key: &[u8; 32], env_id: &str, stored: &str) -> Result<zeroize::Zeroizing<[u8; 32]>> {
     let ct = stored.strip_prefix(CK_PREFIX).and_then(islandmail_core::b64u_decode).context("stored content key is malformed")?;
-    let plain = zeroize::Zeroizing::new(islandmail_core::crypto::decrypt(&ct, &[b"islandmail/store-ck/v1\n", env_id.as_bytes()].concat(),
+    let plain = zeroize::Zeroizing::new(islandmail_core::crypto::decrypt(&ct, &[islandmail_core::wire::STORE_CONTENT_KEY, env_id.as_bytes()].concat(),
                                                                           key, "stored content key")?);
     Ok(zeroize::Zeroizing::new(plain.as_slice().try_into().context("stored content key is malformed")?))
 }
@@ -3024,8 +3024,9 @@ impl Store {
         let env_id = blake3::hash(&islandmail_core::random_bytes::<32>()).to_hex().to_string();
         db.execute(
             "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, node, \
-             received, audience, kind) VALUES (?, 'local', ?, 'islandmail', 'node:islandmail', ?, ?, 'private', ?, ?, '[]', ?, ?, ?, 'mail')",
-            params![env_id, islandmail_core::ts_from_millis(now), to, thread, text, format!(",{},", norm(to)),
+             received, audience, kind) VALUES (?, 'local', ?, ?, ?, ?, ?, 'private', ?, ?, '[]', ?, ?, ?, 'mail')",
+            params![env_id, islandmail_core::ts_from_millis(now), islandmail_core::wire::NOTICE_SENDER, islandmail_core::wire::NOTICE_SUB, to, thread,
+                    text, format!(",{},", norm(to)),
                     node_key, now, json!([to_key]).to_string()])?;
         put_envelope(db, &json!({ "node": node_key }).to_string())?;
         row_by(db, "env_id = ?", params![MAX_TEXT, env_id])

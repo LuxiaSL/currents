@@ -50,6 +50,18 @@ def paseto():
     print("ok: PASETO v4.public test vectors 4-S-1..3")
 
 
+def wire():
+    # The client's part of wire.rs, written out a second time (without the name in one piece, so that no rename goes
+    # through both): older nodes check signatures over exactly these bytes.
+    im, old = load(), "island" "mail"
+    have = [im.AGENT_TOKEN_IMPLICIT, im.NODE_VIEW_IMPLICIT, im.SALT_BIND, im.BODY_DIGEST, im.BODY_META, im.POST,
+            im.CERTIFY.encode(), im.NODE_PROOF.encode(), im.OPERATOR.encode(), im.NOTICE_SENDER.encode()]
+    want = ["-auth-v1", "-node-view-v1", "/salt-bind/v1", "/body-digest/v1", "/body-meta/v1", "/post/v1",
+            "-certify", "-node-proof", "-operator", ""]
+    assert have == [(old + x).encode() for x in want], have
+    print("ok: what the client signs keeps the bytes older nodes check")
+
+
 def local():
     """islandmail.py behaviour that needs no node: reading identity files on POSIX and on Windows; send confirmations;"""
     im = load()
@@ -1671,6 +1683,7 @@ def codex_queue():
 
 if __name__ == "__main__":
     paseto()
+    wire()
     local()
     show()
     reprove()

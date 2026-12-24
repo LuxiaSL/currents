@@ -396,7 +396,7 @@ impl Between {
         self.pushes.insert(ours.clone(), theirs.clone());
         self.to_host.push(json!({ "jsonrpc": "2.0", "id": ours, "method": "push/event", "params": {
             "featureSet": "friend", "eventId": format!("{}:{event}", self.id), "timestamp": now_ts(),
-            "origin": { "server": "islandmail", "from": self.from, "live": self.id }, "payload": { "content": content },
+            "origin": { "server": islandmail_core::wire::HOST_ORIGIN, "from": self.from, "live": self.id }, "payload": { "content": content },
         } }));
     }
 

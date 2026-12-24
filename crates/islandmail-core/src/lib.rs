@@ -17,6 +17,7 @@ pub mod paseto;
 pub mod room;
 pub mod sigs;
 pub mod versions;
+pub mod wire;
 
 pub use envelope::{Attest, Body, Envelope, Mode, Verified};
 pub use cert::{Cert, Revocation};

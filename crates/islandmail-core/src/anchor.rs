@@ -10,7 +10,7 @@ use crate::keys::{fmt_key, parse_key, PublicKey};
 use crate::sigs::{KeyPair, KeySpec};
 use crate::{b64u, b64u_decode, parse_ts, ts_from_millis};
 
-pub const DOMAIN: &str = "islandmail/day-anchor/v1";
+pub const DOMAIN: &str = crate::wire::DAY_ANCHOR;
 const DAY_MS: i64 = 86_400_000;
 /// A day is anchored no sooner than this after it ends, so mail written just before midnight has reached every node.
 pub const SETTLE_MS: i64 = 3_600_000;

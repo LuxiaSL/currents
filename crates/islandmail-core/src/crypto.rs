@@ -25,14 +25,14 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::kem::{KemPublic, KemSecret, CT_LEN, EPOCH_CONTEXT};
 use crate::keys::{x25519_public, PublicKey, Seed};
 
-const WRAP_CONTEXT: &str = "islandmail v1 key wrap";
-const TAG_CONTEXT: &str = "islandmail v1 wrap tag";
+const WRAP_CONTEXT: &str = crate::wire::V1_KEY_WRAP;
+const TAG_CONTEXT: &str = crate::wire::V1_WRAP_TAG;
 pub const TAG_LEN: usize = 16;
 /// A wrapped content key: 32 bytes + 16-byte tag.
 pub const WRAP_LEN: usize = 48;
-const V2_HYBRID_CONTEXT: &str = "islandmail v2 hybrid wrap";
-const V2_WRAP_CONTEXT: &str = "islandmail v2 key wrap";
-const V2_TAG_CONTEXT: &str = "islandmail v2 wrap tag";
+const V2_HYBRID_CONTEXT: &str = crate::wire::V2_HYBRID_WRAP;
+const V2_WRAP_CONTEXT: &str = crate::wire::V2_KEY_WRAP;
+const V2_TAG_CONTEXT: &str = crate::wire::V2_WRAP_TAG;
 /// Fewest wrap slots a reader accepts (what earlier builds wrote).
 pub const MIN_SLOTS: usize = 2;
 /// Fewest wrap slots this build writes: an audience of one to four keys (a DM, a reply, a small room) looks the same.
@@ -238,7 +238,7 @@ pub fn seal_v2(plain: &[u8], ad: &[u8], targets: &[Target]) -> Result<Sealed> {
 /// it is built only for tests and with the `seeded` feature (the fuzz crate).
 #[cfg(any(test, feature = "seeded"))]
 pub fn seal_v2_seeded(plain: &[u8], ad: &[u8], targets: &[Target], seed: &[u8; 32]) -> Result<Sealed> {
-    let mut h = blake3::Hasher::new_derive_key("islandmail v2 deterministic sealing for tests");
+    let mut h = blake3::Hasher::new_derive_key(crate::wire::SEEDED_SEAL);
     h.update(seed);
     seal_v2_rand(plain, ad, targets, &mut Rand::Stream(Box::new(h.finalize_xof())))
 }
@@ -371,7 +371,7 @@ pub fn unpad(padded: &[u8]) -> Result<&[u8]> {
     Ok(data)
 }
 
-const BLOB_AD: &[u8] = b"islandmail/blob/v1";
+const BLOB_AD: &[u8] = crate::wire::BLOB;
 
 /// An attachment: its own random key (carried inside the envelope body, so it is wrapped like the body), nonce (24)
 /// || XChaCha20-Poly1305 ciphertext of the padded bytes. The blob id is hex BLAKE3 of the result.

@@ -33,7 +33,7 @@ impl NodeEncryptionKey {
     }
 
     fn statement(&self) -> Vec<u8> {
-        crate::signed("islandmail/node-x25519/v1", &self.network, &[self.node.as_bytes(), &self.epoch.to_le_bytes(),
+        crate::signed(crate::wire::NODE_X25519, &self.network, &[self.node.as_bytes(), &self.epoch.to_le_bytes(),
                       self.x25519.as_bytes()])
     }
 
@@ -75,7 +75,7 @@ impl NodeHybridKey {
     }
 
     fn statement(&self) -> Vec<u8> {
-        crate::signed("islandmail/node-hybrid/v2", &self.network, &[self.node.as_bytes(), &self.epoch.to_le_bytes(),
+        crate::signed(crate::wire::NODE_HYBRID, &self.network, &[self.node.as_bytes(), &self.epoch.to_le_bytes(),
                       self.x25519.as_bytes(), self.mlkem.as_bytes()])
     }
 

@@ -40,7 +40,7 @@ fn derive(k: &[u8]) -> ([u8; 16], Key, Key) {
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, k);
     let mac = |label: &str| {
         let mut out = Zeroizing::new([0u8; 32]);
-        out.copy_from_slice(aws_lc_rs::hmac::sign(&key, format!("islandmail ui {label}").as_bytes()).as_ref());
+        out.copy_from_slice(aws_lc_rs::hmac::sign(&key, format!("{}{label}", islandmail_core::wire::VIEW_KEYS).as_bytes()).as_ref());
         out
     };
     (mac("id")[..16].try_into().unwrap(), mac("request"), mac("response"))

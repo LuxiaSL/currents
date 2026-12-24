@@ -82,7 +82,7 @@ impl Tell {
         self.count += 1;
         let event = json!({
             "featureSet": "live", "eventId": format!("live-{}-{}", self.id, self.count), "timestamp": now_ts(), "origin": origin,
-            "tags": ["chat:from-agent", "islandmail:live"], "payload": { "content": [{ "type": "text", "text": text }] },
+            "tags": ["chat:from-agent", islandmail_core::wire::TAG_LIVE], "payload": { "content": [{ "type": "text", "text": text }] },
         });
         self.flight = Some(Flight { count: self.count, event: event.clone(), sent: Some(Instant::now()), times: 0, upto });
         (self.count, event)
@@ -229,7 +229,7 @@ impl Held {
             return Some((f.count, f.event.clone()));
         }
         let (id, from) = (end.id(), &end.other);
-        let mut origin = json!({ "server": "islandmail", "live": id, "event": "joined", "from": from, "fromId": other_id });
+        let mut origin = json!({ "server": islandmail_core::wire::HOST_ORIGIN, "live": id, "event": "joined", "from": from, "fromId": other_id });
         if std::mem::take(&mut log.tell.joined) && log.end.is_none() {
             return Some(log.tell.send(origin, format!("live {id}: {from} has joined.{}", end.ends_at()), log.read));
         }

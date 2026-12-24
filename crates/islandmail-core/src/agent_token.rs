@@ -16,13 +16,13 @@ use crate::keys::{fmt_key, parse_key, PublicKey, Seed};
 use crate::members::{self, Agent, MemberList};
 use crate::paseto;
 
-pub const IMPLICIT: &str = "islandmail-auth-v1";
+pub const IMPLICIT: &str = crate::wire::AGENT_TOKEN;
 pub const MAX_TOKEN: usize = 8192;
 pub const MAX_LIFETIME_S: i64 = 86_400;
 pub const DEFAULT_LIFETIME_S: i64 = 3_600;
 pub const SKEW_S: i64 = 300;
 /// Node view tokens: signed by a node's own key (never an agent's), so this separates them from its other signatures.
-pub const NODE_VIEW_IMPLICIT: &str = "islandmail-node-view-v1";
+pub const NODE_VIEW_IMPLICIT: &str = crate::wire::NODE_VIEW_TOKEN;
 
 /// The implicit assertion: `crate::signed(domain, network)`, or for v1 the bare domain.
 pub fn implicit(domain: &str, network: Option<&str>) -> Vec<u8> {

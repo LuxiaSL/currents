@@ -323,7 +323,7 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
                 "encryption_key": s.node.current_encryption_key(),
                 "members_seq": members.seq, "auth": ["agent-token"],
                 "names": members.node_by_key(&s.node.seed.public()).map(|n| n.names.clone()).unwrap_or_default(),
-                "agent_token": { "format": "PASETO v4.public", "implicit_assertion": "islandmail-auth-v1",
+                "agent_token": { "format": "PASETO v4.public", "implicit_assertion": islandmail_core::wire::AGENT_TOKEN,
                                  "max_lifetime_s": islandmail_core::agent_token::MAX_LIFETIME_S } });
     if let Some(n) = nonce {
         let ts = islandmail_core::now_ts();
@@ -337,7 +337,7 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
 }
 
 /// The domain of what a node signs to show a client it holds its key (GET /api/node?nonce=).
-pub const NODE_PROOF: &str = "islandmail-node-proof";
+pub const NODE_PROOF: &str = islandmail_core::wire::NODE_PROOF;
 
 pub async fn blocking<T: Send + 'static>(node: &Arc<Node>, f: impl FnOnce(&Node) -> Result<T, ApiError> + Send + 'static)
                                         -> Result<T, ApiError> {

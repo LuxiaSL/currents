@@ -81,11 +81,24 @@ def b64u(b):
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
 
+# ---- WIRE: the old name, on purpose. Older nodes check signatures over exactly these bytes, so they never change
+# (the node's copies and the reasons: wire.rs in the core crate). ----
+
+AGENT_TOKEN_IMPLICIT = b"islandmail-auth-v1"
+NODE_VIEW_IMPLICIT = b"islandmail-node-view-v1"
+CERTIFY = "islandmail-certify"
+NODE_PROOF = "islandmail-node-proof"
+OPERATOR = "islandmail-operator"
+SALT_BIND = b"islandmail/salt-bind/v1"
+BODY_DIGEST = b"islandmail/body-digest/v1"
+BODY_META = b"islandmail/body-meta/v1"
+POST = b"islandmail/post/v1"
+NOTICE_SENDER = "islandmail"  # who the node's own notices are from
+
+
 # ---- PASETO v4.public (https://github.com/paseto-standard/paseto-spec): Ed25519 over PAE(h, m, f, i) ----
 
 PASETO_HEADER = b"v4.public."
-AGENT_TOKEN_IMPLICIT = b"islandmail-auth-v1"
-NODE_VIEW_IMPLICIT = b"islandmail-node-view-v1"
 
 
 def pae(*pieces):
@@ -414,7 +427,7 @@ def certify(ident):
     key, ts = node_key(), canon_ts()
     seed = bytes.fromhex(ident["seed"])
     kid = "ed25519:" + b64u(ed25519_public(seed))
-    st = statement("islandmail-certify", bound_network(node_info()), ident["name"], kid, key, ts)
+    st = statement(CERTIFY, bound_network(node_info()), ident["name"], kid, key, ts)
     body = {"name": ident["name"], "key": kid, "ts": ts, "sig": b64u(agent_sign(ident, st))}
     return http("POST", MAIL + "/api/agents", body)["cert"]
 
@@ -619,7 +632,7 @@ def node_info():
         net = bound_network(info)
         sig = proof.get("bound" if net else "sig")
         if not (isinstance(key, str) and isinstance(proof.get("ts"), str) and isinstance(sig, str)
-                and ed25519_verify(key, sig, statement("islandmail-node-proof", net, nonce, proof["ts"]))):
+                and ed25519_verify(key, sig, statement(NODE_PROOF, net, nonce, proof["ts"]))):
             raise Fail("the server at %s does not prove it holds the node key %s; not sending anything to it" % (MAIL, key))
         if not expected:
             known[MAIL] = key
@@ -974,7 +987,7 @@ def bound_salt(node_key):
     # another node that opens the message cannot seal it again as its own (its parents, its envelope id).
     r = os.urandom(4)
     node = base64.urlsafe_b64decode(node_key.split(":", 1)[1] + "=")
-    return b"imb1" + r + hashlib.sha256(pae(b"islandmail/salt-bind/v1", r, node)).digest()[:8]
+    return b"imb1" + r + hashlib.sha256(pae(SALT_BIND, r, node)).digest()[:8]
 
 
 def is_home_name(name):
@@ -1012,18 +1025,18 @@ def signed_block(ident, to, thread, text, files, mode, meta="", keys=None):
     now = datetime.datetime.now(datetime.timezone.utc)
     ts = now.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (now.microsecond // 1000)
     salt = bound_salt(node_info()["node"])
-    digest = hashlib.sha256(pae(b"islandmail/body-digest/v1", salt, text.encode()))
+    digest = hashlib.sha256(pae(BODY_DIGEST, salt, text.encode()))
     for f in files:
         digest.update(pae(f["id"].encode(), f["name"].encode(), f["type"].encode(), f["size"].to_bytes(8, "little")))
     if meta:
-        digest.update(pae(b"islandmail/body-meta/v1", meta.encode()))
+        digest.update(pae(BODY_META, meta.encode()))
     topic = base64.urlsafe_b64decode(node_info()["network_id"] + "=")
     header = [ident["name"], ident["sub"], to, thread, mode, ts, digest.hexdigest()]
     if keys is None:
         query = urllib.parse.urlencode({"to": to, "mode": mode})
         keys = api(ident, "GET", "/api/recipients?" + query)["keys"]
     audience = pae(*sorted(base64.urlsafe_b64decode(k + "=") for k in keys))
-    statement = pae(b"islandmail/post/v1", topic, *(s.encode() for s in header), audience, *(f["id"].encode() for f in files))
+    statement = pae(POST, topic, *(s.encode() for s in header), audience, *(f["id"].encode() for f in files))
     return {"ts": ts, "salt": b64u(salt), "sig": b64u(agent_sign(ident, statement))}
 
 
@@ -1142,7 +1155,7 @@ def owner_step(action, config, arg, body, timeout=60, path=None):
     # A host-owner step, signed with the node key (only whoever can read it may change this node's trust).
     _, seed, key = node_seed(config)
     ts = canon_ts()
-    st = statement("islandmail-operator", bound_network(node_info()), action, key, ts, arg)
+    st = statement(OPERATOR, bound_network(node_info()), action, key, ts, arg)
     body.update(ts=ts, sig=b64u(ed25519_sign(seed, st)))
     return http("POST", MAIL + "/api/" + (path or action + "s"), body, timeout=timeout)
 
@@ -1268,7 +1281,7 @@ def first_run(config, inv, a):
 def cmd_start(a):
     # The first node of a new network: a fresh host set up as join does it, only that nobody invited it.
     name = safe_name(a.name)
-    if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or name.lower() in ("all", "islandmail", "room"):
+    if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or name.lower() in ("all", NOTICE_SENDER, "room"):
         raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and not all, "
                    "islandmail or room" % name)
     for url in a.relay or []:

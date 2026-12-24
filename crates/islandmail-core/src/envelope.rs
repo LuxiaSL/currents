@@ -16,7 +16,7 @@ pub const V1: u32 = 1;
 /// Hybrid key wrap (X25519 + ML-KEM-1024).
 pub const V2: u32 = 2;
 /// BLAKE3 derive_key context of v2 envelope ids.
-const ID_V2_CONTEXT: &str = "islandmail v2 envelope id";
+const ID_V2_CONTEXT: &str = crate::wire::ENVELOPE_ID;
 pub const MAX_FIELD: usize = 120;
 pub const MAX_PARENTS: usize = 16;
 /// nonce + tag + the largest padded body (512 KiB).
@@ -25,8 +25,8 @@ pub const MAX_KEYS: usize = 1000;
 pub const MAX_BLOBS: usize = 10;
 /// An envelope dated further than this past the receiver's clock is refused (peers fetch it again later).
 pub const FUTURE_SKEW_MS: i64 = 10 * 60 * 1000;
-const SIG_CONTEXT: &[u8] = b"islandmail/envelope/v1\n";
-const AD_CONTEXT: &str = "islandmail/sealed/v1";
+const SIG_CONTEXT: &[u8] = crate::wire::ENVELOPE_V1;
+const AD_CONTEXT: &str = crate::wire::SEALED;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -79,7 +79,7 @@ impl PostStatement<'_> {
         let mut recipients = self.recipients.to_vec();
         recipients.sort_unstable();
         let audience = crate::paseto::pae(&recipients.iter().map(|k| k.as_slice()).collect::<Vec<_>>());
-        let mut fields: Vec<&[u8]> = vec![b"islandmail/post/v1", &topic, self.from.as_bytes(), sub.as_bytes(),
+        let mut fields: Vec<&[u8]> = vec![crate::wire::POST, &topic, self.from.as_bytes(), sub.as_bytes(),
             self.to.as_bytes(), self.thread.as_bytes(), self.mode.as_str().as_bytes(), self.ts.as_bytes(),
             self.digest.as_bytes(), &audience];
         fields.extend(self.blobs.iter().map(|s| s.as_bytes()));
@@ -92,7 +92,7 @@ impl PostStatement<'_> {
 pub fn post_digest_meta(salt: &[u8], text: &str, files: &[serde_json::Value], meta: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(crate::paseto::pae(&[b"islandmail/body-digest/v1", salt, text.as_bytes()]));
+    h.update(crate::paseto::pae(&[crate::wire::BODY_DIGEST, salt, text.as_bytes()]));
     for file in files {
         let field = |k: &str| file[k].as_str().ok_or_else(|| anyhow!("invalid attachment {k}"));
         let size = file["size"].as_u64().ok_or_else(|| anyhow!("invalid attachment size"))?;
@@ -100,7 +100,7 @@ pub fn post_digest_meta(salt: &[u8], text: &str, files: &[serde_json::Value], me
             field("type")?.as_bytes(), &size.to_le_bytes()]));
     }
     if !meta.is_empty() {
-        h.update(crate::paseto::pae(&[b"islandmail/body-meta/v1", meta.as_bytes()]));
+        h.update(crate::paseto::pae(&[crate::wire::BODY_META, meta.as_bytes()]));
     }
     Ok(format!("{:x}", h.finalize()))
 }
@@ -123,7 +123,7 @@ pub fn bound_salt(node: &PublicKey) -> [u8; 16] {
 
 fn salt_binding(r: &[u8], node: &PublicKey) -> [u8; 8] {
     use sha2::{Digest, Sha256};
-    let h = Sha256::digest(crate::paseto::pae(&[b"islandmail/salt-bind/v1", r, node.as_slice()]));
+    let h = Sha256::digest(crate::paseto::pae(&[crate::wire::SALT_BIND, r, node.as_slice()]));
     h[..8].try_into().expect("8 bytes")
 }
 
@@ -319,7 +319,7 @@ impl Envelope {
     /// same bytes on every node.
     pub fn signing_bytes(&self, network: Option<&str>) -> Vec<u8> {
         let json = serde_json::to_vec(&Envelope { sig: String::new(), ..self.clone() }).expect("json");
-        network.map_or_else(|| [SIG_CONTEXT, &json].concat(), |n| crate::signed("islandmail/envelope", n, &[&json]))
+        network.map_or_else(|| [SIG_CONTEXT, &json].concat(), |n| crate::signed(crate::wire::ENVELOPE, n, &[&json]))
     }
 
     pub fn sign(&mut self, node: &Seed, network: Option<&str>) {
