@@ -34,7 +34,7 @@ def ui_call(port, key, method, path, body=None, t=None, rid=None, raw=None):
     `raw` sends those exact bytes instead (a replayed or altered request)."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     k = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
-    mac = lambda label: hmac.new(k, b"currents ui " + label, hashlib.sha256).digest()  # noqa: E731
+    mac = lambda label: hmac.new(k, b"islandmail ui " + label, hashlib.sha256).digest()  # noqa: E731
     vid, kq, ks = mac(b"id")[:16], mac(b"request"), mac(b"response")
     if raw is None:
         inner = json.dumps({"t": int(time.time() * 1000) if t is None else t, "r": rid or base64.urlsafe_b64encode(os.urandom(16)).decode(),

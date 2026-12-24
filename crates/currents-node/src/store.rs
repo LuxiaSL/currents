@@ -1300,7 +1300,7 @@ impl Store {
             args.push(Value::Integer(b));
         }
         if let Some(t) = &q.thread {
-            wh.push(format!("thread = ? AND {IN_ROOM}"));
+            wh.push(format!("thread = ? AND {IN_CURRENT}"));
             args.push(Value::Text(t.clone()));
         }
         if let Some(f) = &q.from {
@@ -1395,7 +1395,7 @@ impl Store {
         if q.latest.is_some() { window.reverse(); }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE) as usize;
         let name = format!(",{},", norm(&viewer.name));
-        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {IN_ROOM} AND {}", visible_sql(viewer)))?;
+        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {IN_CURRENT} AND {}", visible_sql(viewer)))?;
         page(window.iter().filter_map(|&i| {
             read.query_row(params![text_cap, nodes[i].0, name, viewer.key, viewer.key], read_row).optional().transpose()
         }), limit, q.latest.is_some())
@@ -2056,7 +2056,7 @@ impl Store {
     /// Whether `viewer` sees a row of `thread` in its current (a current `current_rows` lists for it).
     pub fn sees_current(&self, thread: &str, viewer: &Caller) -> Result<bool> {
         let db = self.read();
-        let sql = format!("SELECT 1 FROM messages WHERE thread = ? AND {IN_ROOM} AND {}", visible_sql(viewer));
+        let sql = format!("SELECT 1 FROM messages WHERE thread = ? AND {IN_CURRENT} AND {}", visible_sql(viewer));
         let seen = db.prepare(&sql)?.exists(params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key])?;
         Ok(seen)
     }
@@ -2194,7 +2194,7 @@ impl Store {
                                COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? THEN 1 END) AS unread,
                                COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? AND instr(mentions, ?) > 0 THEN 1 END)
                                  AS unread_mentions
-                        FROM messages LEFT JOIN r USING (thread) WHERE {IN_ROOM} AND {} GROUP BY thread)
+                        FROM messages LEFT JOIN r USING (thread) WHERE {IN_CURRENT} AND {} GROUP BY thread)
              SELECT m.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
                     m.kind, m.env_id, m.recipient, m.mentions
              FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", visible_sql(viewer)))?;
@@ -2209,7 +2209,7 @@ impl Store {
     /// viewer cannot read is not named to it.
     pub fn current_senders(&self, thread: &str, viewer: &Caller) -> Result<Vec<String>> {
         let db = self.read();
-        let mut st = db.prepare(&format!("SELECT DISTINCT sender FROM messages WHERE thread = ? AND {IN_ROOM} AND {} ORDER BY sender",
+        let mut st = db.prepare(&format!("SELECT DISTINCT sender FROM messages WHERE thread = ? AND {IN_CURRENT} AND {} ORDER BY sender",
                                          visible_sql(viewer)))?;
         let rows = st.query_map(params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
