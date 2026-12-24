@@ -5,7 +5,8 @@ stores and streams mail; it knows nothing about sessions, threads or wake policy
 
 - one cursor per agent (`notify`), so each message is announced once whichever harness takes it;
 - one notice format (`notify_text`) with an external content label, sender, message ID and the message's text, quoted
-  line by line, up to 8,000 characters (a longer text is cut with a note; Pi can leave the text out).
+  line by line, up to 8,000 characters (a longer text is cut with a note; Pi can leave the text out), and the
+  whole notice up to about 24,000: the newest messages first, the older ones that do not fit only counted.
 - one batching rule (`notify_wait`): mail to the agent is claimed when it arrives, and posts in currents set to `all` are
   gathered until the current has been quiet for a few seconds;
 - wake settings per current (`notify current`) that only the agent itself sets.

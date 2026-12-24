@@ -438,6 +438,18 @@ def current_wake():
     cut = im.notify_text(ident, [dict(post, text=head + "x" * im.NOTIFY_TEXT)], False).splitlines()
     assert cut[5] == "> " + "x" * (im.NOTIFY_TEXT - len(head)) and cut[6] == "(cut; read the rest with your mail tool)" \
         and len(cut) == 7, cut[6:]
+    # a whole notice stays within NOTICE_MAX: the newest messages, then how many older ones were left out
+    five = [dict(post, id="m%d" % i, seq=100 + i, text=str(i) * 7000) for i in range(5)]
+    notice = im.notify_text(ident, five, True)
+    lines = notice.splitlines()
+    assert len(notice) <= im.NOTICE_MAX and lines[1] == "5 new messages for alice:" \
+        and [x.split()[1] for x in lines if x.startswith("- m")] == ["m2", "m3", "m4"] and "> " + "2" * 7000 in lines \
+        and lines[-2:] == ["(+2 older not listed; read them with your mail tool)", "- More messages pending."], \
+        (len(notice), lines[1], lines[-2:])
+    lines = im.notify_text(ident, five, False, preview=False).splitlines()
+    assert [x.split()[1] for x in lines[2:]] == ["m0", "m1", "m2", "m3", "m4"], lines  # without the text all fit
+    one = im.notify_text(ident, [dict(post, text="\n" * (im.NOTIFY_TEXT + 5))], False).splitlines()
+    assert len(one) == 3 + im.NOTIFY_TEXT + 1 + 1 and one[-1] == im.NOTIFY_CUT, len(one)  # the newest always goes in
     for hint in ("Read it:", "Answer:", "Stop these notices:", "--as ", "notify off"):
         assert hint not in text and hint not in batch, hint
 
