@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """This build's client on a node of an older release (v0.1.1 and before: the client signs every post, and the node
-takes no room posts): an agent on that node sends with this client, by DM, in a thread and with --open, and reads and
+takes no posts in a current): an agent on that node sends with this client, by DM, in a thread and with --open, and reads and
 replies; a node of this build on the same network exchanges mail with it both ways. Then that host upgrades: this build
 starts on the older node's store with the config its `join` wrote. CI runs the release's node binary.
 
-  python3 tests/old_release_node.py --bin NEW_NODE --islandmail clients/islandmail.py --old-bin OLD_RELEASE_NODE [--workdir DIR]
+  python3 tests/old_release_node.py --bin NEW_NODE --currents clients/currents.py --old-bin OLD_RELEASE_NODE [--workdir DIR]
 """
 import json
 import os
@@ -16,12 +16,12 @@ SYNC = 2
 
 
 def main():
-    a, work = suite_args("islandmail", "old_bin")
+    a, work = suite_args("currents", "old_bin")
     agent = {"a": "alice", "b": "bob"}
     net = Network(a.bin, work, {h: [n] for h, n in agent.items()}, SYNC, bins={"b": a.old_bin})
 
     def cl(h, *args):
-        return run_client(a.islandmail, net.env(h), *args, timeout=120, cwd=work)
+        return run_client(a.currents, net.env(h), *args, timeout=120, cwd=work)
 
     def texts(h):
         rc, out = cl(h, "read", "--json", "--latest", "50")
@@ -49,7 +49,7 @@ def main():
             check("%s is certified at %s with this client" % (agent[h], h), cl(h, "whoami")[0] == 0)
         time.sleep(3 * SYNC)  # certificates and key records travel by sync
 
-        sent("b", "alice", "dm from the old node")             # a DM room post: signed by the client there
+        sent("b", "alice", "dm from the old node")             # a post in a DM: signed by the client there
         arrives("a", "dm from the old node")
         sent("b", "alice", "thread mail from the old node", "--thread", "rollout")
         arrives("a", "thread mail from the old node")

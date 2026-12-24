@@ -1,6 +1,6 @@
 [package]
-name = "islandmail-fuzz"
-description = "cargo-fuzz targets for the parsers of untrusted bytes in islandmail (see fuzz/README.md)"
+name = "currents-fuzz"
+description = "cargo-fuzz targets for the parsers of untrusted bytes in currents (see fuzz/README.md)"
 version = "0.0.0"
 edition = "2021"
 publish = false
@@ -11,8 +11,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-islandmail-core = { path = "../crates/islandmail-core", features = ["seeded"] }
-islandmail-node = { path = "../crates/islandmail-node" }
+currents-core = { path = "../crates/currents-core", features = ["seeded"] }
+currents-node = { path = "../crates/currents-node" }
 blake3 = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

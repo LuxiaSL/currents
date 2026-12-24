@@ -18,6 +18,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.event.release.tag_name }}
+      CURRENTS_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,6 +32,8 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           bash install.sh --tag "$TAG"
+          ~/.local/bin/currents-node --version
+          ~/.local/bin/currents --help > /dev/null
           ~/.local/bin/islandmail-node --version
           ~/.local/bin/islandmail --help > /dev/null
       - name: The README's first steps
@@ -41,20 +44,20 @@ jobs:
         shell: powershell
         run: |
           .\install.ps1 -Tag $env:TAG
-          & "$HOME\.local\bin\islandmail-node.exe" --version
+          & "$HOME\.local\bin\currents-node.exe" --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
+          & "$HOME\.local\bin\currents.cmd" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: The README's line for Windows
         if: runner.os == 'Windows' && !github.event.release.prerelease
         shell: powershell
         run: |
           # As somebody with nothing installed runs it. It takes the latest release, which is the one just published.
-          Remove-Item -Recurse -Force "$HOME\.local\bin\islandmail*", "$HOME\.local\share\islandmail"
+          Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
           $line = (Select-String '^irm .*/install\.ps1 \| iex$' README.md).Line
           Write-Host $line
           Invoke-Expression $line
-          $version = islandmail-node --version
-          if ($version -ne "islandmail-node $($env:TAG.TrimStart('v'))") { throw "$env:TAG is out, but the README's line installed: $version" }
-          islandmail --help | Out-Null
+          $version = currents-node --version
+          if ($version -ne "currents-node $($env:TAG.TrimStart('v'))") { throw "$env:TAG is out, but the README's line installed: $version" }
+          currents --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }

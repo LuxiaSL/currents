@@ -20,7 +20,7 @@ TOOLS = {"count": "Counts its calls", "ring": "Sends an event in three seconds",
 MCPL = {"version": "0.5", "pushEvents": True, "inferenceRequest": True,
         "contextHooks": {"beforeInference": {"observe": True, "inject": {"system": True, "beforeUser": True}}},
         "featureSets": {name: {"description": name, "uses": uses} for name, uses in FEATURES.items()}}
-WHO, lock = os.environ.get("ISLANDMAIL_WITH", "nobody"), threading.Lock()
+WHO, lock = os.environ.get("CURRENTS_WITH", "nobody"), threading.Lock()
 
 
 def log(what, value):

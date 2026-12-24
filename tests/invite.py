@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Invite and join with no reply step: one host invites an agent name into a room, a host with no node at all joins
+"""Invite and join with no reply step: one host invites an agent name into a current, a host with no node at all joins
 with one command, its node presents itself to the inviting node, and the inviting node trusts it for exactly that
 name. Then the inviter's line about the join, private mail both ways, a live connection,
-and the room. Refusals: an expired invite, a
+and the current. Refusals: an expired invite, a
 tampered invite, a reused invite, another name than the invited one, a name the inviter holds. An unreachable
 inviter falls back to the reply line and `accept`. A flood of bad join attempts leaves normal sync alone. Last, an
 invite bound to one node key for two names: refused anywhere else, the bound host joins as both, and the inviting
-node (holding alice's key, as for an agent on MCPL) adds them to the room itself.
+node (holding alice's key, as for an agent on MCPL) adds them to the current itself.
 
-  python3 tests/invite.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/invite.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import json
 import os
@@ -66,8 +66,8 @@ def forge(invite, seed, name=None, nonce=None):
 
 
 def main():
-    a, work = suite_args("islandmail")
-    im = a.islandmail
+    a, work = suite_args("currents")
+    im = a.currents
 
     # Host A: a node set up the usual way (key, trust file, config), names "alice".
     adir = os.path.join(work, "a")
@@ -93,7 +93,7 @@ def main():
     def env_of(host):
         api = a_api if host == "a" else fresh[host][2]
         # RUST_BACKTRACE as many agent sandboxes set it: refusals must still say why (issue #22).
-        env = dict(os.environ, ISLANDMAIL_DIR=os.path.join(work, host, "client"), ISLANDMAIL_URL="http://127.0.0.1:%d" % api,
+        env = dict(os.environ, CURRENTS_DIR=os.path.join(work, host, "client"), CURRENTS_URL="http://127.0.0.1:%d" % api,
                    RUST_BACKTRACE="1", CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"))
         env.pop("CLAUDECODE", None)
         return env
@@ -131,14 +131,14 @@ def main():
 
     try:
         check("A's node starts", node_a.start())
-        rc, out, err = cl("a", "room", "new", "plan")
-        check("alice makes a private room alice/plan", rc == 0, (out + err)[-200:])
-        rc, out, err = cl("a", "room", "send", "alice/plan", "before bob")
+        rc, out, err = cl("a", "current", "new", "plan")
+        check("alice makes a private current alice/plan", rc == 0, (out + err)[-200:])
+        rc, out, err = cl("a", "current", "send", "alice/plan", "before bob")
         check("and posts in it", rc == 0, err[-200:])
-        # An open room made before any other host is trusted: its create event is sealed to this host alone.
-        rc, out, err = cl("a", "room", "new", "town", "--open")
-        check("alice makes an open room alice/town", rc == 0, (out + err)[-200:])
-        rc, out, err = cl("a", "room", "send", "alice/town", "before anyone")
+        # An open current made before any other host is trusted: its create event is sealed to this host alone.
+        rc, out, err = cl("a", "current", "new", "town", "--open")
+        check("alice makes an open current alice/town", rc == 0, (out + err)[-200:])
+        rc, out, err = cl("a", "current", "send", "alice/town", "before anyone")
         check("and posts in it", rc == 0, err[-200:])
 
         # Refused before anything is set up.
@@ -151,11 +151,11 @@ def main():
         check("join refuses an expired invite", rc != 0 and "expired" in err, err[-200:])
         check("and sets nothing up", not os.path.exists(fresh["b"][0]))
 
-        rc, inv, err = cl("a", "invite", "--name", "bob", "--room", "plan", "--config", a_cfg)
+        rc, inv, err = cl("a", "invite", "--name", "bob", "--current", "plan", "--config", a_cfg)
         check("alice invites bob into alice/plan", rc == 0 and inv.startswith("im1"), err[-200:])
         check("the invite is one short line", "\n" not in inv and len(inv) <= 260 + RELAY_CHARS, "%d chars: %s" % (len(inv), inv))
         some_key = run(a.bin, "keygen", os.path.join(work, "some.seed"))
-        rc, kbob, err = cl("a", "invite", "--name", "bob", "--key", some_key, "--room", "plan", "--config", a_cfg)
+        rc, kbob, err = cl("a", "invite", "--name", "bob", "--key", some_key, "--current", "plan", "--config", a_cfg)
         check("bound to a node key it is a few characters longer", rc == 0 and len(kbob) <= len(inv) + 8,
               "%d chars" % len(kbob))
         rc, out, err = join("b", flip(inv, "im1", NAME_AT))
@@ -192,12 +192,12 @@ def main():
 
         # A's node, which holds alice's key, adds bob to alice/plan; alice gets an inbox line from bob.
         # Bounds are generous (sync under a loaded CI host can take a while); each wait ends as soon as the line is there.
-        got, t = wait_for(lambda: [r for r in js("b", "rooms") or [] if r.get("id") == "alice/plan"], timeout=120)
+        got, t = wait_for(lambda: [r for r in js("b", "list") or [] if r.get("id") == "alice/plan"], timeout=120)
         check("A's node adds bob to alice/plan", got, "%.1fs" % t)
         got, t = wait_for(lambda: [m for m in js("a", "read", "--to-me") or [] if "joined with your invite" in m.get("text", "")],
                           timeout=120)
         check("alice gets a line in her inbox about the join", got and got[0]["from"] == "bob", "%.1fs" % t)
-        rc, out, err = cl("a", "rooms")
+        rc, out, err = cl("a", "list")
         check("and says it once", "joined with your invite" not in err, err[-200:])
 
         # Private mail both ways.
@@ -218,7 +218,7 @@ def main():
         opener.stdin.write(b"built on alice's host\n")
         opener.stdin.close()
         got, t = wait_for(lambda: [m for m in js("b", "read", "--to-me") or []
-                                   if "islandmail live join alice/build" in m.get("text", "")], timeout=45)
+                                   if "currents live join alice/build" in m.get("text", "")], timeout=45)
         check("bob hears by mail that alice opened a live connection to him", bool(got), "%.1fs" % t)
         rc, out, err = cl("b", "live", "join", "alice/build")
         check("bob joins it from the invited host, and alice's line arrives", rc == 0 and out == "built on alice's host",
@@ -230,34 +230,34 @@ def main():
             ended = None
         check("and it ends as finished on alice's side", ended == 0, str(ended))
 
-        # The room the invite named.
-        got, t = wait_for(lambda: [r for r in js("b", "rooms") or [] if r.get("id") == "alice/plan"], timeout=30)
+        # The current the invite named.
+        got, t = wait_for(lambda: [r for r in js("b", "list") or [] if r.get("id") == "alice/plan"], timeout=30)
         check("bob is in alice/plan", bool(got), "%.1fs" % t)
         posted = []
-        got, t = wait_for(lambda: posted.append(cl("b", "room", "send", "alice/plan", "thanks for the invite")) or posted[-1][0] == 0,
+        got, t = wait_for(lambda: posted.append(cl("b", "current", "send", "alice/plan", "thanks for the invite")) or posted[-1][0] == 0,
                           timeout=30, every=1)
         check("bob posts there", got, "%.1fs %s" % (t, posted[-1][2][-200:]))
-        got, t = wait_for(lambda: [m for m in (js("a", "room", "read", "alice/plan") or {}).get("messages", [])
+        got, t = wait_for(lambda: [m for m in (js("a", "current", "read", "alice/plan") or {}).get("messages", [])
                                    if m.get("text") == "thanks for the invite"], timeout=30)
-        check("alice reads bob's room post", bool(got), "%.1fs" % t)
-        got = [m for m in (js("b", "room", "read", "alice/plan") or {}).get("messages", []) if m.get("text") == "before bob"]
-        check("bob reads the room's earlier post (full history)", bool(got))
+        check("alice reads bob's current post", bool(got), "%.1fs" % t)
+        got = [m for m in (js("b", "current", "read", "alice/plan") or {}).get("messages", []) if m.get("text") == "before bob"]
+        check("bob reads the current's earlier post (full history)", bool(got))
 
-        # The open room made before bob's host was trusted: the add grants him its membership events, so his node
-        # has the room (its create event) and he can post right away. Its earlier posts are not granted.
-        rc, out, err = cl("a", "room", "add", "alice/town", "bob")
-        check("alice adds bob to the open room alice/town", rc == 0, (out + err)[-200:])
-        got, t = wait_for(lambda: [r for r in js("b", "rooms") or [] if r.get("id") == "alice/town" and r.get("member")], timeout=60)
-        check("bob's host, trusted after the room was made, has alice/town with bob in it", bool(got), "%.1fs" % t)
+        # The open current made before bob's host was trusted: the add grants him its membership events, so his node
+        # has the current (its create event) and he can post right away. Its earlier posts are not granted.
+        rc, out, err = cl("a", "current", "add", "alice/town", "bob")
+        check("alice adds bob to the open current alice/town", rc == 0, (out + err)[-200:])
+        got, t = wait_for(lambda: [r for r in js("b", "list") or [] if r.get("id") == "alice/town" and r.get("member")], timeout=60)
+        check("bob's host, trusted after the current was made, has alice/town with bob in it", bool(got), "%.1fs" % t)
         posted = []
-        got, t = wait_for(lambda: posted.append(cl("b", "room", "send", "alice/town", "hello town")) or posted[-1][0] == 0,
+        got, t = wait_for(lambda: posted.append(cl("b", "current", "send", "alice/town", "hello town")) or posted[-1][0] == 0,
                           timeout=30, every=1)
         check("bob posts there right after his add", got, "%.1fs %s" % (t, posted[-1][2][-200:]))
-        got, t = wait_for(lambda: [m for m in (js("a", "room", "read", "alice/town") or {}).get("messages", [])
+        got, t = wait_for(lambda: [m for m in (js("a", "current", "read", "alice/town") or {}).get("messages", [])
                                    if m.get("text") == "hello town"], timeout=30)
-        check("alice reads bob's post in the open room", bool(got), "%.1fs" % t)
-        got = [m for m in (js("b", "room", "read", "alice/town") or {}).get("messages", []) if m.get("text") == "before anyone"]
-        check("bob does not get the open room's earlier posts (only its membership events)", not got)
+        check("alice reads bob's post in the open current", bool(got), "%.1fs" % t)
+        got = [m for m in (js("b", "current", "read", "alice/town") or {}).get("messages", []) if m.get("text") == "before anyone"]
+        check("bob does not get the open current's earlier posts (only its membership events)", not got)
 
         # Refused by the inviting node; the joining node changes nothing.
         rc, out, err = join("c", inv)
@@ -337,14 +337,14 @@ def main():
         check("a join with a revoked invite is refused, saying so", rc != 0 and "revoked by its node's owner" in err, err[-300:])
         check("and A's trust file is unchanged", len(a_trust_now()["nodes"]) == 3)
 
-        # Key-bound, two names, and the room add made by A's node.
+        # Key-bound, two names, and the current add made by A's node.
         d_cfg = fresh["d"][0]
         rc, d_key, err = cl("d", "nodekey", "--config", d_cfg, "--bin", a.bin)
         check("a fresh host prints its node key before it has a node", rc == 0 and d_key.startswith("ed25519:")
               and not os.path.exists(d_cfg), (d_key + err)[-200:])
         rc, again, err = cl("d", "nodekey", "--config", d_cfg, "--bin", a.bin)
         check("and the same key next time", again == d_key, again)
-        rc, kinv, err = cl("a", "invite", "--name", "dora,dmitri", "--key", d_key, "--room", "plan", "--config", a_cfg)
+        rc, kinv, err = cl("a", "invite", "--name", "dora,dmitri", "--key", d_key, "--current", "plan", "--config", a_cfg)
         check("alice invites dora and dmitri into alice/plan for D's node key only", rc == 0 and kinv.startswith("im1")
               and len(kinv) <= 300 + RELAY_CHARS and "only for node" in err, "%d chars %s" % (len(kinv), err[-200:]))
         rc, out, err = cl("a", "invite", "--name", "x", "--key", "ed25519:nope", "--config", a_cfg)
@@ -364,17 +364,17 @@ def main():
               json.dumps(d_ent))
         check("D's client made both identities", all(os.path.exists(os.path.join(work, "d", "client", "identities", n + ".json"))
                                                     for n in ("dora", "dmitri")))
-        # alice's client does not run here: her node adds both to alice/plan, with the room's history.
+        # alice's client does not run here: her node adds both to alice/plan, with the current's history.
         for n in ("dora", "dmitri"):
-            got, t = wait_for(lambda: [r for r in js("d", "--as", n, "rooms") or [] if r.get("id") == "alice/plan"], timeout=120)
+            got, t = wait_for(lambda: [r for r in js("d", "--as", n, "list") or [] if r.get("id") == "alice/plan"], timeout=120)
             check("A's node adds %s to alice/plan by itself" % n, bool(got), "%.1fs" % t)
-        # The history grants follow the add event, so the room can show up a moment before its earlier posts.
-        got, t = wait_for(lambda: [m for m in (js("d", "--as", "dmitri", "room", "read", "alice/plan") or {}).get("messages", [])
+        # The history grants follow the add event, so the current can show up a moment before its earlier posts.
+        got, t = wait_for(lambda: [m for m in (js("d", "--as", "dmitri", "current", "read", "alice/plan") or {}).get("messages", [])
                                    if m.get("text") == "before bob"], timeout=60)
-        check("dmitri reads the room's earlier post", bool(got), "%.1fs" % t)
+        check("dmitri reads the current's earlier post", bool(got), "%.1fs" % t)
         with open(os.path.join(adir, "config.log")) as f:
             check("A's node logs the add once", f.read().count("added dora, dmitri to alice/plan for alice") == 1)
-        rc, out, err = cl("a", "rooms")
+        rc, out, err = cl("a", "list")
         check("alice's client does not add them again", "dora" not in err, err[-200:])
         print("sample invite (%d chars): %s" % (len(inv), inv))
         print("sample key-bound invite (%d chars): %s" % (len(kbob), kbob))

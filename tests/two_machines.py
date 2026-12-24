@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Live connections and mail between two different machines, with throwaway keys and made-up data only.
 
-  two_machines.py keys DIR --bin B --islandmail C             once: both machines' keys and the network, into DIR
-  two_machines.py run DIR left|right --bin B --islandmail C   on each machine, started within ten minutes of each other
+  two_machines.py keys DIR --bin B --currents C             once: both machines' keys and the network, into DIR
+  two_machines.py run DIR left|right --bin B --currents C   on each machine, started within ten minutes of each other
 
 DIR is a folder both machines see; without one, give each its own copy and --relay n0 (iroh's public relays, which see
 only encrypted traffic). Everything else goes to a temporary folder of the machine. Every time is measured on one
@@ -26,12 +26,12 @@ ap.add_argument("what", choices=["keys", "run"])
 ap.add_argument("dir", type=os.path.abspath)
 ap.add_argument("me", nargs="?", choices=["left", "right"])
 ap.add_argument("--bin", required=True, type=os.path.abspath)
-ap.add_argument("--islandmail", required=True, type=os.path.abspath)
+ap.add_argument("--currents", required=True, type=os.path.abspath)
 ap.add_argument("--relay")
 ap.add_argument("--mb", type=int, default=2000)
 ap.add_argument("--secs", type=int, default=60)
 A = ap.parse_args()
-sys.path.insert(0, os.path.join(os.path.dirname(A.islandmail), "..", "tests"))
+sys.path.insert(0, os.path.join(os.path.dirname(A.currents), "..", "tests"))
 from two_nodes import Node, check, client_env, free_port, agent_token, report, req, run, run_client, wait_for  # noqa: E402
 
 BOTH = ("left", "right")
@@ -58,7 +58,7 @@ def shared(name, text=None, wait=600):
 class Side:
     def __init__(self, me):
         self.me, self.other = me, BOTH[me == "left"]
-        self.work = tempfile.mkdtemp(prefix="islandmail-")
+        self.work = tempfile.mkdtemp(prefix="currents-")
         self.dir, self.api, self.udp = os.path.join(self.work, "client"), free_port(), free_port(socket.SOCK_DGRAM)
         with open(os.path.join(A.dir, "net.json")) as f:
             net = json.load(f)
@@ -84,7 +84,7 @@ class Side:
         return req(method, self.api, path, agent_token(self.dir, self.api, self.name), body)[1]
 
     def live(self, *args):
-        p = subprocess.Popen([sys.executable, A.islandmail, "--as", self.name, "live", *args], stdin=subprocess.PIPE,
+        p = subprocess.Popen([sys.executable, A.currents, "--as", self.name, "live", *args], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, cwd=self.work)
         p.said = []
 
@@ -139,7 +139,7 @@ def left(s):
         return out
 
     echo = s.open("echo", "--with")
-    print(run_client(A.islandmail, s.env, "--as", s.name, "live")[1])
+    print(run_client(A.currents, s.env, "--as", s.name, "live")[1])
     t = trips(echo, 200)
     check("200 lines there and back", len(t) == 200, ms(t))
     t = mail("alone", 15)
@@ -225,7 +225,7 @@ def main():
     s = Side(A.me)
     try:
         check("the node starts", s.node.start())
-        run_client(A.islandmail, s.env, "--as", s.name, "whoami")
+        run_client(A.currents, s.env, "--as", s.name, "whoami")
         ok, t = wait_for(lambda: s.other + ".test" in str(s.call("GET", "/api/agents")), timeout=600, every=0.5)
         if check("the two machines know each other", ok, "%.1f s" % t):
             {"left": left, "right": right}[A.me](s)

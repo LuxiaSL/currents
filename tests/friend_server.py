@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """bob's agent, in a real Connectome host, uses a tool server that runs at alice's, through a live connection.
 
-  python3 tests/friend_server.py --bin NODE --islandmail CLIENT --host CONNECTOME_HOST_CHECKOUT [--workdir DIR]
+  python3 tests/friend_server.py --bin NODE --currents CLIENT --host CONNECTOME_HOST_CHECKOUT [--workdir DIR]
 
 Two throwaway nodes, alice on one and bob on the other. alice shares tests/made_up_server.py; bob's host has it in its
 recipe. The host's model is a stand-in in this process: it notes all it is sent, and calls a tool when the test says
@@ -89,14 +89,14 @@ class Scene:
         self.a, self.net, self.model, self.name, self.dir = a, net, model, name, os.path.join(work, name)
         os.makedirs(self.dir)
         self.log, self.said, self.alice = os.path.join(self.dir, "server.log"), [], None
-        env = {k: v for k, v in net.env("b").items() if k.startswith("ISLANDMAIL_")}
-        self.host = Host(a.host, self.dir, {"command": sys.executable, "args": [a.islandmail, "--as", "bob", "mcpl", "alice/" + name], "env": env,
+        env = {k: v for k, v in net.env("b").items() if k.startswith("CURRENTS_")}
+        self.host = Host(a.host, self.dir, {"command": sys.executable, "args": [a.currents, "--as", "bob", "mcpl", "alice/" + name], "env": env,
                                             "reconnect": True, "reconnectMaxIntervalMs": 10000},
                          "shared", provider="openai-compatible", baseUrl=model.url, model="stand-in")
 
     def share(self):
         self.alice = p = subprocess.Popen(
-            [sys.executable, self.a.islandmail, "--as", "alice", "live", "offer", self.name, "--to", "bob", "--",
+            [sys.executable, self.a.currents, "--as", "alice", "live", "offer", self.name, "--to", "bob", "--",
              sys.executable, os.path.abspath(made_up_server.__file__)],
             env={**self.net.env("a"), "MADE_UP_LOG": self.log}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         threading.Thread(target=lambda: self.said.extend(line.decode().strip() for line in p.stderr), daemon=True).start()
@@ -156,8 +156,8 @@ class Scene:
 
 
 def main():
-    a, work = suite_args("islandmail", "host")
-    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob"]}, 2, a.islandmail)
+    a, work = suite_args("currents", "host")
+    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob"]}, 2, a.currents)
     model, scenes = Model(), []
 
     def scene(name):

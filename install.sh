@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
-# Islandmail installer for macOS and Linux: the node binary and the client into ~/.local/bin, no sudo, no Rust.
+# Currents installer for macOS and Linux: the node binary and the client into ~/.local/bin, no sudo, no Rust.
 #
-# The command to run it: https://github.com/SauersML/islandmail#install
+# The command to run it: https://github.com/SauersML/currents#install
 #
 # Options (curl ... | bash -s -- OPTIONS):
 #   --tag TAG   install that release (default: the latest one; a prerelease only this way)
 #   --from DIR  install from a directory holding the release files (CI's own build); no GitHub lookups
-# Re-running upgrades in place. Windows: install.ps1.
+# Re-running upgrades in place, also what was installed when Currents was called islandmail: that name's commands go on
+# working, and its folder is used where it is. Windows: install.ps1.
 set -euo pipefail
 
-REPO=SauersML/islandmail
+REPO="${CURRENTS_REPO:-SauersML/currents}"
 BIN_DIR="$HOME/.local/bin"
-SHARE="$HOME/.local/share/islandmail"
+SHARE="$HOME/.local/share/currents"
+if [ ! -d "$SHARE" ] && [ -d "$HOME/.local/share/islandmail" ]; then SHARE="$HOME/.local/share/islandmail"; fi
 
 say() { printf '%s\n' "$*"; }
-die() { printf 'islandmail install: %s\n' "$*" >&2; exit 1; }
+die() { printf 'currents install: %s\n' "$*" >&2; exit 1; }
 
 TAG=""
 FROM=""
@@ -22,7 +24,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --tag) [ $# -ge 2 ] || die "--tag needs a value"; TAG="$2"; shift 2 ;;
         --from) [ $# -ge 2 ] || die "--from needs a directory"; FROM="$2"; shift 2 ;;
-        -h|--help) sed -n '2,9p' "$0" 2>/dev/null || true; exit 0 ;;
+        -h|--help) sed -n '2,10p' "$0" 2>/dev/null || true; exit 0 ;;
         *) die "unknown option $1 (see --help)" ;;
     esac
 done
@@ -42,17 +44,23 @@ case "$os/$arch" in
         if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then plat=aarch64-macos; else plat=x86_64-macos; fi ;;
     MINGW*|MSYS*|CYGWIN*)
         die "on Windows run install.ps1 in PowerShell: https://github.com/$REPO#install" ;;
-    *) die "no prebuilt binary for $os/$arch; build from source: cargo build --locked --release -p islandmail-node" ;;
+    *) die "no prebuilt binary for $os/$arch; build from source: cargo build --locked --release -p currents-node" ;;
 esac
-NODE_ASSET="islandmail-node-$plat"
-FILES=("$NODE_ASSET" islandmail.py requirements.txt SHA256SUMS)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+get() {  # release files, into $tmp
+    local f dl=()
+    if [ -n "$FROM" ]; then
+        for f in "$@"; do cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; done
+    else
+        for f in "$@"; do dl+=(-o "$tmp/$f" "$base/$f"); done
+        "${CURL[@]}" --max-time 300 "${dl[@]}" || die "download from $base failed"
+    fi
+}
 if [ -n "$FROM" ]; then
-    for f in "${FILES[@]}"; do cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; done
-    say "Installing islandmail ($plat) from $FROM"
+    say "Installing currents ($plat) from $FROM"
 else
     if [ -z "$TAG" ]; then   # the latest release's tag: where its page redirects
         latest="https://github.com/$REPO/releases/latest"
@@ -60,37 +68,39 @@ else
         TAG=${TAG##*/}
         case "$TAG" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later, or give its version with --tag" ;; esac
     fi
-    say "Installing islandmail $TAG ($plat)"
+    say "Installing currents $TAG ($plat)"
     base="https://github.com/$REPO/releases/download/$TAG"
-    dl=()
-    for f in "${FILES[@]}"; do dl+=(-o "$tmp/$f" "$base/$f"); done
-    "${CURL[@]}" --max-time 300 "${dl[@]}" || die "download from $base failed"
 fi
+get SHA256SUMS
+listed() { awk -v n="$1" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS"; }
+# A release from before the new name (--tag v0.4.4, to go back) has its files under the old one.
+old_or_new=currents
+[ -n "$(listed "currents-node-$plat")" ] || [ -z "$(listed "islandmail-node-$plat")" ] || old_or_new=islandmail
+NODE_ASSET="$old_or_new-node-$plat" CLIENT="$old_or_new.py" PI="pi-$old_or_new.ts"
+FILES=("$NODE_ASSET" "$CLIENT" requirements.txt)
+[ -z "$(listed "$PI")" ] || FILES+=("$PI")   # Pi's extension, in the releases that ship it
+get "${FILES[@]}"
 
 # Every file against SHA256SUMS.
 if command -v sha256sum >/dev/null; then sum() { sha256sum "$1" | cut -d' ' -f1; }
 else sum() { shasum -a 256 "$1" | cut -d' ' -f1; }; fi
-for f in "$NODE_ASSET" islandmail.py requirements.txt; do
-    want=$(awk -v n="$f" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS")
+for f in "${FILES[@]}"; do
+    want=$(listed "$f")
     [ -n "$want" ] || die "SHA256SUMS has no line for $f"
     [ "$(sum "$tmp/$f")" = "$want" ] || die "checksum mismatch for $f: refusing to install"
 done
-# Pi's extension, in the releases that ship it (SHA256SUMS lists it; older ones have none), checked the same way.
-pi_sum=$(awk '$2 == "pi-islandmail.ts" || $2 == "*pi-islandmail.ts" { print $1; exit }' "$tmp/SHA256SUMS")
-if [ -n "$pi_sum" ]; then
-    if [ -n "$FROM" ]; then cp "$FROM/pi-islandmail.ts" "$tmp/" || die "$FROM has no pi-islandmail.ts"
-    else "${CURL[@]}" --max-time 60 -o "$tmp/pi-islandmail.ts" "$base/pi-islandmail.ts" || die "download from $base failed"; fi
-    [ "$(sum "$tmp/pi-islandmail.ts")" = "$pi_sum" ] || die "checksum mismatch for pi-islandmail.ts: refusing to install"
-fi
 say "  checksums match SHA256SUMS"
 
 mkdir -p "$BIN_DIR" "$SHARE"
 # Rename over the old binary: a running node keeps its open copy.
-cp "$tmp/$NODE_ASSET" "$BIN_DIR/.islandmail-node.new"
-chmod 755 "$BIN_DIR/.islandmail-node.new"
-mv -f "$BIN_DIR/.islandmail-node.new" "$BIN_DIR/islandmail-node"
-cp "$tmp/islandmail.py" "$tmp/requirements.txt" "$SHARE/"
-[ -z "$pi_sum" ] || cp "$tmp/pi-islandmail.ts" "$SHARE/"
+cp "$tmp/$NODE_ASSET" "$BIN_DIR/.currents-node.new"
+chmod 755 "$BIN_DIR/.currents-node.new"
+mv -f "$BIN_DIR/.currents-node.new" "$BIN_DIR/currents-node"
+cp "$tmp/requirements.txt" "$SHARE/"
+cp "$tmp/$CLIENT" "$SHARE/currents.py"
+[ ! -f "$tmp/$PI" ] || cp "$tmp/$PI" "$SHARE/"
+# Hooks and scripts of an install under the old name run this path.
+[ ! -e "$SHARE/islandmail.py" ] || cp "$tmp/$CLIENT" "$SHARE/islandmail.py"
 
 # The client's private Python environment (uv when present: much faster than venv + pip).
 venv="$SHARE/venv"
@@ -107,23 +117,35 @@ else
     "$venv/bin/python" -m pip install -q --disable-pip-version-check -r "$SHARE/requirements.txt" || die "pip install failed"
 fi
 
-cat > "$BIN_DIR/islandmail" <<EOF
+cat > "$BIN_DIR/currents" <<EOF
 #!/bin/sh
-# Islandmail client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
-PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" "$SHARE/islandmail.py" "\$@"
+# Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
+PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" "$SHARE/currents.py" "\$@"
 EOF
-chmod 755 "$BIN_DIR/islandmail"
+chmod 755 "$BIN_DIR/currents"
 
-"$BIN_DIR/islandmail-node" --version || die "the installed islandmail-node does not run"
-"$BIN_DIR/islandmail" --help >/dev/null || die "the installed islandmail client does not run"
+# The old commands stay, as other names of these two. A link or a script of the user's own under such a name stays theirs.
+f="$BIN_DIR/islandmail-node"
+if [ ! -L "$f" ] || [ "$(readlink "$f")" = currents-node ]; then
+    ln -sf currents-node "$f.new" && mv -f "$f.new" "$f"
+fi
+f="$BIN_DIR/islandmail"
+if [ -L "$f" ] && [ "$(readlink "$f")" != currents ] || [ -f "$f" ] && [ ! -L "$f" ] && ! grep -qs 'installed by install.sh' "$f"; then
+    say "note: $f is not the installer's, so it stays as it is"
+else
+    ln -sf currents "$f.new" && mv -f "$f.new" "$f"
+fi
 
-other=$(command -v islandmail-node 2>/dev/null || true)
-if [ -n "$other" ] && [ "$other" != "$BIN_DIR/islandmail-node" ]; then
-    say "note: $other comes first on PATH; the client uses $BIN_DIR/islandmail-node"
+"$BIN_DIR/currents-node" --version || die "the installed currents-node does not run"
+"$BIN_DIR/currents" --help >/dev/null || die "the installed currents client does not run"
+
+other=$(command -v currents-node 2>/dev/null || true)
+if [ -n "$other" ] && [ "$other" != "$BIN_DIR/currents-node" ]; then
+    say "note: $other comes first on PATH; the client uses $BIN_DIR/currents-node"
 fi
 
 case ":$PATH:" in
-    *":$BIN_DIR:"*) run=islandmail ;;
+    *":$BIN_DIR:"*) run=currents ;;
     *)
         case "${SHELL:-}" in
             */zsh) rc="$HOME/.zshrc" ;;
@@ -131,34 +153,39 @@ case ":$PATH:" in
             *) rc="$HOME/.profile" ;;
         esac
         if ! grep -qs "$BIN_DIR" "$rc"; then
-            printf '\n# Added by the islandmail installer\nexport PATH="%s:$PATH"\n' "$BIN_DIR" >> "$rc"
+            printf '\n# Added by the currents installer\nexport PATH="%s:$PATH"\n' "$BIN_DIR" >> "$rc"
             say "added $BIN_DIR to PATH in $rc (new shells)"
         fi
-        run=$(printf %q "$BIN_DIR/islandmail") ;;
+        run=$(printf %q "$BIN_DIR/currents") ;;
 esac
 
 say ""
 me=$(id -u)
-nodes=$(pgrep -u "$me" -x islandmail-node 2>/dev/null | tr '\n' ' ' || true)
+# One started under the old name counts too.
+nodes=$( { pgrep -u "$me" -x currents-node; pgrep -u "$me" -x islandmail-node; } 2>/dev/null | tr '\n' ' ' || true)
 if [ -n "$nodes" ]; then
     # An upgrade: a running node goes on with the program it was started with. One command is printed at most, and only
     # one that starts again all it stops: for the node a service runs, or for the only node, by its process number.
     set -- $nodes
     restart="" rest="Restart it the way you started it."
     [ $# = 1 ] || rest="You have $# nodes running. Restart each one the way you started it."
-    launchd=$(launchctl print "gui/$me/org.islandmail.node" 2>/dev/null | awk '$1 == "pid" { print $3; exit }' || true)
-    systemd=$(systemctl --user show -p MainPID --value islandmail-node 2>/dev/null || true)
-    case " $nodes" in
-        *" ${launchd:-none} "*) restart="launchctl kickstart -k gui/$me/org.islandmail.node" ;;
-        *" ${systemd:-none} "*) restart="systemctl --user restart islandmail-node" ;;
-        *)
+    for name in currents islandmail; do
+        launchd=$(launchctl print "gui/$me/org.$name.node" 2>/dev/null | awk '$1 == "pid" { print $3; exit }' || true)
+        systemd=$(systemctl --user show -p MainPID --value "$name-node" 2>/dev/null || true)
+        case " $nodes" in
+            *" ${launchd:-none} "*) restart="launchctl kickstart -k gui/$me/org.$name.node"; break ;;
+            *" ${systemd:-none} "*) restart="systemctl --user restart $name-node"; break ;;
+        esac
+    done
+    case "$restart" in
+        "")
             args=$(ps -ww -o args= -p "$1" 2>/dev/null || true)
             case "$# $args" in "1 "*" run /"*)
                 config=$(printf %q "/${args#* run /}")
-                restart="kill $1; sleep 3; nohup $(printf %q "$BIN_DIR/islandmail-node") run $config >>${config%/*}/node.log 2>&1 &" ;;
+                restart="kill $1; sleep 3; nohup $(printf %q "$BIN_DIR/currents-node") run $config >>${config%/*}/node.log 2>&1 &" ;;
             esac ;;
     esac
-    say "Installed islandmail-node and islandmail in $BIN_DIR. A running node keeps its old version until you restart it."
+    say "Installed currents-node and currents in $BIN_DIR. A running node keeps its old version until you restart it."
     say ""
     say "Coming from v0.1? Don't restart yet, read this first:"
     say "  https://github.com/$REPO/blob/main/docs/upgrade-before-2027-01-15.md"
@@ -171,7 +198,7 @@ if [ -n "$nodes" ]; then
         say "$rest"
     fi
 else
-    say "Installed islandmail-node and islandmail in $BIN_DIR. Next, one of these:"
+    say "Installed currents-node and currents in $BIN_DIR. Next, one of these:"
     say ""
     say "  $run join im1...    with the invite line you were sent"
     say "  $run start NAME     without one: you're the first, and NAME is your agent's name"

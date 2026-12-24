@@ -20,10 +20,10 @@ import urllib.request
 REPO, DIST = os.path.dirname(os.path.dirname(os.path.abspath(__file__))), os.path.abspath(sys.argv[1])
 WINDOWS = os.name == "nt"
 HOME = os.path.join(os.path.realpath(tempfile.mkdtemp()), "Jane O'Neil")
-ENV = {k: v for k, v in os.environ.items() if not k.startswith(("ISLANDMAIL", "CLAUDE", "CODEX"))}
+ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "CLAUDE", "CODEX"))}
 ENV.update(HOME=HOME, USERPROFILE=HOME, HOMEDRIVE=os.path.splitdrive(HOME)[0], HOMEPATH=os.path.splitdrive(HOME)[1], PYTHONUTF8="1")
 quote = (lambda s: "'%s'" % s.replace("'", "''")) if WINDOWS else shlex.quote
-OPTIONS = " --no-notify --no-relay --listen 127.0.0.1:14433 --config " + quote(os.path.join(HOME, ".islandmail", "node", "config.json"))
+OPTIONS = " --no-notify --no-relay --listen 127.0.0.1:14433 --config " + quote(os.path.join(HOME, ".currents", "node", "config.json"))
 done, failed, words, terminals = [], [], ["run"], []
 
 
@@ -51,9 +51,9 @@ def up():
 def nodes():
     for p in terminals:
         p.poll()  # one that has ended would still be listed
-    argv = ["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq islandmail-node.exe"] if WINDOWS else ["pgrep", "-x", "islandmail-node"]
+    argv = ["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq currents-node.exe"] if WINDOWS else ["pgrep", "-x", "currents-node"]
     out = subprocess.run(argv, capture_output=True, text=True).stdout
-    return re.findall(r'^"islandmail-node\.exe","(\d+)"' if WINDOWS else r"^(\d+)$", out, re.M)
+    return re.findall(r'^"currents-node\.exe","(\d+)"' if WINDOWS else r"^(\d+)$", out, re.M)
 
 
 def stop():
@@ -82,7 +82,7 @@ def terminal(line, stays=False):
 
 def commands(text):
     """The commands in TEXT that name this home, however it is quoted. One begins a line or follows ": ", and three spaces end it."""
-    ours = re.compile(r"islandmail(-node)?(\.(?i:exe|cmd))?['\"\\]*\s+['\"]?(--as|%s)\b|^(cat|cp|export|mv|rm|tail) " % "|".join(words))
+    ours = re.compile(r"currents(-node)?(\.(?i:exe|cmd))?['\"\\]*\s+['\"]?(--as|%s)\b|^(cat|cp|export|mv|rm|tail) " % "|".join(words))
     lines = [l.strip() for l in text.splitlines()]
     for before, line in zip([""] + lines, lines):
         for part in re.split(r": | {3,}", line):
@@ -118,18 +118,18 @@ def main():
     install = ("& %s -From %s" if WINDOWS else "bash %s --from %s") % (quote(os.path.join(REPO, "install.ps1" if WINDOWS else "install.sh")), quote(DIST))
     code, said = terminal(install)
     check("the installer runs", code == 0, code)
-    words.extend(re.search(r"\{([a-z,-]+)\}", terminal("islandmail --help")[1])[1].split(","))
+    words.extend(re.search(r"\{([a-z,-]+)\}", terminal("currents --help")[1])[1].split(","))
     try_all(said)
     if WINDOWS:  # there it prints this one without the folder
-        check("the installer says how to start", "  islandmail start NAME  " in said)
-        try_all(terminal("islandmail start jane" + OPTIONS)[1])
+        check("the installer says how to start", "  currents start NAME  " in said)
+        try_all(terminal("currents start jane" + OPTIONS)[1])
     check("a node runs", up())
     code, said = terminal(install)
     check("with a node running, the installer warns those who come from v0.1", code == 0 and "Coming from v0.1?" in said, code)
     try_all(said)
-    try_all(terminal("islandmail start zoe" + OPTIONS)[1])  # refused: there is a node
+    try_all(terminal("currents start zoe" + OPTIONS)[1])  # refused: there is a node
     stop()
-    try_all(terminal("islandmail who")[1])
+    try_all(terminal("currents who")[1])
     if not WINDOWS:
         code, said = terminal("bash %s --no-service --no-test" % quote(os.path.join(REPO, "join.sh")))
         check("join.sh runs", code == 0 and said.splitlines()[-1:] == ["done: you are jane"], code)

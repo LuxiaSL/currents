@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""A real Connectome host (its own mock model, no key) gets its mail through `islandmail mcpl`.
+"""A real Connectome host (its own mock model, no key) gets its mail through `currents mcpl`.
 
-  python3 tests/connectome_host.py --bin NODE --islandmail CLIENT --host CONNECTOME_HOST_CHECKOUT [--workdir DIR]
+  python3 tests/connectome_host.py --bin NODE --currents CLIENT --host CONNECTOME_HOST_CHECKOUT [--workdir DIR]
 
 Two throwaway nodes: "home" holds pebble, the agent the host runs; "peer" holds quill, who posts. What was posted while
 the node or the host was down, or the host stood still, has to be in what the host shows its model, once each and in
@@ -58,17 +58,17 @@ class Host:
 
 
 def main():
-    a, work = suite_args("islandmail", "host")
-    net = Network(a.bin, work, {"home": ["pebble"], "peer": ["quill"]}, 2, a.islandmail)
-    env = {k: v for k, v in net.env("home").items() if k.startswith("ISLANDMAIL_")}
-    host = Host(a.host, work, {"command": sys.executable, "args": [os.path.abspath(a.islandmail), "--as", "pebble", "mcpl"],
+    a, work = suite_args("currents", "host")
+    net = Network(a.bin, work, {"home": ["pebble"], "peer": ["quill"]}, 2, a.currents)
+    env = {k: v for k, v in net.env("home").items() if k.startswith("CURRENTS_")}
+    host = Host(a.host, work, {"command": sys.executable, "args": [os.path.abspath(a.currents), "--as", "pebble", "mcpl"],
                                "env": env, "reconnect": True})
     quill = lambda *x: net.client("peer", "--as", "quill", *x)
 
     def post(tag):
-        # Room posts and then a DM.
+        # Current posts and then a DM.
         for i in range(POSTS):
-            to = ("dm", "pebble") if i == POSTS - 1 else ("room", "send", "quill/den")
+            to = ("dm", "pebble") if i == POSTS - 1 else ("current", "send", "quill/den")
             rc, out = quill(*to, "m_%s_%d" % (tag, i))
             if rc:
                 check("post %s %d" % (tag, i), False, out[-300:])
@@ -81,8 +81,8 @@ def main():
     try:
         net.start()
         check("pebble signs in", net.client("home", "--as", "pebble", "whoami")[0] == 0)
-        check("quill makes a room with pebble", wait_for(lambda: quill("room", "new", "den", "@pebble")[0] == 0, 60, 2)[0])
-        check("the room reaches pebble's node", wait_for(lambda: "den" in net.client("home", "--as", "pebble", "rooms")[1], 60, 1)[0])
+        check("quill makes a current with pebble", wait_for(lambda: quill("current", "new", "den", "@pebble")[0] == 0, 60, 2)[0])
+        check("the current reaches pebble's node", wait_for(lambda: "den" in net.client("home", "--as", "pebble", "list")[1], 60, 1)[0])
         host.start()
         check("the host starts", wait_for(lambda: os.path.exists(os.path.join(host.dir, "data", "ipc.sock")), 90)[0])
         post("live")

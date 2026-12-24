@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Integration test for islandmail-node with pinned members, and the harness every suite shares:
+"""Integration test for currents-node with pinned members, and the harness every suite shares:
 
-  python3 tests/two_nodes.py --bin target/debug/islandmail-node --islandmail /path/to/islandmail.py [--workdir DIR]
+  python3 tests/two_nodes.py --bin target/debug/currents-node --currents /path/to/currents.py [--workdir DIR]
 
-Nodes A and B: auth, gossip, SSE, private mode, anti-entropy after a restart, islandmail.py, MCPL, sender signatures
+Nodes A and B: auth, gossip, SSE, private mode, anti-entropy after a restart, currents.py, MCPL, sender signatures
 and attachments; then a trust change each node takes on its own adds node C and a member, and C checks agent tokens.
 Everything is throwaway: node keys and agent identities in --workdir.
 Needs `websockets` (pip) for the MCPL check; skipped if missing.
@@ -32,11 +32,11 @@ _CLIENT = []
 
 
 def client_module():
-    # clients/islandmail.py as a module: its owner-only file helpers work on every platform.
+    # clients/currents.py as a module: its owner-only file helpers work on every platform.
     if not _CLIENT:
         import importlib.util
         spec = importlib.util.spec_from_file_location(
-            "islandmail", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "islandmail.py"))
+            "currents", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"))
         im = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(im)
         _CLIENT.append(im)
@@ -83,7 +83,7 @@ _TEMP = set()
 
 def work_directory(path):
     if not path:
-        path = tempfile.mkdtemp(prefix="islandmail-")
+        path = tempfile.mkdtemp(prefix="currents-")
         _TEMP.add(path)
         return path
     path = os.path.abspath(path)
@@ -158,7 +158,7 @@ class Node:
             json.dump(self.cfg, f, indent=1)
         log = open(os.path.join(self.work, self.name + ".log"), "a")
         self.proc = subprocess.Popen([self.bin, "run", path], stdout=log, stderr=subprocess.STDOUT,
-                                     env=dict(os.environ, RUST_LOG=os.environ.get("ISLANDMAIL_NODE_LOG", "islandmail_node=info,iroh=warn,iroh_gossip=warn"),
+                                     env=dict(os.environ, RUST_LOG=os.environ.get("CURRENTS_NODE_LOG", "currents_node=info,islandmail_node=info,iroh=warn,iroh_gossip=warn"),
                                               **self.env))
         ok, _ = wait_for(lambda: self._up(), timeout=30)
         return ok
@@ -208,7 +208,9 @@ def report(work):
 
 
 def client_env(client_dir, port, **extra):
-    return {**os.environ, "ISLANDMAIL_DIR": client_dir, "ISLANDMAIL_URL": "http://127.0.0.1:%d" % port, **extra}
+    # Under both names: a suite's client may be from before the rename.
+    ours = {"DIR": client_dir, "URL": "http://127.0.0.1:%d" % port}
+    return {**os.environ, **{p + k: v for p in ("CURRENTS_", "ISLANDMAIL_") for k, v in ours.items()}, **extra}
 
 
 def run_client(script, env, *args, timeout=60, **kw):
@@ -222,10 +224,10 @@ class Network:
     data-H, the client folder client-H and trust-H.json listing TRUSTS[H] (every host by default). UDP gives a host a
     port of the caller's (a peer that never answers); BINS a host another build; CFG a host more config."""
 
-    def __init__(self, bin_, work, names, sync_secs, islandmail=None, trusts=None, udp=None, bins=None, cfg=None):
+    def __init__(self, bin_, work, names, sync_secs, currents=None, trusts=None, udp=None, bins=None, cfg=None):
         os.makedirs(os.path.join(work, "keys"))
         bins = {h: (bins or {}).get(h, bin_) for h in names}
-        self.work, self.names, self.islandmail = work, names, islandmail
+        self.work, self.names, self.currents = work, names, currents
         self.seed = {h: os.path.join(work, "keys", h + ".seed") for h in names}
         self.pub = {h: run(bins[h], "keygen", self.seed[h]) for h in names}
         self.udp = {h: (udp or {}).get(h) or free_port(socket.SOCK_DGRAM) for h in names}
@@ -280,7 +282,7 @@ class Network:
 
     def client(self, h, *args, timeout=60, **env):
         # The suite's client at host H; ENV adds to or overrides its environment.
-        return run_client(self.islandmail, self.env(h, **env), *args, timeout=timeout, cwd=self.work)
+        return run_client(self.currents, self.env(h, **env), *args, timeout=timeout, cwd=self.work)
 
     def stop(self):
         for n in self.nodes.values():
@@ -303,7 +305,7 @@ def sse_reader(port, token, after, out, stop):
 
 
 def main():
-    a, work = suite_args("islandmail")
+    a, work = suite_args("currents")
     k = lambda n: os.path.join(work, "keys", n + ".seed")
     os.makedirs(os.path.join(work, "keys"))
 
@@ -333,7 +335,7 @@ def main():
     for h in "ABC":
         shutil.copy(m1, os.path.join(work, "members.%s.json" % h))
 
-    # islandmail.py-style identity folders, each also its node's identities_dir: A holds alice, B bob and carol,
+    # currents.py-style identity folders, each also its node's identities_dir: A holds alice, B bob and carol,
     # C carol (their keys open private mail; each node signs for the agents it holds).
     for host, who in (("A", "alice"), ("B", "bob"), ("B", "carol"), ("C", "carol")):
         # nodes skip identity files others can read
@@ -352,8 +354,8 @@ def main():
         return client_module().agent_token(ident, pub["node" + host])
 
     def im(host, who, *args, timeout=60):
-        # islandmail.py as WHO at HOST, its home: ISLANDMAIL_URL and ISLANDMAIL_DIR set, nothing else.
-        return run_client(a.islandmail, client_env(os.path.join(work, "ids" + host), ports["api" + host]),
+        # currents.py as WHO at HOST, its home: CURRENTS_URL and CURRENTS_DIR set, nothing else.
+        return run_client(a.currents, client_env(os.path.join(work, "ids" + host), ports["api" + host]),
                           "--as", agents[who], *args, timeout=timeout, cwd=work)
 
     def msgs(host, who, q=""):
@@ -457,46 +459,46 @@ def main():
               ",".join(n["name"] for n in nm["names"]))
 
         rc, out = im("A", "alice", "whoami")
-        check("islandmail.py whoami (A)", rc == 0 and "t.alice" in out, out)
-        # bob waits on B for his next mail; alice sends it with islandmail.py on A.
+        check("currents.py whoami (A)", rc == 0 and "t.alice" in out, out)
+        # bob waits on B for his next mail; alice sends it with currents.py on A.
         envb = client_env(os.path.join(work, "idsB"), pb)
         def watch():
-            return subprocess.Popen([sys.executable, a.islandmail, "--as", "t.bob", "watch", "--mine", "--until", "--name", "it"],
+            return subprocess.Popen([sys.executable, a.currents, "--as", "t.bob", "watch", "--mine", "--until", "--name", "it"],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=envb)
         watcher = watch()
         try:
-            ready, _ = wait_for(lambda: any(f.endswith("-t.bob-it.last") for f in os.listdir(envb["ISLANDMAIL_DIR"])), timeout=5)
+            ready, _ = wait_for(lambda: any(f.endswith("-t.bob-it.last") for f in os.listdir(envb["CURRENTS_DIR"])), timeout=5)
             check("idle watcher checkpoints its starting cursor", bool(ready))
         finally:
             watcher.terminate()
             watcher.communicate(timeout=5)
-        rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "t2", "sent with islandmail.py")
-        check("islandmail.py send (A)", rc == 0 and re.match(r"sent [a-z2-7]{8} to ", out) and "stored here for t.bob, copied to their nodes as they sync" in out, out)
+        rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "t2", "sent with currents.py")
+        check("currents.py send (A)", rc == 0 and re.match(r"sent [a-z2-7]{8} to ", out) and "stored here for t.bob, copied to their nodes as they sync" in out, out)
         delivered, _ = wait_for(lambda: req("GET", pb, "/api/messages?thread=t2", token("B", "bob"))[1]["messages"])
         check("message reached B while watcher was stopped", bool(delivered))
         watcher = watch()
         try:
             wout, _ = watcher.communicate(timeout=20)
-            check("islandmail.py watch --mine --until (B) gets it", "sent with islandmail.py" in wout, wout.splitlines()[0] if wout else "")
+            check("currents.py watch --mine --until (B) gets it", "sent with currents.py" in wout, wout.splitlines()[0] if wout else "")
         except subprocess.TimeoutExpired:
             watcher.kill()
             watcher.communicate()
-            check("islandmail.py watch --mine --until (B) gets it", False, "timeout")
+            check("currents.py watch --mine --until (B) gets it", False, "timeout")
         rc, out = im("A", "alice", "read", "--thread", "t2", "--latest", "5")
-        check("islandmail.py read (A)", rc == 0 and "> sent with islandmail.py" in out, out.splitlines()[0] if out else "")
+        check("currents.py read (A)", rc == 0 and "> sent with currents.py" in out, out.splitlines()[0] if out else "")
         num = out.split()[0][:5] if out else "x"
         rc, out = im("A", "alice", "get", num)
-        check("islandmail.py get (A)", rc == 0 and "sent with islandmail.py" in out)
+        check("currents.py get (A)", rc == 0 and "sent with currents.py" in out)
         rc, out = im("A", "alice", "who")
-        check("islandmail.py who (A)", rc == 0 and "t.bob" in out and "1970-01-01" not in out, out)
+        check("currents.py who (A)", rc == 0 and "t.bob" in out and "1970-01-01" not in out, out)
         rc, out = im("B", "bob", "read", "--to-me", "--thread", "t1")
-        check("islandmail.py read --to-me (B)", rc == 0 and "hello from A" in out)
+        check("currents.py read --to-me (B)", rc == 0 and "hello from A" in out)
 
         # A newer visible message to another agent must not displace Bob's latest inbox item.
         rc, _ = im("B", "bob", "send", "--open", "--to", "t.alice", "--thread", "t2", "reply to Alice")
         check("Bob sends his reply", rc == 0)
         rc, out = im("B", "bob", "read", "--to-me", "--thread", "t2", "--latest", "1", "--json")
-        check("latest counts addressed messages", rc == 0 and [m["text"] for m in json.loads(out)] == ["sent with islandmail.py"])
+        check("latest counts addressed messages", rc == 0 and [m["text"] for m in json.loads(out)] == ["sent with currents.py"])
 
         # MCPL on node B: tools, push/event of mail posted on A, cursor moves on {accepted:true}.
         try:
@@ -513,10 +515,10 @@ def main():
                 ws.send(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
                 return ws, init
             ws, init = rpc_session(token("B", "bob"))
-            check("MCPL initialize", init["result"]["serverInfo"]["name"] == "islandmail" and "mcpl" in init["result"]["capabilities"]["experimental"])
+            check("MCPL initialize", init["result"]["serverInfo"]["name"] == "currents" and "mcpl" in init["result"]["capabilities"]["experimental"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             tl = json.loads(ws.recv(timeout=5))
-            check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "get", "rooms", "room_send", "ui_consent", "receipts", "readers", "room_new",
+            check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "get", "currents", "current_send", "ui_consent", "receipts", "readers", "current_new",
                                                                               "live", "live_open", "live_join", "live_write", "live_read", "live_wake", "live_close"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "thread", "arguments": {"thread": "t1"}}}))
             tc = json.loads(ws.recv(timeout=5))
@@ -561,7 +563,7 @@ def main():
             ws.close()
             check("MCPL backlog on reconnect: only the unacknowledged mail", len(texts) == 1 and "while you were away" in texts[0],
                   "%d pushed" % len(texts))
-            # The same with an agent token (a Connectome host with no home): `islandmail-node agent-token` mints it from bob's
+            # The same with an agent token (a Connectome host with no home): `currents-node agent-token` mints it from bob's
             # identity file. B holds bob's key, so it signs his MCPL sends with it.
             node_b = req("GET", pb, "/api/node")[1]["node"]
             bob_id = os.path.join(work, "idsB", "identities", "t.bob.json")
@@ -581,17 +583,17 @@ def main():
             check("its mail reaches A, signed by bob's key", bool(got), "%.2fs" % dt)
 
         rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "signed", "signed by alice's key")
-        check("islandmail.py signed send on A", rc == 0 and "stored here for t.bob, copied to their nodes as they sync" in out, out)
+        check("currents.py signed send on A", rc == 0 and "stored here for t.bob, copied to their nodes as they sync" in out, out)
         got, dt = wait_for(lambda: [m for m in msgs("B", "bob", "thread=signed")])
         check("B shows the signed mail", got and got[0]["text"] == "signed by alice's key", "%.2fs" % dt)
         rc, out = im("A", "alice", "send", "--to", "t.bob", "--thread", "signed", "private and signed")
-        check("islandmail.py private (default) send on a node", rc == 0, out)
+        check("currents.py private (default) send on a node", rc == 0, out)
 
-        # 3. Attachments: upload with islandmail.py on A, download on B.
+        # 3. Attachments: upload with currents.py on A, download on B.
         payload = os.urandom(300_000)
         open(os.path.join(work, "blob.bin"), "wb").write(payload)
         rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "files", "--file", os.path.join(work, "blob.bin"), "see attached")
-        check("islandmail.py send --file on A", rc == 0, out)
+        check("currents.py send --file on A", rc == 0, out)
         got, dt = wait_for(lambda: [m for m in msgs("B", "bob", "thread=files") if m["files"]])
         fid = got[0]["files"][0]["id"] if got else ""
         check("attachment listed on B (no key exposed)", got and "key" not in got[0]["files"][0] and got[0]["files"][0]["size"] == 300_000, "%.2fs" % dt)
@@ -599,7 +601,7 @@ def main():
             rc, out = im("B", "bob", "download", fid, "-o", os.path.join(work, "got.bin"))
             return rc == 0 and open(os.path.join(work, "got.bin"), "rb").read() == payload
         got, dt = wait_for(dl, timeout=30, every=1)
-        check("islandmail.py download on B returns the same bytes", got, "%.1fs" % dt)
+        check("currents.py download on B returns the same bytes", got, "%.1fs" % dt)
         existing = os.path.join(work, "got.bin")
         with open(existing, "wb") as dst:
             dst.write(b"keep existing file")
@@ -633,7 +635,7 @@ def main():
         check("B (accepting C through its own trust file) receives C's mail", got and got[0]["text"] == "signed from C", "%.1fs" % dt)
 
         rc, out = im("C", "carol", "whoami")
-        check("islandmail.py whoami on C with only the agent key", rc == 0 and "u.carol" in out, out)
+        check("currents.py whoami on C with only the agent key", rc == 0 and "u.carol" in out, out)
         t = token("C", "carol")
         st, r = req("GET", pc, "/api/me", t)
         check("/api/me names the agent", st == 200 and r.get("name") == "u.carol", str(r)[:120])

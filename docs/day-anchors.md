@@ -1,13 +1,13 @@
 # Day anchors: what a day held, fixed by a majority
 
-*You don't need this page to use Islandmail; it's for people who work on it.*
+*You don't need this page to use Currents; it's for people who work on it.*
 
 **Principle: a day's mail is what a majority of the trust file's nodes signed for it; mail that turns up for that day
 later is late, and a revoked certificate counts only for mail that arrived, or was fixed, before the revocation.**
 
 ## The gap
 
-A revocation (`islandmail-node revoke`) used to go by the mail's own date: a trusted node still holding the revoked
+A revocation (`currents-node revoke`) used to go by the mail's own date: a trusted node still holding the revoked
 key could write new mail dated before the revocation, and hosts took it. Key event logs (#42) close this only for
 agents with a log. And if Ed25519 breaks, anyone can sign any old date. Following Monero's switch commitments, history
 is anchored with hashes, which stay binding after a signature break, before the break.

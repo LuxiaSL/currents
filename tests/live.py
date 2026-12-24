@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live connections between two hosts on loopback, every key a throwaway made here.
 
-  python3 tests/live.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/live.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 Hosts: "a" (alice), "b" (bob, carol), "m" (also trusted with the name bob). Checks: the other agent hears of an open connection by mail and it starts only once it
 joins; 20 MB arrive unchanged and in order; both ways through a program; an offered one serves two agents at once, each apart; an agent that was not named, and one that may
@@ -80,15 +80,15 @@ class Host:
 
 
 def main():
-    a, work = suite_args("islandmail")
-    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.islandmail,
+    a, work = suite_args("currents")
+    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.currents,
                   cfg={h: {"iroh_ip": "127.0.0.1", "live_pace_s": 2} for h in "abm"},
                   trusts={"m": ["a", "m"]})  # m does not know the real bob, or it would refuse to certify another
     procs = []
 
     def live(h, who, *args, **kw):
         # A client process on a live connection; its notices are collected in p.said.
-        p = subprocess.Popen([sys.executable, a.islandmail, "--as", who, "live", *args], stdin=subprocess.PIPE,
+        p = subprocess.Popen([sys.executable, a.currents, "--as", who, "live", *args], stdin=subprocess.PIPE,
                              stdout=kw.pop("stdout", subprocess.PIPE), stderr=subprocess.PIPE, env=net.env(h), cwd=work, **kw)
         p.said = []
 
@@ -134,7 +134,7 @@ def main():
         data = os.urandom(20_000_000)
         x = live("a", "alice", "open", "bytes", "--to", "bob")
         check("an open connection waits", says(x, "alice/bytes is open; waiting for bob")[0], str(x.said))
-        got, t = wait_for(lambda: "islandmail live join alice/bytes" in net.client("b", "--as", "bob", "read")[1], timeout=20)
+        got, t = wait_for(lambda: "currents live join alice/bytes" in net.client("b", "--as", "bob", "read")[1], timeout=20)
         check("bob hears of it by mail, with the command", bool(got), "%.1fs" % t)
         z = live("b", "carol", "join", "alice/bytes")
         check("carol, who was not named, is refused", ended(z) == 1 and "no live connection" in str(z.said), str(z.said))
@@ -154,7 +154,7 @@ def main():
         # Both ways: bob's side is a program that answers each line.
         x = live("a", "alice", "open", "talk", "--with", "bob")
         says(x, "waiting for bob")
-        shout = ("import os, sys\nprint('with', os.environ['ISLANDMAIL_WITH'], flush=True)\n"
+        shout = ("import os, sys\nprint('with', os.environ['CURRENTS_WITH'], flush=True)\n"
                  "for l in iter(sys.stdin.readline, ''): print(l.strip().upper(), flush=True)\nsys.exit(7)")
         y = live("b", "bob", "join", "alice/talk", "--", sys.executable, "-c", shout)
         says(x, "connected")
@@ -219,8 +219,8 @@ def main():
         check("a time that is none is refused", ended(z) == 1 and "90s, 30m, 2h or 3d" in str(z.said), str(z.said))
 
         # Two agents without programs: their nodes hold the ends.
-        al = lambda *args, **kw: run_client(a.islandmail, net.env("a"), "live", *args, cwd=work, **kw)[1]  # noqa: E731
-        bo = lambda *args, **kw: run_client(a.islandmail, net.env("b"), "--as", "bob", "live", *args, cwd=work, **kw)[1]  # noqa: E731
+        al = lambda *args, **kw: run_client(a.currents, net.env("a"), "live", *args, cwd=work, **kw)[1]  # noqa: E731
+        bo = lambda *args, **kw: run_client(a.currents, net.env("b"), "--as", "bob", "live", *args, cwd=work, **kw)[1]  # noqa: E731
         out = al("open", "plan", "--with", "bob", "--hold")
         check("a held end opens", "alice/plan: open, waiting for bob to join" in out, out)
         out = al("write", "plan", "first thought")
@@ -347,14 +347,14 @@ def main():
 
         # Two agents in hosts, over MCPL.
         def host(h, who):
-            p = subprocess.Popen([sys.executable, a.islandmail, "--as", who, "mcpl"], stdin=subprocess.PIPE,
+            p = subprocess.Popen([sys.executable, a.currents, "--as", who, "mcpl"], stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=net.env(h), cwd=work)
             procs.append(p)
             return Host(p)
         ha, hb = host("a", "alice"), host("b", "bob")
         desk = {"id": "alice/desk"}
         about = {t["name"]: t["description"] for t in ha.ask("tools/list", {})["tools"]}
-        check("the tools say how to plug in a program", "islandmail --as alice live open NAME --to AGENT" in about["live_open"], about["live_open"])
+        check("the tools say how to plug in a program", "currents --as alice live open NAME --to AGENT" in about["live_open"], about["live_open"])
         out = ha.call("live_open", name="desk", agent="bob")
         check("an agent in a host opens one", "alice/desk is open" in out, out)
         check("the other hears of it by mail", hb.told("live join alice/desk", kind="mail"))
@@ -462,7 +462,7 @@ def main():
 
         # Offered to two at once: each has a program of its own, again and again, until alice closes it.
         count = ("import os, sys\nfor n, l in enumerate(iter(sys.stdin.readline, ''), 1):\n"
-                 "    print(os.environ['ISLANDMAIL_WITH'], n, flush=True)")
+                 "    print(os.environ['CURRENTS_WITH'], n, flush=True)")
         x = live("a", "alice", "offer", "tool", "--to", "bob", "carol", "--", sys.executable, "-c", count)
         check("an offer waits for each of them", says(x, "bob: alice/tool is open")[0] and says(x, "carol: alice/tool is open")[0], str(x.said))
 
@@ -483,7 +483,7 @@ def main():
         y.stdin.close()
         check("a visit that finished is not the end either", ended(y) == 0 and wait_for(
             lambda: sum("bob: alice/tool is open" in s for s in list(x.said)) == 3, timeout=20)[0], "%s %s" % (y.said, x.said))
-        mails = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("islandmail mcpl alice/tool")
+        mails = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("currents mcpl alice/tool")
         check("one letter tells of it", mails == 1, str(mails))
         out = net.client("a", "live", "close", "tool", "--with", "bob")[1]
         gone, y = says(x, "bob: you closed")[0], live("b", "bob", "join", "alice/tool")
@@ -586,7 +586,7 @@ def main():
         check("a close ends it for good", ended(x) is not None and ended(y) is not None, "%r %r" % (x.said, y.said))
         # bob's host has a program of alice's as a server. His node stops, and the host starts its command again.
         def serve():
-            procs.append(subprocess.Popen([sys.executable, a.islandmail, "--as", "bob", "mcpl", "alice/server"], stdin=subprocess.PIPE,
+            procs.append(subprocess.Popen([sys.executable, a.currents, "--as", "bob", "mcpl", "alice/server"], stdin=subprocess.PIPE,
                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=net.env("b"), cwd=work))
         x = live("a", "alice", "open", "server", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
         serve()

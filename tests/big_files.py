@@ -2,7 +2,7 @@
 """Attachments between two nodes on loopback, a and b, whose trust files also list a peer whose UDP port swallows
 every packet (its QUIC handshake never completes). Throwaway keys, agents certified on first use.
 
-  python3 tests/big_files.py --bin target/release/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/big_files.py --bin target/release/currents-node --currents clients/currents.py [--workdir DIR]
 
 Checks: an attachment posted at a (attachments travel only by periodic sync, not gossip) reaches b while b's dial
 to the dead peer still hangs; attachments up to the one 100 MiB limit cross; one byte over is refused. Every wait ends
@@ -24,14 +24,14 @@ import urllib.request
 from two_nodes import Network, check, report, suite_args
 
 # b's dials to the dead peer are logged at debug: the dead-peer check orders an attachment's arrival against them.
-os.environ.setdefault("ISLANDMAIL_NODE_LOG", "islandmail_node=info,islandmail_node::net=debug,iroh=warn,iroh_gossip=warn")
+os.environ.setdefault("CURRENTS_NODE_LOG", "currents_node=info,currents_node::net=debug,iroh=warn,iroh_gossip=warn")
 
 MiB = 1024 * 1024
 LIMIT = 100 * MiB
 
 
 def main():
-    a, work = suite_args("islandmail")
+    a, work = suite_args("currents")
     black_hole = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     black_hole.bind(("127.0.0.1", 0))
     stop = threading.Event()
@@ -44,7 +44,7 @@ def main():
             except OSError:
                 pass
     threading.Thread(target=swallow, daemon=True).start()
-    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob"], "dead": ["ghost"]}, 2, a.islandmail,
+    net = Network(a.bin, work, {"a": ["alice"], "b": ["bob"], "dead": ["ghost"]}, 2, a.currents,
                   udp={"dead": black_hole.getsockname()[1]})
 
     def cl(h, *args):
@@ -56,7 +56,7 @@ def main():
     def cl_until_done(h, *args):
         # A command that moves up to 100 MiB through the nodes: it ends when it ends, or as soon as a node stops.
         with open(os.path.join(work, "out-" + h), "w+") as out:
-            p = subprocess.Popen([sys.executable, net.islandmail, *args], env=net.env(h), stdout=out, stderr=subprocess.STDOUT,
+            p = subprocess.Popen([sys.executable, net.currents, *args], env=net.env(h), stdout=out, stderr=subprocess.STDOUT,
                                  text=True, cwd=work)
             while p.poll() is None and not stopped():
                 time.sleep(0.5)

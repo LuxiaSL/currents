@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every test: the client on its own, then each scenario on real nodes (loopback, throwaway keys and folders).
 
-  python3 tests/run.py --bin target/debug/islandmail-node [--jobs N] [ONLY ...]
+  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [ONLY ...]
 
 Each suite has its own folders and free ports, so --jobs N runs N suites at once (most of their time is waiting on
 timers); a suite's output is printed whole when it ends.
@@ -15,12 +15,12 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = ["client", "two_nodes", "network", "big_files", "rooms",
-          "start", "invite", "hub_rooms", "late_rooms", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live"]
+SUITES = ["client", "two_nodes", "network", "big_files", "current",
+          "start", "invite", "hub_current", "late_current", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live"]
 
 
 # The longest suites (about 90 s each), started first when suites run in parallel.
-SLOW = ["gossip_churn", "receipts", "notify", "rooms"]
+SLOW = ["gossip_churn", "receipts", "notify", "current"]
 
 
 def main():
@@ -29,7 +29,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=1, help="suites to run at once")
     ap.add_argument("only", nargs="*", help="run only these suites")
     a = ap.parse_args()
-    root = tempfile.mkdtemp(prefix="islandmail-tests-")
+    root = tempfile.mkdtemp(prefix="currents-tests-")
     repo = os.path.dirname(HERE)
     names = a.only or SUITES
 
@@ -37,7 +37,7 @@ def main():
         argv = [sys.executable, os.path.join(HERE, name + ".py")]
         if name != "client":
             argv += ["--bin", a.bin, "--workdir", os.path.join(root, name)]
-            argv += [] if name in ("api_guard", "gossip_churn") else ["--islandmail", os.path.join(repo, "clients", "islandmail.py")]
+            argv += [] if name in ("api_guard", "gossip_churn") else ["--currents", os.path.join(repo, "clients", "currents.py")]
         return argv
 
     def report(name, rc, start):

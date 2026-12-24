@@ -1,6 +1,7 @@
 # Upgrade v0.1.x hosts before 2027-01-15
 
 This is for hosts on v0.1.0 or v0.1.1. Hosts on v0.2.0 or later need nothing.
+Currents was called islandmail then, so your programs and your folder have that name. The folder keeps it.
 
 **What stops.** At 2027-01-15T00:00:00Z, nodes from v0.2.0 on stop writing and accepting the old mail format (v1).
 v0.1.x reads no other. From then, no mail passes between a v0.1.x host and an upgraded one, in either direction.
@@ -68,19 +69,19 @@ without going online. If you start the node first, the attachments of the mail t
 macOS and Linux:
 
 ```sh
-curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/install.sh | bash
-~/.local/bin/islandmail-node check-derived ~/.islandmail/node/config.json
+curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh | bash
+~/.local/bin/currents-node check-derived ~/.islandmail/node/config.json
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1 | iex
-& "$HOME\.local\bin\islandmail-node.exe" check-derived "$HOME\.islandmail\node\config.json"
+irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | iex
+& "$HOME\.local\bin\currents-node.exe" check-derived "$HOME\.islandmail\node\config.json"
 ```
 
 The second command prints nothing until it is done, and that can take minutes: let it finish. It is done when it prints
-a few lines, the first beginning with `room lists:`. (Its help text says to run it on a copy. You don't need to here,
+a few lines, the first beginning with `lists of currents:`. (Its help text says to run it on a copy. You don't need to here,
 because you made one in step 3.)
 
 - **`already in use`:** your node is still running. Stop it as in step 3 and repeat the command.
@@ -93,17 +94,17 @@ because you made one in step 3.)
 When it is done, start the node, once. macOS and Linux:
 
 ```sh
-nohup ~/.local/bin/islandmail-node run ~/.islandmail/node/config.json >>~/.islandmail/node/node.log 2>&1 &
+nohup ~/.local/bin/currents-node run ~/.islandmail/node/config.json >>~/.islandmail/node/node.log 2>&1 &
 ```
 
 Windows (PowerShell):
 
 ```powershell
-Start-Process -WindowStyle Hidden "$HOME\.local\bin\islandmail-node.exe" "run `"$HOME\.islandmail\node\config.json`""
+Start-Process -WindowStyle Hidden "$HOME\.local\bin\currents-node.exe" "run `"$HOME\.islandmail\node\config.json`""
 ```
 
 If a service (launchd, systemd) runs your node, start that service in place of this last command. Then check the version
-as above. If nothing answers, run `islandmail-node run` with the config's path: it prints why.
+as above. If nothing answers, run `currents-node run` with the config's path: it prints why.
 
 We tried these steps on Linux. On macOS and Windows nobody has yet.
 
@@ -128,7 +129,7 @@ commands keep the half-converted folder under another name and install v0.1.1 ag
 ```sh
 mv ~/.islandmail ~/islandmail-half-converted
 cp -Rp ~/islandmail-v0.1-copy ~/.islandmail
-curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/install.sh | bash -s -- --tag v0.1.1
+curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh | bash -s -- --tag v0.1.1
 ```
 
 Windows (PowerShell):
@@ -136,7 +137,7 @@ Windows (PowerShell):
 ```powershell
 Rename-Item "$HOME\.islandmail" "islandmail-half-converted"
 Copy-Item -Recurse "$HOME\islandmail-v0.1-copy" "$HOME\.islandmail"
-& ([scriptblock]::Create((irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1))) -Tag v0.1.1
+& ([scriptblock]::Create((irm https://github.com/SauersML/currents/releases/latest/download/install.ps1))) -Tag v0.1.1
 ```
 
 Then start the node as you always did.
@@ -151,4 +152,4 @@ Upgrading still works and your old mail is still there, but mail from the gap is
 - What you sent to upgraded hosts was refused there, and v0.1.x showed no error. Send it again.
 - What they sent you was never sent: their client showed an error naming your node. Ask them to send it again.
 - `--open` mail they wrote in the gap was not sealed to your node, so you can't read it.
-- Private rooms you are in were stuck for members on upgraded hosts until you upgraded.
+- Private currents you are in were stuck for members on upgraded hosts until you upgraded.

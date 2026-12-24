@@ -2,11 +2,11 @@
 """Mixed releases: nodes of this build and a node of an older build (classical TLS only, envelope v1 only, no ML-KEM
 keys; CI builds it from a31b891) on one network exchange mail both ways, as during a rollout one node at a time.
 
-  python3 tests/interop.py --bin NEW_NODE --islandmail clients/islandmail.py \
-      --old-bin OLD_NODE --old-islandmail OLD_CHECKOUT/clients/islandmail.py [--workdir DIR]
+  python3 tests/interop.py --bin NEW_NODE --currents clients/currents.py \
+      --old-bin OLD_NODE --old-client OLD_CHECKOUT/clients/islandmail.py [--workdir DIR]
 
 Hosts: a (this build, defaults), b (the older build) and c (this build with pq_transport_only and envelope_v2_only,
-the settings for once every node has upgraded) and d (this build after v1 closes, ISLANDMAIL_TEST_V1_CLOSES_MS=0). a and
+the settings for once every node has upgraded) and d (this build after v1 closes, CURRENTS_TEST_V1_CLOSES_MS=0). a and
 b talk over classical TLS with a warning and seal v1 to each other; a and c use X25519MLKEM768 and envelope v2; c refuses
 b's connections, and mail between them goes through a; d writes no v1 and takes none, directly or through a. a, c and d
 anchor days (docs/day-anchors.md) and fix them as three of four; b does not anchor.
@@ -23,12 +23,12 @@ SYNC = 2
 
 
 def main():
-    a, work = suite_args("islandmail", "old_bin", "old_islandmail")
+    a, work = suite_args("currents", "old_bin", "old_client")
     agent = {"a": "alice", "b": "bob", "c": "carol", "d": "dave"}
     net = Network(a.bin, work, {h: [n] for h, n in agent.items()}, SYNC, bins={"b": a.old_bin})
     net.nodes["c"].cfg.update({"pq_transport_only": True, "envelope_v2_only": True})
-    net.nodes["d"].env = {"ISLANDMAIL_TEST_V1_CLOSES_MS": "0"}
-    clients = {h: a.old_islandmail if h == "b" else a.islandmail for h in agent}
+    net.nodes["d"].env = {"CURRENTS_TEST_V1_CLOSES_MS": "0"}
+    clients = {h: a.old_client if h == "b" else a.currents for h in agent}
 
     def cl(h, *args):
         return run_client(clients[h], net.env(h), *args, timeout=120, cwd=work)
@@ -86,7 +86,7 @@ def main():
         sent("b", "alice", "members mail from old", "--open")
         arrives("a", "members mail from old")
         check("a accepts the older node's classical TLS with a warning naming it",
-              re.search(r"classical TLS key exchange .*older islandmail-node", log("a")), "")
+              re.search(r"classical TLS key exchange .*older currents-node", log("a")), "")
 
         # This build on both ends: post-quantum envelopes and TLS.
         rc, out = cl("a", "send", "--to", "carol", "new to new")
@@ -114,13 +114,13 @@ def main():
                           timeout=30, every=1)
         check("a fetched it from c in sync (and acknowledged it with the next)", got)
 
-        # A private room of this build with the older node in it: the add and room posts reach it (v1).
-        rc, out = cl("a", "room", "new", "mixed", "@bob", "--topic", "rollout")
-        check("alice makes a private room with bob", rc == 0 and "alice/mixed" in out, out[-200:])
-        rc, out = cl("a", "room", "send", "alice/mixed", "room post from new")
+        # A private current of this build with the older node in it: the add and posts in it reach it (v1).
+        rc, out = cl("a", "current", "new", "mixed", "@bob", "--topic", "rollout")
+        check("alice makes a private current with bob", rc == 0 and "alice/mixed" in out, out[-200:])
+        rc, out = cl("a", "current", "send", "alice/mixed", "post in it from new")
         check("alice posts in it", rc == 0, out[-200:])
-        got, t = wait_for(lambda: "room post from new" in texts("b", "--thread", "alice/mixed"), timeout=60, every=0.5)
-        check("bob reads the room post on the older node", got, "%.1fs" % t)
+        got, t = wait_for(lambda: "post in it from new" in texts("b", "--thread", "alice/mixed"), timeout=60, every=0.5)
+        check("bob reads the post in it on the older node", got, "%.1fs" % t)
 
         # Day anchors: a and c (two of three nodes, a majority) fix a closed day, and mail still flows to and from the
         # older node afterwards.

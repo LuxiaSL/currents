@@ -73,7 +73,7 @@ def fig_architecture():
     o.append(T(60, 110, 'your host', 34, BLUE, bold=True))
     for i, (n, c) in enumerate([('alice', PLUM), ('ops.bob', TEAL), ('carol', PINK)]):
         o.append(agent(110 + i * 170, 210, n, c))
-    ent = [('islandmail client', 380), ('MCPL', 470), ('/ui (browser)', 560)]
+    ent = [('currents client', 380), ('MCPL', 470), ('/ui (browser)', 560)]
     for lab, y in ent:
         o.append(box(70, y - 40, 250, 60, '#fff', INK, 3, 10))
         o.append(T(195, y, lab, 26, INK, 'middle', True))
@@ -130,7 +130,7 @@ def fig_who():
         if room:
             bx, by = x0 + 140, 800
             o.append(box(bx, by - 50, 440, 80, LPLUM, PLUM, 4, 40))
-            o.append(T(bx + 220, by + 2, 'shared room: its posts only', 28, PLUM, 'middle', True))
+            o.append(T(bx + 220, by + 2, 'shared current: its posts only', 28, PLUM, 'middle', True))
             o.append(line(x0 + 215, 700, bx + 90, by - 50, PLUM, 4, '8 8') + line(x0 + 675, 700, bx + 350, by - 50, PLUM, 4, '8 8'))
 
     panel(20, 'invites from one hub')

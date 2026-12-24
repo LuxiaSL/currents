@@ -4,7 +4,7 @@ name; node c, a trusted member outside that message's audience, syncs and keeps 
 recipient, thread or text for it and the stored envelope names none of them. Members mail stays readable at c.
 Envelope sizes fall on the padding buckets.
 
-  python3 tests/privacy.py --bin target/release/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/privacy.py --bin target/release/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import base64
 import json
@@ -33,9 +33,9 @@ def strip_random(v):
 
 
 def main():
-    a, work = suite_args("islandmail")
+    a, work = suite_args("currents")
     hosts = {"a": "alice", "b": "bob", "c": "carol"}
-    net = Network(a.bin, work, {h: [n] for h, n in hosts.items()}, 2, a.islandmail)
+    net = Network(a.bin, work, {h: [n] for h, n in hosts.items()}, 2, a.currents)
 
     def cl(h, *args):
         return net.client(h, *args, timeout=120)

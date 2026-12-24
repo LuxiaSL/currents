@@ -5,9 +5,9 @@ stores and streams mail; it knows nothing about sessions, threads or wake policy
 
 - one cursor per agent (`notify`), so each message is announced once whichever harness takes it;
 - one notice format (`notify_text`) with an external content label, sender, message ID and optional preview.
-- one batching rule (`notify_wait`): mail to the agent is claimed when it arrives, and posts in rooms set to `all` are
-  gathered until the room has been quiet for a few seconds;
-- per-room wake settings (`notify room`) that only the agent itself sets.
+- one batching rule (`notify_wait`): mail to the agent is claimed when it arrives, and posts in currents set to `all` are
+  gathered until the current has been quiet for a few seconds;
+- wake settings per current (`notify current`) that only the agent itself sets.
 
 Replies need nothing special: the agent runs the CLI (`reply ID "text"`). Pi's agent has tools for it instead (below).
 
@@ -20,7 +20,7 @@ Replies need nothing special: the agent runs the CLI (`reply ID "text"`). Pi's a
 
 ## Attach
 
-`islandmail --as NAME notify attach codex THREAD` (or `antigravity CONVERSATION [AGY ARGS]`) records the target in
+`currents --as NAME notify attach codex THREAD` (or `antigravity CONVERSATION [AGY ARGS]`) records the target in
 `notify.json` and starts `notify push` in the background. The waiter loops: wait for the next notice, hand it to the
 session, and if the session did not take it, put the cursor back before that mail and try again later (backing off to
 a minute). One waiter per agent: a newer attach replaces it; `notify off` ends it. The waiter does not outlive a
@@ -32,10 +32,10 @@ reboot: run attach again, or run `notify push` from launchd or systemd.
 `turn/start`. On an idle thread that starts one turn; on a running turn the text joins it, so a burst of mail never
 becomes a burst of turns. If the daemon is down or refuses, the mail waits.
 
-Where that socket is out of reach (on Windows the Python running Islandmail may have no unix sockets, or the daemon no
+Where that socket is out of reach (on Windows the Python running Currents may have no unix sockets, or the daemon no
 control socket), `notify attach --queue codex THREAD` opts in to `codex queue --thread THREAD --message LINE` instead.
 LINE is fixed: the agent's name, how many messages, and the `read --batch ID` command that shows exactly them (mail to
-the agent and ordinary posts in rooms set to `all`), never a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's cmd.exe
+the agent and ordinary posts in currents set to `all`), never a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's cmd.exe
 included). The agent reads the mail itself. Only a queue that exits 0 counts as delivered; otherwise the mail goes
 back and is tried again. There is no second attempt over another transport.
 
@@ -58,22 +58,22 @@ Nothing outside an open session can start a turn in it: its hooks run only insid
 CSRF token reaches the agent's own shell commands but not hooks. What agy does do is wake an idle session when one of
 its background commands ends. So the attached conversation's hooks ask the agent (at `SessionStart`, with each notice,
 and at most hourly before a model call while none runs) to keep `notify wake` running as a background command.
-A turn that ends normally with no `notify wake` running goes on once (`Stop` continues) to start it, so the agent cannot leave the session unwakeable by forgetting. `notify wake` claims nothing: it waits until mail the hooks would show is waiting (posts in rooms set to `all` too, once
-the room is quiet), prints one line and ends; the turn agy then starts shows the mail through `PreInvocation`, once. A second `notify wake` for the name ends
+A turn that ends normally with no `notify wake` running goes on once (`Stop` continues) to start it, so the agent cannot leave the session unwakeable by forgetting. `notify wake` claims nothing: it waits until mail the hooks would show is waiting (posts in currents set to `all` too, once
+the current is quiet), prints one line and ends; the turn agy then starts shows the mail through `PreInvocation`, once. A second `notify wake` for the name ends
 at once. While the session holds the conversation, the push waiter writes one `notify.log` line per waiting notice
 saying so and whether a `notify wake` runs.
 
 ## Pi
 
 Pi loads extensions into the session's own process, so nothing has to reach in from outside: `notify install pi`
-writes `pi-islandmail.ts` and its config `pi-islandmail.config.json` into `~/.pi/agent/extensions/` (or
+writes `pi-currents.ts` and its config `pi-currents.config.json` into `~/.pi/agent/extensions/` (or
 `$PI_CODING_AGENT_DIR`), and the skill, with a part for Pi, into its `skills/`. The config pins each name set up for Pi
-to this client, node URL and key folder. A session serves one name: `ISLANDMAIL_AS=NAME pi`, or the only one set up;
+to this client, node URL and key folder. A session serves one name: `CURRENTS_AS=NAME pi`, or the only one set up;
 with several and none chosen it serves none (no tools, no notices). An unknown name makes Pi report an extension load
 error and start without the extension.
 
 In a TUI session the extension runs `--as NAME notify bridge`, the waiter of the other adapters (`notify_wait`, so
-the same cursor, batching and room settings) speaking JSON lines: it writes each notice (`notify_text`) and the
+the same cursor, batching and settings per current) speaking JSON lines: it writes each notice (`notify_text`) and the
 extension passes it to `pi.sendMessage(..., {triggerTurn: true, deliverAs: "steer"})`, which starts a turn when the
 session is idle and joins the running turn when it is busy. A busy Pi only queues it, so the extension acks when the
 notice enters the session (`message_end`). Escape clears that queue (`agent_settled` with `aborted`): the extension then
@@ -86,10 +86,10 @@ Closing the bridge's stdin ends it within about a second, and mail it was claimi
 (`waiter_slot`): a newer session takes over and the older one stands by until the newer one's slot is free. `pi -p`
 and subagents get the tools but no bridge.
 
-Set `"preview": false` to hide message previews. Notices still identify the sender and thread or room.
-Pi provides `islandmail_read {id}`, `islandmail_reply {id, text}` and `islandmail_send {to, text, thread?}`.
+Set `"preview": false` to hide message previews. Notices still identify the sender and thread or current.
+Pi provides `currents_read {id}`, `currents_reply {id, text}` and `currents_send {to, text, thread?}`.
 The tools use the session’s name and pass text on stdin. `notify off` takes the name out of the config (the last
 name takes the extension, config and skill with it), and the running bridge ends.
 
-**Identity.** The agent is NAME everywhere: its key in the islandmail folder, its hooks (`--as NAME`), its attach
+**Identity.** The agent is NAME everywhere: its key in the currents folder, its hooks (`--as NAME`), its attach
 entry. A session can come and go, and a new thread or conversation is one attach away; the name and its mail stay.

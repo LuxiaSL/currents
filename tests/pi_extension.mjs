@@ -1,17 +1,17 @@
 #!/usr/bin/env node
-// The Pi extension's own behaviour against a fake Pi and a fake Islandmail client. No Pi, Islandmail node or network required.
+// The Pi extension's own behaviour against a fake Pi and a fake Currents client. No Pi, Currents node or network required.
 //
-//   node --experimental-strip-types tests/pi_extension.mjs clients/pi-islandmail.ts
+//   node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts
 //
-// Prints one "ok"/"FAIL" line per check and exits 1 when any check fails. The bridge itself (claims, dedupe, room
+// Prints one "ok"/"FAIL" line per check and exits 1 when any check fails. The bridge itself (claims, dedupe, current
 // settings, superseding, ending with stdin) is tested against a fake node in tests/client.py (pi).
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const source = resolve(process.argv[2] ?? "clients/pi-islandmail.ts");
-const work = mkdtempSync(join(tmpdir(), "islandmail-pi-ext-"));
+const source = resolve(process.argv[2] ?? "clients/pi-currents.ts");
+const work = mkdtempSync(join(tmpdir(), "currents-pi-ext-"));
 // Gone however the run ends, a failed check or a thrown error included.
 process.on("exit", () => rmSync(work, { recursive: true, force: true }));
 let failures = 0;
@@ -77,14 +77,14 @@ if (args[2] === "notify" && args[3] === "bridge") {
 	lines.on("line", (line) => { record({ reply: JSON.parse(line) }); play(); });
 	play();
 } else if (args.includes("early")) {
-	process.stderr.write("islandmail: no message early\\n");
+	process.stderr.write("currents: no message early\\n");
 	process.exit(1);
 } else {
 	let stdin = "";
 	process.stdin.setEncoding("utf8").on("data", (c) => (stdin += c)).on("end", () => {
 		record({ args, stdin });
-		if (args.includes("missing")) { process.stderr.write("islandmail: no message missing\\n"); process.exit(1); }
-		if (args.includes("noted")) process.stderr.write("islandmail: note: sent unsealed\\n");
+		if (args.includes("missing")) { process.stderr.write("currents: no message missing\\n"); process.exit(1); }
+		if (args.includes("noted")) process.stderr.write("currents: note: sent unsealed\\n");
 		process.stdout.write("ok " + args[2] + "\\n");
 	});
 }
@@ -95,18 +95,20 @@ const entries = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split(
 const piHome = join(work, "pi-home");
 mkdirSync(join(piHome, "extensions"), { recursive: true });
 const mailbox = (name) => ({ name, python: process.execPath, client, url: "http://127.0.0.1:1", dir: work });
-const config = (preview, names = ["alice", "bob"]) => writeFileSync(join(piHome, "extensions", "pi-islandmail.config.json"),
+const config = (preview, names = ["alice", "bob"]) => writeFileSync(join(piHome, "extensions", "pi-currents.config.json"),
 	JSON.stringify({ preview, identities: names.map(mailbox) }));
 config(true);
 process.env.PI_CODING_AGENT_DIR = piHome;
 process.env.FAKE_LOG = log;
 
-const { default: islandmail } = await import(pathToFileURL(extension).href);
+const { default: currents } = await import(pathToFileURL(extension).href);
 
-/** Load the extension into a fresh fake Pi with ISLANDMAIL_AS set to AS (undefined unsets it). */
-function load(as) {
-	if (as === undefined) delete process.env.ISLANDMAIL_AS;
-	else process.env.ISLANDMAIL_AS = as;
+/** Load the extension into a fresh fake Pi with CURRENTS_AS set to AS (undefined unsets it). */
+function load(as, oldName) {
+	if (oldName === undefined) delete process.env.ISLANDMAIL_AS;
+	else process.env.ISLANDMAIL_AS = oldName;
+	if (as === undefined) delete process.env.CURRENTS_AS;
+	else process.env.CURRENTS_AS = as;
 	const pi = {
 		tools: new Map(), handlers: {}, sent: [],
 		registerTool(tool) { this.tools.set(tool.name, tool); },
@@ -122,7 +124,7 @@ function load(as) {
 		/** The last notice enters the session: at once when Pi is idle, at the running turn's next step when it is busy. */
 		show() { this.handlers.message_end({ message: { role: "custom", ...this.sent.at(-1).message } }); },
 	};
-	islandmail(pi);
+	currents(pi);
 	return pi;
 }
 /** A fake TUI context that records status updates; MODEL null is a session with no model selected. */
@@ -137,24 +139,26 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	const pi = load(undefined);
 	const ctx = tui();
 	await pi.handlers.session_start({}, ctx);
-	check("several mailboxes without ISLANDMAIL_AS register no tools", pi.tools.size === 0, [...pi.tools.keys()].join());
-	check("several mailboxes without ISLANDMAIL_AS start no bridge and show a hint",
-		entries().length === 0 && ctx.statuses.at(-1) === "mail off: set ISLANDMAIL_AS", JSON.stringify(ctx.statuses));
+	check("several mailboxes without CURRENTS_AS register no tools", pi.tools.size === 0, [...pi.tools.keys()].join());
+	check("several mailboxes without CURRENTS_AS start no bridge and show a hint",
+		entries().length === 0 && ctx.statuses.at(-1) === "mail off: set CURRENTS_AS", JSON.stringify(ctx.statuses));
 	let error = "";
 	try { load("carol"); } catch (e) { error = e.message; }
-	check("an unknown ISLANDMAIL_AS fails loudly with the names set up", error.includes("set up: alice, bob"), error);
+	check("an unknown CURRENTS_AS fails loudly with the names set up", error.includes("set up: alice, bob"), error);
 	error = "";
 	let tools = -1;
 	try { tools = load("").tools.size; } catch (e) { error = e.message; }
-	check("an empty ISLANDMAIL_AS counts as unset", tools === 0 && !error, error);
+	check("an empty CURRENTS_AS counts as unset", tools === 0 && !error, error);
+	check("ISLANDMAIL_AS, its old name, selects one too", load(undefined, "bob").tools.get("currents_send")?.description.includes("as bob"));
+	check("CURRENTS_AS wins over it", load("alice", "bob").tools.get("currents_send")?.description.includes("as alice"));
 }
 
-// A single mailbox set up serves the session without ISLANDMAIL_AS.
+// A single mailbox set up serves the session without CURRENTS_AS.
 {
 	config(true, ["alice"]);
 	const pi = load(undefined);
-	check("the only mailbox set up is selected without ISLANDMAIL_AS", pi.tools.get("islandmail_send")?.description.includes("as alice"),
-		pi.tools.get("islandmail_send")?.description);
+	check("the only mailbox set up is selected without CURRENTS_AS", pi.tools.get("currents_send")?.description.includes("as alice"),
+		pi.tools.get("currents_send")?.description);
 	config(true);
 }
 
@@ -166,9 +170,9 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	const ctx = tui();
 	await pi.handlers.session_start({}, ctx);
 	const acks = await until(() => { const r = entries().filter((e) => e.reply); return r.length >= 2 && r; });
-	check("the selected mailbox registers read, reply and send", ["islandmail_read", "islandmail_reply", "islandmail_send"].every((n) => pi.tools.has(n)));
+	check("the selected mailbox registers read, reply and send", ["currents_read", "currents_reply", "currents_send"].every((n) => pi.tools.has(n)));
 	// Codemode shows the description, not the prompt snippet, so the sender's name must live there.
-	check("the send description names the sending mailbox", pi.tools.get("islandmail_send")?.description.includes("as bob"), pi.tools.get("islandmail_send")?.description);
+	check("the send description names the sending mailbox", pi.tools.get("currents_send")?.description.includes("as bob"), pi.tools.get("currents_send")?.description);
 	check("the bridge runs as the selected mailbox, with previews by default", bridgeRuns()[0]?.args?.join(" ") === "--as bob notify bridge", JSON.stringify(bridgeRuns()));
 	check("each notice goes into the session verbatim", pi.sent.map(({ message }) => message.content).join() === "notice one,notice two", JSON.stringify(pi.sent));
 	check("each notice is acked after Pi took it", Array.isArray(acks) && acks.map((e) => `${e.reply.type}:${e.reply.batch}`).join() === "ack:b0,ack:b1", JSON.stringify(acks));
@@ -269,8 +273,8 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 // A bridge exit with code 2: an argument error means a client without the bridge, anything else is shown as it is;
 // neither is retried. Any other exit warns once and restarts with backoff.
 for (const [stderr, shown] of [
-	["usage: islandmail.py\nislandmail.py: error: argument notify_cmd: invalid choice: 'bridge'\n", "has no notify bridge"],
-	["python3: can't open file '/gone/islandmail.py': [Errno 2] No such file or directory\n", "can't open file"],
+	["usage: currents.py\ncurrents.py: error: argument notify_cmd: invalid choice: 'bridge'\n", "has no notify bridge"],
+	["python3: can't open file '/gone/currents.py': [Errno 2] No such file or directory\n", "can't open file"],
 ]) {
 	process.env.FAKE_EXIT = "2";
 	process.env.FAKE_STDERR = stderr;
@@ -286,7 +290,7 @@ for (const [stderr, shown] of [
 }
 {
 	process.env.FAKE_EXIT = "1";
-	process.env.FAKE_STDERR = "islandmail: boom\n";
+	process.env.FAKE_STDERR = "currents: boom\n";
 	const pi = load("bob");
 	const ctx = tui();
 	const before = bridgeRuns().length;
@@ -317,26 +321,26 @@ for (const [stderr, shown] of [
 	const text = "it's \"done\" — ö; $(rm -rf ~)\nsecond line";
 	const before = entries().length;
 	const run = async (name, params) => (await pi.tools.get(name).execute("call", params, undefined)).content[0].text;
-	const read = await run("islandmail_read", { id: "abcdefgh" });
-	const replied = await run("islandmail_reply", { id: "abcdefgh", text });
-	const sent = await run("islandmail_send", { to: "alice,ops.", thread: "launch", text });
+	const read = await run("currents_read", { id: "abcdefgh" });
+	const replied = await run("currents_reply", { id: "abcdefgh", text });
+	const sent = await run("currents_send", { to: "alice,ops.", thread: "launch", text });
 	const calls = entries().slice(before);
 	check("read fetches one message as the mailbox", read === "ok get" && calls[0].args.join(" ") === "--as bob get -- abcdefgh", JSON.stringify(calls[0]));
 	check("reply answers by ID with the exact text on stdin", replied === "ok reply"
 		&& calls[1].args.join(" ") === "--as bob reply -- abcdefgh -" && calls[1].stdin === text, JSON.stringify(calls[1]));
 	check("send passes recipients and thread as single options and the text on stdin", sent === "ok send"
 		&& calls[2].args.join(" ") === "--as bob send --to=alice,ops. --thread=launch -- -" && calls[2].stdin === text, JSON.stringify(calls[2]));
-	await run("islandmail_send", { to: "alice", text });
+	await run("currents_send", { to: "alice", text });
 	const dm = entries().at(-1);
 	check("send without a thread passes no --thread", dm.args.join(" ") === "--as bob send --to=alice -- -", JSON.stringify(dm));
-	const noted = await run("islandmail_read", { id: "noted" });
-	check("a command's warning on stderr reaches the agent", noted === "ok get\nislandmail: note: sent unsealed", noted);
+	const noted = await run("currents_read", { id: "noted" });
+	check("a command's warning on stderr reaches the agent", noted === "ok get\ncurrents: note: sent unsealed", noted);
 	let error = "";
-	try { await run("islandmail_read", { id: "missing" }); } catch (e) { error = e.message; }
-	check("a failed command throws the client's message", error === "islandmail: no message missing", error);
+	try { await run("currents_read", { id: "missing" }); } catch (e) { error = e.message; }
+	check("a failed command throws the client's message", error === "currents: no message missing", error);
 	error = "";
-	try { await run("islandmail_reply", { id: "early", text: "x".repeat(1 << 20) }); } catch (e) { error = e.message; }
-	check("a client that exits before reading the text fails the call, not Pi", error === "islandmail: no message early", error);
+	try { await run("currents_reply", { id: "early", text: "x".repeat(1 << 20) }); } catch (e) { error = e.message; }
+	check("a client that exits before reading the text fails the call, not Pi", error === "currents: no message early", error);
 }
 
 // Without a config, for example after the last notify off with an editable install, Pi still starts.

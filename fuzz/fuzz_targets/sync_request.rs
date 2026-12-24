@@ -3,13 +3,13 @@
 #![no_main]
 use std::sync::OnceLock;
 
-use islandmail_core::anchor::{Anchor, DayHasher};
-use islandmail_core::kel::{commitment, Event, Object, Witnesses, ROLE_KEY};
-use islandmail_core::keys::{PublicKey, Seed};
-use islandmail_core::sigs::{KeyPair, SUITE_HYBRID};
-use islandmail_core::{b64u, parse_ts, Cert, Revocation};
-use islandmail_fuzz as world;
-use islandmail_node::node::Node;
+use currents_core::anchor::{Anchor, DayHasher};
+use currents_core::kel::{commitment, Event, Object, Witnesses, ROLE_KEY};
+use currents_core::keys::{PublicKey, Seed};
+use currents_core::sigs::{KeyPair, SUITE_HYBRID};
+use currents_core::{b64u, parse_ts, Cert, Revocation};
+use currents_fuzz as world;
+use currents_node::node::Node;
 use libfuzzer_sys::fuzz_target;
 
 struct World {
@@ -26,7 +26,7 @@ impl World {
             Ok(s) => self.ids.iter().enumerate().fold(s.to_string(), |s, (i, id)| s.replace(&format!("#{i}"), id)).into(),
             Err(_) => data.to_vec(),
         };
-        islandmail_node::net::answer(&self.node, &peer.public(), &req).ok().map(|r| String::from_utf8(r).unwrap())
+        currents_node::net::answer(&self.node, &peer.public(), &req).ok().map(|r| String::from_utf8(r).unwrap())
     }
 
     fn ask_scoped(&self, data: &[u8]) -> Option<String> {
@@ -87,7 +87,7 @@ fn build() -> World {
     let whole_day = day_hash(vec![&to_all.id, &to_bob.id, &to_erin.id, &by_c.id]);
     let anchor = Anchor::sign(&KeyPair::new(b.clone(), SUITE_HYBRID).unwrap(), &world::network(), &ts[..10], &whole_day,
                               "2026-01-02T12:00:00.000Z");
-    assert!(node.take_anchor(&anchor, islandmail_core::now_millis()).unwrap());
+    assert!(node.take_anchor(&anchor, currents_core::now_millis()).unwrap());
 
     let ids = [&to_all.id, &to_bob.id, &to_erin.id, &by_c.id, &world::blob_id(&bobs), &world::blob_id(&erins)]
         .map(String::clone).to_vec();

@@ -3,9 +3,9 @@
 #![no_main]
 use std::sync::OnceLock;
 
-use islandmail_core::keys::Seed;
-use islandmail_core::kel::{commitment, Event, Log, Object, Receipt, Witnesses, RECEIPT, ROLE_KEY};
-use islandmail_core::sigs::KeyPair;
+use currents_core::keys::Seed;
+use currents_core::kel::{commitment, Event, Log, Object, Receipt, Witnesses, RECEIPT, ROLE_KEY};
+use currents_core::sigs::KeyPair;
 use libfuzzer_sys::fuzz_target;
 
 /// A valid inception (two witnesses) and its receipt, for the parsed object to join.
