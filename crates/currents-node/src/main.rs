@@ -117,7 +117,8 @@ fn revoke(path: &Path, name: &str) -> Result<()> {
 /// start, and NAT probing ("IPv4 address detected by QAD varies by destination": a NAT that maps each destination to
 /// its own port, as in most containers; the relay carries the traffic). RUST_LOG adds to these instead of replacing
 /// them, so `RUST_LOG=info` stays quiet; name a target to see it again (`RUST_LOG=iroh_gossip::net=debug`).
-const QUIET: &str = "currents_node=info,iroh=warn,iroh_gossip=warn,iroh_gossip::net=error,iroh::protocol=error,\
+/// `noq::endpoint` says why the endpoint has ended for good.
+const QUIET: &str = "currents_node=info,noq::endpoint=error,iroh=warn,iroh_gossip=warn,iroh_gossip::net=error,iroh::protocol=error,\
                      iroh::socket::transports::relay::actor=error,iroh::socket::remote_map=error,iroh::net_report=error";
 
 fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
@@ -133,6 +134,12 @@ fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
 
 async fn run(path: &Path) -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref())).init();
+    // A panic ends only the task it happens in. The log must say so, also where nobody keeps what goes to stderr.
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        tracing::error!("internal error, please report it: {p}");
+        usual(p);
+    }));
     let open_files = raise_open_files();
     let cfg = config::Config::load(path)?;
     let listen = loopback(&cfg.api_listen, "api_listen")?;
@@ -182,7 +189,7 @@ async fn run(path: &Path) -> Result<()> {
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));
 
     node.certify_identities();
-    let net = net::start(&cfg, node.clone(), out_rx).await?;
+    let net = net::Keeper::start(&cfg, node.clone(), out_rx).await?;
     tokio::spawn(node.clone().run_receipts());
     // Key event logs change with time too (a recovery takes effect at its `eff`): re-resolve and do what a witness or
     // home node owes every minute.
@@ -296,7 +303,7 @@ mod tests {
     #[test]
     fn rust_log_adds_to_the_quiet_targets() {
         let quiet = super::log_filter(Some("info")).to_string();
-        for t in ["iroh_gossip::net=error", "iroh::net_report=error", "iroh::protocol=error"] {
+        for t in ["iroh_gossip::net=error", "iroh::net_report=error", "iroh::protocol=error", "noq::endpoint=error"] {
             assert!(quiet.contains(t), "{t} missing from {quiet}");
         }
         let asked = super::log_filter(Some("iroh_gossip::net=debug")).to_string();
