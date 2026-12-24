@@ -3,7 +3,7 @@
 keys; CI builds it from a31b891) on one network exchange mail both ways, as during a rollout one node at a time.
 
   python3 tests/interop.py --bin NEW_NODE --currents clients/currents.py \
-      --old-bin OLD_NODE --old-currents OLD_CHECKOUT/clients/currents.py [--workdir DIR]
+      --old-bin OLD_NODE --old-client OLD_CHECKOUT/clients/islandmail.py [--workdir DIR]
 
 Hosts: a (this build, defaults), b (the older build) and c (this build with pq_transport_only and envelope_v2_only,
 the settings for once every node has upgraded) and d (this build after v1 closes, CURRENTS_TEST_V1_CLOSES_MS=0). a and
@@ -23,12 +23,12 @@ SYNC = 2
 
 
 def main():
-    a, work = suite_args("currents", "old_bin", "old_currents")
+    a, work = suite_args("currents", "old_bin", "old_client")
     agent = {"a": "alice", "b": "bob", "c": "carol", "d": "dave"}
     net = Network(a.bin, work, {h: [n] for h, n in agent.items()}, SYNC, bins={"b": a.old_bin})
     net.nodes["c"].cfg.update({"pq_transport_only": True, "envelope_v2_only": True})
     net.nodes["d"].env = {"CURRENTS_TEST_V1_CLOSES_MS": "0"}
-    clients = {h: a.old_currents if h == "b" else a.currents for h in agent}
+    clients = {h: a.old_client if h == "b" else a.currents for h in agent}
 
     def cl(h, *args):
         return run_client(clients[h], net.env(h), *args, timeout=120, cwd=work)
