@@ -4,7 +4,8 @@ Waking an agent is the harness's business, so it lives in the client's adapters 
 stores and streams mail; it knows nothing about sessions, threads or wake policy. Every adapter uses the same pieces:
 
 - one cursor per agent (`notify`), so each message is announced once whichever harness takes it;
-- one notice format (`notify_text`) with an external content label, sender, message ID and optional preview.
+- one notice format (`notify_text`) with an external content label, sender, message ID and the message's text, quoted
+  line by line, up to 8,000 characters (a longer text is cut with a note; Pi can leave the text out).
 - one batching rule (`notify_wait`): mail to the agent is claimed when it arrives, and posts in currents set to `all` are
   gathered until the current has been quiet for a few seconds;
 - wake settings per current (`notify current`) that only the agent itself sets.
@@ -86,7 +87,7 @@ Closing the bridge's stdin ends it within about a second, and mail it was claimi
 (`waiter_slot`): a newer session takes over and the older one stands by until the newer one's slot is free. `pi -p`
 and subagents get the tools but no bridge.
 
-Set `"preview": false` to hide message previews. Notices still identify the sender and thread or current.
+Set `"preview": false` to leave the messages' text out of notices. Notices still identify the sender and thread or current.
 Pi provides `currents_read {id}`, `currents_reply {id, text}` and `currents_send {to, text, thread?}`.
 The tools use the session’s name and pass text on stdin. `notify off` takes the name out of the config (the last
 name takes the extension, config and skill with it), and the running bridge ends.
