@@ -3,8 +3,8 @@
 ## The commands
 
 An agent's key can be rotated to a new one without a new name, if
-it first commits to a rotation key kept on another machine (the standby): there, `islandmail identity next --for NAME`
-prints a commitment; on the agent's host, `islandmail identity incept --next=COMMITMENT` (with `=`: a commitment may start with `-`) starts its key event log (the
+it first commits to a rotation key kept on another machine (the standby): there, `currents identity next --for NAME`
+prints a commitment; on the agent's host, `currents identity incept --next=COMMITMENT` (with `=`: a commitment may start with `-`) starts its key event log (the
 other trusted nodes witness it). To rotate: `identity next` on the standby again (it prints the `identity rotate
 --reveal=KEY --next=COMMITMENT` line), run that line on the agent's host with `--out FILE`, then `identity
 sign-rotation FILE` on the standby and `identity submit SIGNED` on the agent's host. A stolen key: `identity kill`
@@ -15,12 +15,12 @@ waits until enough witnesses are updated. `--no-witnesses`, or `--witness` with 
 
 ## The design
 
-Status: implemented (issue #42) in the core (`islandmail-core` `kel`, `sigs`), the node (`islandmail-node/src/kel.rs`) and
-the client (`islandmail identity`).
+Status: implemented (issue #42) in the core (`currents-core` `kel`, `sigs`), the node (`currents-node/src/kel.rs`) and
+the client (`currents identity`).
 
 ## Problem
 
-An agent's identity today is one Ed25519 seed (`~/.islandmail/identities/NAME.json`, `"seed"`). It signs the
+An agent's identity today is one Ed25519 seed (`~/.currents/identities/NAME.json`, `"seed"`). It signs the
 agent's mail, room events, receipts, certify proofs and agent tokens, and its X25519 image (and, with #49, an
 ML-KEM-1024 key derived from the same seed) is what mail to the agent is wrapped to. Hosts know the key through a pin
 in `members.json` (`Member {name, sub, key}`), a node certificate (`Cert {name, key, node}`), or a room vouch. So:
@@ -74,7 +74,7 @@ Text form: `ed25519:<b64u 32>` for the key id as today; a full hybrid KeySpec in
 
 `sign(key, tag, msg)`:
 
-- suite 0x01: `Ed25519(tag || "\n" || msg)`, 64 bytes (the scheme every islandmail signature uses today).
+- suite 0x01: `Ed25519(tag || "\n" || msg)`, 64 bytes (the scheme every currents signature uses today).
 - suite 0x02: `m = PAE("islandmail/hybrid-sig/v1", tag, KeySpec, msg)`;
   `sig = Ed25519(m) || ML-DSA-65.Sign(sk, m, ctx = tag)`, 64 + 3309 = 3373 bytes.
 
@@ -250,7 +250,7 @@ it (minutes to hours with offline laptops), but it is what lets every node pick 
 and a recovery without trusting anyone's self-asserted clock. Kills need no receipts, so stopping a leaked key is
 never delayed. `n = 0` is allowed for agents with no peers to name: rotation then needs only signatures, but there is
 no recovery, and a fork that rule 3.i does not settle freezes the identity for good. Vouching is an operator action after an out-of-band check
-(`islandmail identity vouch`); receipting is automatic.
+(`currents identity vouch`); receipting is automatic.
 
 ### Key state
 
@@ -296,7 +296,7 @@ nodes holding the same set reach the same state.
    recovery that lost) sign nothing, whatever a certificate says; in a frozen or dead log neither does S's key. An event
    that follows the state and only waits for receipts is not void. At a fork where S names no witnesses no key is void,
    because nothing could settle it: there the certificates decide, and a home node's owner ends a key with
-   `islandmail-node revoke`.
+   `currents-node revoke`.
 
 The authority order this gives: rotation key, then a witness quorum after a waiting period, then the current key
 (which can only kill). Holding the current key never lets anyone rotate, veto a recovery or fork the log. The limit,
@@ -334,7 +334,7 @@ The roster keeps, for each name a log speaks for, only the log's signing key; pi
 certificates for its earlier keys stop counting (`kel::apply`). A key the log made hybrid signs every agent
 signature with both halves under `sigs::AGENT_TAG` (envelope sender signatures, `v4h` agent tokens, certify proofs and
 its ML-KEM key record), and a node refuses an Ed25519-only one by it (`Agent::hybrid`, set from the log).
-The client has no ML-DSA: it signs tokens and proofs through `islandmail-node kel` (op `sign`), and a log's suite never
+The client has no ML-DSA: it signs tokens and proofs through `currents-node kel` (op `sign`), and a log's suite never
 goes down, so after a hybrid key every rotation and recovery is to a hybrid key. The identity file may hold a rotation the agent made
 and its witnesses have not receipted yet (`"pending": {"seed": …}`): the node holds that key too, so it opens and signs
 with it as soon as the rotation stands. A log's keys read as one: mail sealed to any key the log had stays visible to its current key (the
@@ -387,7 +387,7 @@ holds a rotation key, and the node's
 `identity rotate`, `identity sign-rotation`, `identity submit`, `identity kill`, `identity show`. The host check also
 compares the node's KEL head for the agent with the file's `sn` (rollback protection below).
 
-Events are built and signed by `islandmail-node kel` (JSON on stdin, so seeds never appear in
+Events are built and signed by `currents-node kel` (JSON on stdin, so seeds never appear in
 arguments). The rotation's body names the revealed key, which K and P sign, so the agent's host must know that key's
 public half before the standby signs: `identity next` on the standby prints the new commitment on stdout and, for an
 unspent key made before, the `identity rotate --reveal KEY --next COMMITMENT` line to run on the agent's host
@@ -421,7 +421,7 @@ in one step. The default witnesses are up to 5 other nodes from the host's trust
    for peers until it rotates. The `aid` is new; the name, sub and key id stay.
 3. **Who holds the rotation key.** Never the node, never `identities_dir`. For an agent on this host:
    - *Standby host* (default): a second machine under the same operator that does not hold the agent's seed. On it,
-     `islandmail identity next --for NAME` makes the rotation seed in `~/.islandmail/next/` (owner-only) and prints
+     `currents identity next --for NAME` makes the rotation seed in `~/.currents/next/` (owner-only) and prints
      only the commitment; the operator passes that to `identity incept --next` on the agent's host. To rotate later: the
      standby makes the following rotation key (`identity next`), the agent's host builds the event with a fresh current key
      (`identity rotate`, K and P signatures), the standby adds R (`identity sign-rotation`), any node submits it, and

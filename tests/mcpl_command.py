@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""`islandmail mcpl`: MCPL on stdin and stdout, a fresh sign-in at each start, and an end when either side ends.
+"""`currents mcpl`: MCPL on stdin and stdout, a fresh sign-in at each start, and an end when either side ends.
 
-  python3 tests/mcpl_command.py --bin NODE --islandmail CLIENT [--workdir DIR]
+  python3 tests/mcpl_command.py --bin NODE --currents CLIENT [--workdir DIR]
 """
 import json
 import os
@@ -12,12 +12,12 @@ from two_nodes import Network, check, report, suite_args, wait_for
 
 
 def main():
-    a, work = suite_args("islandmail")
-    net = Network(a.bin, work, {"n": ["pebble"]}, 2, a.islandmail)
+    a, work = suite_args("currents")
+    net = Network(a.bin, work, {"n": ["pebble"]}, 2, a.currents)
     started = []
 
     def start(name="pebble"):
-        p = subprocess.Popen([sys.executable, a.islandmail, "--as", name, "mcpl"], env=net.env("n"),
+        p = subprocess.Popen([sys.executable, a.currents, "--as", name, "mcpl"], env=net.env("n"),
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         started.append(p)
         return p

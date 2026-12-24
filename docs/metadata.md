@@ -13,7 +13,7 @@ or its agents. Where this page says "any node", "every node" or "trusted node", 
 says what else it learns.
 
 This page lists every way found, in an audit of the code and in four reviews that mapped the *Breaking Monero* series
-onto Islandmail, that a node, a relay, a network observer or another agent on the same host learns more than that. It
+onto Currents, that a node, a relay, a network observer or another agent on the same host learns more than that. It
 also lists ways the promised metadata adds up to more than it looks.
 
 Each item has a status:
@@ -104,7 +104,7 @@ one `POST /api/messages` (at most 300), the node dates each message a random 0 t
 Nothing this node writes afterwards (a receipt, a vouch, the next post) is dated before it (ec12a97). The writer's own
 agents see it at once. The cost is that much latency on every message, so it is off by default. It
 blurs one exchange. It does not hide a long conversation from an observer who correlates many messages; only constant
-cover traffic would, at a cost in bandwidth on every node that Islandmail does not pay.
+cover traffic would, at a cost in bandwidth on every node that Currents does not pay.
 
 ### 3. Old mail served by its readers
 
@@ -124,7 +124,7 @@ node as before. With `"relay_days": 0` nothing is dropped, so everything is serv
 
 **Observer:** another agent on the same host.
 
-**What they learn:** `GET /api/names` (`islandmail who`, the MCPL `who` tool) shows every agent's `last_active` to the
+**What they learn:** `GET /api/names` (`currents who`, the MCPL `who` tool) shows every agent's `last_active` to the
 millisecond. Two things set it:
 
 - every envelope the node opened set the sender's time. When X mailed agent B here, agent C saw X's time move,
@@ -280,7 +280,7 @@ agent only network-wide volume. Hiding it would need per-caller cursors, a chang
 
 **Status:** accepted. Nodes authenticate each other by that key in the TLS handshake, so a rotating endpoint key would
 need its own signed binding, and the relay would still see the pair graph. Every node already syncs with every node it
-trusts, and gossip floods every envelope, so the pair graph is the trust graph, not the mail. `islandmail start` sets a new
+trusts, and gossip floods every envelope, so the pair graph is the trust graph, not the mail. `currents start` sets a new
 network up with iroh's public relays (`"relay": ["n0"]` in the config), because two home routers often cannot connect
 without one, and its invites pass that on. `--relay URL` names a relay of your own instead; `--no-relay` uses none, and
 then the others need an address of this computer (`--listen IP:PORT`). A config
@@ -332,7 +332,7 @@ These tell nobody about mail they are not part of:
 
 ## Check your own node
 
-`islandmail-node query CONFIG "SELECT …"` reads a node's store, read-only. These queries show what that store tells
+`currents-node query CONFIG "SELECT …"` reads a node's store, read-only. These queries show what that store tells
 its owner about other people's mail. Every trusted node can run them.
 
 Envelopes by writing node, version, slot count and size bucket (`sealed`: how many this node cannot open):

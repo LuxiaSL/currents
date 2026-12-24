@@ -2,10 +2,10 @@
 """Integration test for node-certified agents: three hosts on loopback, each with its own trust file, every key a
 throwaway made here.
 
-  python3 tests/network.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/network.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 Hosts: "mac" (names alice, s.), "pod" (names alice: a second home for alice) and "ops" (names ops.). The mac's trust
-file also lists an offline peer. Checks: an agent's first `islandmail.py send` on a host just works (key made with
+file also lists an offline peer. Checks: an agent's first `currents.py send` on a host just works (key made with
 mode 600, certified by its node, mail delivered to another host) with no per-agent pins; names outside a host's names
 are refused; one agent served by two homes signs in and reads its private mail at either; a node's revocation ends
 its agent's sign-in at once and replicates; every node fixes a closed day by majority anchors; and a trust-file edit
@@ -26,7 +26,7 @@ import time
 from two_nodes import Network, agent_token, check, client_module, owner_only, report, req, suite_args, wait_for
 
 # The mac's dials to the ghost are logged at debug: the trust-reload check orders events against them.
-os.environ.setdefault("ISLANDMAIL_NODE_LOG", "islandmail_node=info,islandmail_node::net=debug,iroh=warn,iroh_gossip=warn")
+os.environ.setdefault("CURRENTS_NODE_LOG", "currents_node=info,currents_node::net=debug,iroh=warn,iroh_gossip=warn")
 
 
 def stream_until_closed(port, token, out):
@@ -42,7 +42,7 @@ def stream_until_closed(port, token, out):
 
 
 def main():
-    a, work = suite_args("islandmail")
+    a, work = suite_args("currents")
     hosts = ("mac", "pod", "ops")
     long_prefix = "a" * 46 + "."
     # Each host has its own trust file; the mac's also lists a peer that never comes up, whose port swallows every
@@ -50,14 +50,14 @@ def main():
     ghost = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     ghost.bind(("127.0.0.1", 0))
     net = Network(a.bin, work, {"mac": ["alice", "s."], "pod": ["x" * 47 + ".", long_prefix, "alice"], "ops": ["ops."], "ghost": []},
-                  3, a.islandmail, trusts={h: hosts for h in hosts[1:]}, udp={"ghost": ghost.getsockname()[1]})
+                  3, a.currents, trusts={h: hosts for h in hosts[1:]}, udp={"ghost": ghost.getsockname()[1]})
     # The pod also reads the concurrent-first-commands client's folder: a node certifies only keys it holds.
     net.nodes["pod"].cfg["identities_dir"] = [os.path.join(net.dir("pod"), "identities"),
                                               os.path.join(work, "concurrent-client", "identities")]
     api = net.api
 
     def cl(h, *args, user="agent", timeout=60, client_dir=None):
-        return net.client(h, *args, timeout=timeout, USER=user, ISLANDMAIL_DIR=client_dir or net.dir(h))
+        return net.client(h, *args, timeout=timeout, USER=user, CURRENTS_DIR=client_dir or net.dir(h))
 
     def mac_log():
         with open(os.path.join(work, "mac.log"), errors="replace") as f:
@@ -145,7 +145,7 @@ def main():
         rc, out = cl("ops", "--as", "ops.temp", "whoami", user="temp")
         check("a second agent on ops's host", rc == 0, out[-120:])
         p = subprocess.run([a.bin, "revoke", os.path.join(work, "ops.json"), "ops.temp"], capture_output=True, text=True)
-        check("islandmail-node revoke", p.returncode == 0 and "revoked ops.temp" in p.stdout, (p.stdout + p.stderr)[-160:])
+        check("currents-node revoke", p.returncode == 0 and "revoked ops.temp" in p.stdout, (p.stdout + p.stderr)[-160:])
         rc, out = cl("ops", "--as", "ops.temp", "whoami", user="temp")
         check("the revoked agent cannot sign in", rc != 0 and "403" in out, out[-160:])
         tok = lambda: agent_token(os.path.join(work, "client-mac"), api["mac"], "alice")

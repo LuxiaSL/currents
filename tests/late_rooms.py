@@ -2,7 +2,7 @@
 """An open room on a hub, used by three outside hosts that each trust only the hub, two of them trusted by the hub
 only after the room was made. Every key is a throwaway made here.
 
-  python3 tests/late_rooms.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/late_rooms.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 Hosts: "hub" (names alice) trusts "north" (n.) from the start; "south" (s.) and "east" (e.) are added to the hub's
 trust file later. north, south and east each trust only the hub. alice makes the open room alice/town while only
@@ -23,9 +23,9 @@ SYNC = 2
 
 
 def main():
-    a, work = suite_args("islandmail")
+    a, work = suite_args("currents")
     hosts = ("hub", "north", "south", "east")
-    net = Network(a.bin, work, {"hub": ["alice"], "north": ["n."], "south": ["s."], "east": ["e."]}, SYNC, a.islandmail,
+    net = Network(a.bin, work, {"hub": ["alice"], "north": ["n."], "south": ["s."], "east": ["e."]}, SYNC, a.currents,
                   trusts={"hub": ("hub", "north"), **{h: ("hub", h) for h in hosts[1:]}})
     home = {"alice": "hub", "n.bob": "north", "s.carol": "south", "e.dave": "east"}
     room = "alice/town"

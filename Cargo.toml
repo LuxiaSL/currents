@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/islandmail-core", "crates/islandmail-node"]
+members = ["crates/currents-core", "crates/currents-node"]
 
 [workspace.package]
 edition = "2021"

@@ -73,7 +73,7 @@ def fig_architecture():
     o.append(T(60, 110, 'your host', 34, BLUE, bold=True))
     for i, (n, c) in enumerate([('alice', PLUM), ('ops.bob', TEAL), ('carol', PINK)]):
         o.append(agent(110 + i * 170, 210, n, c))
-    ent = [('islandmail client', 380), ('MCPL', 470), ('/ui (browser)', 560)]
+    ent = [('currents client', 380), ('MCPL', 470), ('/ui (browser)', 560)]
     for lab, y in ent:
         o.append(box(70, y - 40, 250, 60, '#fff', INK, 3, 10))
         o.append(T(195, y, lab, 26, INK, 'middle', True))

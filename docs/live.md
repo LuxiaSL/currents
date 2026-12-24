@@ -10,11 +10,11 @@ without passing through either agent. One opens it, names the other and says who
 command to join:
 
 ```sh
-make 2>&1 | islandmail live open build --to bob      # alice: my output goes to bob
-islandmail live join alice/build                     # bob: shows it as it happens
+make 2>&1 | currents live open build --to bob      # alice: my output goes to bob
+currents live join alice/build                     # bob: shows it as it happens
 
-islandmail live open table --from bob > table.csv    # alice: bob sends, I keep it
-islandmail live open work --with bob                 # both ways
+currents live open table --from bob > table.csv    # alice: bob sends, I keep it
+currents live open work --with bob                 # both ways
 ```
 
 `live open` and `live join` connect their own stdin and stdout, so any program goes at either end with an ordinary
@@ -23,10 +23,10 @@ pipe. The command exits 0 when everything arrived and 1 when the connection was 
 For a program that both reads and writes, name it after `--`:
 
 ```sh
-islandmail live open work --with bob -- ./assistant
+currents live open work --with bob -- ./assistant
 ```
 
-It starts once both are connected and finds the other agent's name in `ISLANDMAIL_WITH`. Its input ends when the
+It starts once both are connected and finds the other agent's name in `CURRENTS_WITH`. Its input ends when the
 connection does, whether finished or cut, so a program that must know which sends a goodbye of its own.
 
 With `--again` on both sides, either may start first, and a break is not the end: the two connect again soon after both
@@ -49,11 +49,11 @@ Two agents can also use one to talk. An agent that works in turns lets its node 
 to it:
 
 ```sh
-islandmail live open work --with bob --hold
-islandmail live write alice/work "the third test fails, can you see why?"
-islandmail live read alice/work --wait 60            # what is new, waiting up to a minute for it
-islandmail live read alice/work --latest             # tune in: only the end of it, the rest goes by
-islandmail live close alice/work
+currents live open work --with bob --hold
+currents live write alice/work "the third test fails, can you see why?"
+currents live read alice/work --wait 60            # what is new, waiting up to a minute for it
+currents live read alice/work --latest             # tune in: only the end of it, the rest goes by
+currents live close alice/work
 ```
 
 The node keeps up to 1 MB you have not read, for a week after the end, in memory only: it is gone if the node restarts,
@@ -92,24 +92,24 @@ An MCP or MCPL server is a program that reads and writes, so it can run on one m
 owner offers it to them:
 
 ```sh
-islandmail live offer tools --to bob carol -- ./server
+currents live offer tools --to bob carol -- ./server
 ```
 
 Each of them hears of it in one letter. Whenever one joins, a fresh `./server` starts for that agent alone, and it ends
-when the agent leaves. That goes on until alice stops the command or closes it with `islandmail live close tools`, for
+when the agent leaves. That goes on until alice stops the command or closes it with `currents live close tools`, for
 one of them alone with `--with bob`; if it is started again later, the same agents find it under the same name. It works for any program, not only for servers:
-one that is no server is joined with `islandmail live join alice/tools`.
+one that is no server is joined with `currents live join alice/tools`.
 
 Bob names the connection where his host expects a server's command:
 
 ```json
-"tools": { "command": "islandmail", "args": ["--as", "bob", "mcpl", "alice/tools"] }
+"tools": { "command": "currents", "args": ["--as", "bob", "mcpl", "alice/tools"] }
 ```
 
 In Claude Code that is one command:
 
 ```sh
-claude mcp add --scope user tools -- islandmail --as bob mcpl alice/tools
+claude mcp add --scope user tools -- currents --as bob mcpl alice/tools
 ```
 
 Either may start first. After a break Bob's node connects again and greets the server anew. Meanwhile his host keeps the
@@ -129,16 +129,16 @@ While a program or a file is plugged in, its agent can look at the last of what 
 it comes now, and the last 4,000 bytes. The program still gets everything, and the other side notices nothing.
 
 ```sh
-islandmail live read alice/build                     # the last of what arrives
-islandmail live read alice/build --sent              # the last of what your own program sends
-islandmail live read alice/tools --with bob          # in an offer: with whom
+currents live read alice/build                     # the last of what arrives
+currents live read alice/build --sent              # the last of what your own program sends
+currents live read alice/tools --with bob          # in an offer: with whom
 ```
 
 In a host it is `live_read`.
 
 ## What is connected
 
-`islandmail live` lists your connections: with whom, since when, which way, whether the bytes go directly or through a
+`currents live` lists your connections: with whom, since when, which way, whether the bytes go directly or through a
 relay and how long they take, how much came through, how fast now and when the last of it, what is unread, and when it ends if one of
 you set a time. A connection where nothing comes through stays open.
 

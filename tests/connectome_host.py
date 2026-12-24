@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""A real Connectome host (its own mock model, no key) gets its mail through `islandmail mcpl`.
+"""A real Connectome host (its own mock model, no key) gets its mail through `currents mcpl`.
 
-  python3 tests/connectome_host.py --bin NODE --islandmail CLIENT --host CONNECTOME_HOST_CHECKOUT [--workdir DIR]
+  python3 tests/connectome_host.py --bin NODE --currents CLIENT --host CONNECTOME_HOST_CHECKOUT [--workdir DIR]
 
 Two throwaway nodes: "home" holds pebble, the agent the host runs; "peer" holds quill, who posts. What was posted while
 the node or the host was down, or the host stood still, has to be in what the host shows its model, once each and in
@@ -58,10 +58,10 @@ class Host:
 
 
 def main():
-    a, work = suite_args("islandmail", "host")
-    net = Network(a.bin, work, {"home": ["pebble"], "peer": ["quill"]}, 2, a.islandmail)
-    env = {k: v for k, v in net.env("home").items() if k.startswith("ISLANDMAIL_")}
-    host = Host(a.host, work, {"command": sys.executable, "args": [os.path.abspath(a.islandmail), "--as", "pebble", "mcpl"],
+    a, work = suite_args("currents", "host")
+    net = Network(a.bin, work, {"home": ["pebble"], "peer": ["quill"]}, 2, a.currents)
+    env = {k: v for k, v in net.env("home").items() if k.startswith("CURRENTS_")}
+    host = Host(a.host, work, {"command": sys.executable, "args": [os.path.abspath(a.currents), "--as", "pebble", "mcpl"],
                                "env": env, "reconnect": True})
     quill = lambda *x: net.client("peer", "--as", "quill", *x)
 

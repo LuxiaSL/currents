@@ -1,6 +1,6 @@
-# Islandmail installer for Windows: the node binary and the client into ~\.local\bin, no admin rights, no Rust.
+# Currents installer for Windows: the node binary and the client into ~\.local\bin, no admin rights, no Rust.
 #
-# The command to run it: https://github.com/SauersML/islandmail#install
+# The command to run it: https://github.com/SauersML/currents#install
 #
 # Saved as a file: install.ps1 [-Tag TAG] [-From DIR]
 #   -Tag TAG   install that release (default: the latest one; a prerelease only this way)
@@ -12,13 +12,13 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"  # Windows PowerShell's progress bar slows downloads many times over
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$Repo = "SauersML/islandmail"
+$Repo = "SauersML/currents"
 $BinDir = Join-Path $HOME ".local\bin"
-$Share = Join-Path $HOME ".local\share\islandmail"
-$NodeAsset = "islandmail-node-x86_64-windows.exe"  # Windows on Arm runs it under x64 emulation
-$Files = @($NodeAsset, "islandmail.py", "requirements.txt", "SHA256SUMS")
+$Share = Join-Path $HOME ".local\share\currents"
+$NodeAsset = "currents-node-x86_64-windows.exe"  # Windows on Arm runs it under x64 emulation
+$Files = @($NodeAsset, "currents.py", "requirements.txt", "SHA256SUMS")
 
-function Die([string]$msg) { Write-Host "islandmail install: $msg" -ForegroundColor Red; throw "islandmail install: $msg" }
+function Die([string]$msg) { Write-Host "currents install: $msg" -ForegroundColor Red; throw "currents install: $msg" }
 # A native command's exit code, its output dropped. Windows PowerShell turns native stderr into errors, which
 # "Stop" would throw on, so this runs with "Continue".
 function Quiet([string]$exe, [string[]]$rest) {
@@ -27,7 +27,7 @@ function Quiet([string]$exe, [string[]]$rest) {
     $LASTEXITCODE
 }
 
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ("islandmail-" + [guid]::NewGuid())
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("currents-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     if ($From) {
@@ -35,7 +35,7 @@ try {
             if (-not (Test-Path (Join-Path $From $f))) { Die "$From has no $f" }
             Copy-Item (Join-Path $From $f) (Join-Path $tmp $f)
         }
-        Write-Host "Installing islandmail (x86_64-windows) from $From"
+        Write-Host "Installing currents (x86_64-windows) from $From"
     } else {
         if (-not $Tag) {
             # The latest release's tag: where its page redirects. Invoke-WebRequest keeps that address in another place in
@@ -51,7 +51,7 @@ try {
             } catch { Write-Host "$_" }
             if ($Tag -notmatch '^v[0-9]') { Die "could not find the newest release at ${latest}: try again later, or give its version with -Tag" }
         }
-        Write-Host "Installing islandmail $Tag (x86_64-windows)"
+        Write-Host "Installing currents $Tag (x86_64-windows)"
         foreach ($f in $Files) {
             Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 "https://github.com/$Repo/releases/download/$Tag/$f" -OutFile (Join-Path $tmp $f)
         }
@@ -63,13 +63,13 @@ try {
         $parts = $line -split '\s+\*?', 2
         if ($parts.Count -eq 2) { $sums[$parts[1].Trim()] = $parts[0].ToLower() }
     }
-    foreach ($f in @($NodeAsset, "islandmail.py", "requirements.txt")) {
+    foreach ($f in @($NodeAsset, "currents.py", "requirements.txt")) {
         if (-not $sums.ContainsKey($f)) { Die "SHA256SUMS has no line for $f" }
         $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $f)).Hash.ToLower()
         if ($got -ne $sums[$f]) { Die "checksum mismatch for ${f}: refusing to install" }
     }
     # Pi's extension, in the releases that ship it (SHA256SUMS lists it; older ones have none), checked the same way.
-    $pi = "pi-islandmail.ts"
+    $pi = "pi-currents.ts"
     if ($sums.ContainsKey($pi)) {
         if ($From) {
             if (-not (Test-Path (Join-Path $From $pi))) { Die "$From has no $pi" }
@@ -83,12 +83,12 @@ try {
 
     New-Item -ItemType Directory -Force -Path $BinDir, $Share | Out-Null
     # A running exe cannot be overwritten but can be renamed: move the old one aside first.
-    $node = Join-Path $BinDir "islandmail-node.exe"
+    $node = Join-Path $BinDir "currents-node.exe"
     $old = "$node.old"
     if (Test-Path $old) { Remove-Item -Force $old -ErrorAction SilentlyContinue }
     if (Test-Path $node) { Move-Item -Force $node $old }
     Copy-Item (Join-Path $tmp $NodeAsset) $node
-    Copy-Item (Join-Path $tmp "islandmail.py"), (Join-Path $tmp "requirements.txt") $Share -Force
+    Copy-Item (Join-Path $tmp "currents.py"), (Join-Path $tmp "requirements.txt") $Share -Force
     if ($sums.ContainsKey($pi)) { Copy-Item (Join-Path $tmp $pi) $Share -Force }
 
     # The client's private Python environment (uv when present: much faster than venv + pip).
@@ -114,14 +114,14 @@ try {
     }
 
     # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
-    $wrapper = "@echo off`r`nrem Islandmail client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
-        "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\islandmail`") do set `"ISLANDMAIL_SHARE=%%~fI`"`r`n" +
-        "`"%ISLANDMAIL_SHARE%\venv\Scripts\python.exe`" `"%ISLANDMAIL_SHARE%\islandmail.py`" %*`r`n"
-    [IO.File]::WriteAllText((Join-Path $BinDir "islandmail.cmd"), $wrapper)
+    $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
+        "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\currents`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
+        "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
+    [IO.File]::WriteAllText((Join-Path $BinDir "currents.cmd"), $wrapper)
 
     & $node --version
-    if ($LASTEXITCODE -ne 0) { Die "the installed islandmail-node does not run" }
-    if ((Quiet (Join-Path $BinDir "islandmail.cmd") @("--help")) -ne 0) { Die "the installed islandmail client does not run" }
+    if ($LASTEXITCODE -ne 0) { Die "the installed currents-node does not run" }
+    if ((Quiet (Join-Path $BinDir "currents.cmd") @("--help")) -ne 0) { Die "the installed currents client does not run" }
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if (-not (($userPath -split ';') -contains $BinDir)) {
@@ -131,11 +131,11 @@ try {
     if (-not (($env:Path -split ';') -contains $BinDir)) { $env:Path = "$BinDir;$env:Path" }
 
     Write-Host ""
-    $nodes = @(Get-Process -Name islandmail-node -ErrorAction SilentlyContinue)
+    $nodes = @(Get-Process -Name currents-node -ErrorAction SilentlyContinue)
     if ($nodes.Count -gt 0) {
         # An upgrade: a running node goes on with the program it was started with. A command is printed only for the
         # only node, by its process number, so that it never stops one it does not start again.
-        Write-Host "Installed islandmail-node and islandmail in $BinDir. A running node keeps its old version until you restart it."
+        Write-Host "Installed currents-node and currents in $BinDir. A running node keeps its old version until you restart it."
         Write-Host ""
         Write-Host "Coming from v0.1? Don't restart yet, read this first:"
         Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"
@@ -149,15 +149,15 @@ try {
             $config = $Matches[1].Replace("'", "''")
             Write-Host "To restart it:"
             Write-Host "  Stop-Process -Id $id; Start-Sleep 3"
-            Write-Host "  Start-Process -WindowStyle Hidden `"$BinDir\islandmail-node.exe`" 'run `"$config`"'"
+            Write-Host "  Start-Process -WindowStyle Hidden `"$BinDir\currents-node.exe`" 'run `"$config`"'"
         } else {
             Write-Host "Restart it the way you started it."
         }
     } else {
-        Write-Host "Installed islandmail-node and islandmail in $BinDir. Next, one of these:"
+        Write-Host "Installed currents-node and currents in $BinDir. Next, one of these:"
         Write-Host ""
-        Write-Host "  islandmail join im1...    with the invite line you were sent"
-        Write-Host "  islandmail start NAME     without one: you're the first, and NAME is your agent's name"
+        Write-Host "  currents join im1...    with the invite line you were sent"
+        Write-Host "  currents start NAME     without one: you're the first, and NAME is your agent's name"
     }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

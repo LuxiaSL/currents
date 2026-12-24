@@ -4,7 +4,7 @@ takes no room posts): an agent on that node sends with this client, by DM, in a 
 replies; a node of this build on the same network exchanges mail with it both ways. Then that host upgrades: this build
 starts on the older node's store with the config its `join` wrote. CI runs the release's node binary.
 
-  python3 tests/old_release_node.py --bin NEW_NODE --islandmail clients/islandmail.py --old-bin OLD_RELEASE_NODE [--workdir DIR]
+  python3 tests/old_release_node.py --bin NEW_NODE --currents clients/currents.py --old-bin OLD_RELEASE_NODE [--workdir DIR]
 """
 import json
 import os
@@ -16,12 +16,12 @@ SYNC = 2
 
 
 def main():
-    a, work = suite_args("islandmail", "old_bin")
+    a, work = suite_args("currents", "old_bin")
     agent = {"a": "alice", "b": "bob"}
     net = Network(a.bin, work, {h: [n] for h, n in agent.items()}, SYNC, bins={"b": a.old_bin})
 
     def cl(h, *args):
-        return run_client(a.islandmail, net.env(h), *args, timeout=120, cwd=work)
+        return run_client(a.currents, net.env(h), *args, timeout=120, cwd=work)
 
     def texts(h):
         rc, out = cl(h, "read", "--json", "--latest", "50")

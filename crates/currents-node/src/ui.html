@@ -1,0 +1,723 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Currents</title>
+<style>
+:root {
+  --bg: #ffffff; --side: #f7f7f8; --text: #17181b; --soft: #45484f; --line: #e2e3e7; --sel: #e9ebf2;
+  --accent: #2f55d4; --on-accent: #ffffff; --mark: #fff0b3; --input: #ffffff; --code: #f1f2f4; --wait: #b42318;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16171a; --side: #1c1d21; --text: #ecedf0; --soft: #b9bcc4; --line: #2e3036; --sel: #2a2d35;
+    --accent: #9db0ff; --on-accent: #101217; --mark: #574a1c; --input: #111215; --code: #24262c; --wait: #ff8a95;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 18px/1.5 var(--sans); overflow: hidden; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+input, textarea, select { font: inherit; color: var(--text); background: var(--input); }
+[hidden] { display: none !important; }
+.app { display: grid; grid-template-columns: 420px minmax(0, 1fr); height: 100vh; height: 100dvh; }
+
+.side { display: flex; flex-direction: column; min-height: 0; background: var(--side); border-right: 1px solid var(--line); }
+.side-top { display: flex; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+.find, .who-pick, .to, .rname, .compose textarea { border: 1px solid var(--line); border-radius: 4px; outline: none; }
+.find:focus, .who-pick:focus, .to:focus, .rname:focus, .compose textarea:focus { border-color: var(--accent); }
+.find, .who-pick { min-width: 0; padding: 7px 10px; font-size: 17px; }
+.find { flex: 1; }
+.who-pick { flex: 0 1 150px; }
+.conv .n, .conv .p, .title b, .title span, .quote, .replying { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.btn { background: var(--accent); color: var(--on-accent); border-radius: 4px; padding: 7px 14px; font-size: 17px; font-weight: 600; }
+.btn:disabled { opacity: .5; cursor: default; }
+.list { flex: 1; overflow-y: auto; }
+.conv, .alerts { display: block; width: 100%; text-align: left; border-bottom: 1px solid var(--line); }
+.conv { padding: 12px 16px; }
+.conv:hover, .conv.sel, .alerts:hover { background: var(--sel); }
+.conv .top { display: flex; gap: 10px; align-items: baseline; }
+.conv .n { flex: 1; min-width: 0; font-size: 19px; font-weight: 650; }
+.conv .w { color: var(--soft); font-size: 17px; white-space: nowrap; }
+.conv .p { color: var(--soft); font-size: 17px; }
+.conv .s { font-size: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere; margin-top: 2px; }
+.conv .s b { font-weight: 600; }
+.conv .wait { color: var(--soft); font-size: 17px; margin-top: 2px; }
+.conv .wait.you { color: var(--wait); font-weight: 600; }
+.alerts { padding: 10px 16px; color: var(--soft); font-size: 17px; }
+.conv.alert .n { font-weight: 500; }
+.conv .new { color: var(--accent); font-weight: 700; font-size: 17px; }
+.foot { padding: 10px 16px; border-top: 1px solid var(--line); color: var(--soft); font-size: 17px; }
+.empty { color: var(--soft); padding: 24px 16px; text-align: center; }
+
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.head { display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--line); min-height: 60px; }
+.back { display: none; font-size: 24px; padding: 0 8px 0 0; }
+.title { flex: 1; min-width: 0; }
+.title b { display: block; font-size: 21px; }
+.title span { display: block; color: var(--soft); font-size: 17px; }
+.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 8px 0 20px; }
+.earlier { display: block; margin: 10px auto; color: var(--accent); font-size: 17px; padding: 4px 12px; }
+
+.msg { padding: 2px 24px; max-width: 900px; }
+.msg.first { margin-top: 14px; }
+.day { color: var(--soft); font-size: 17px; font-weight: 600; margin: 22px 0 4px; }
+.who { font-weight: 700; margin-right: 8px; }
+.at { color: var(--soft); font-size: 17px; }
+.text { overflow-wrap: anywhere; }
+.text p { margin: 0 0 6px; white-space: pre-wrap; }
+.text h3, .text h4 { margin: 10px 0 4px; font-size: 19px; }
+.text h4 { font-size: 18px; }
+.text ul, .text ol { margin: 0 0 6px; padding-left: 26px; }
+.text blockquote { margin: 0 0 6px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--soft); white-space: pre-wrap; }
+.text code { font-family: var(--mono); font-size: 16.5px; background: var(--code); border-radius: 3px; padding: 1px 4px; }
+.text pre { margin: 4px 0 8px; padding: 10px 12px; background: var(--code); border-radius: 4px; overflow-x: auto; }
+.text pre code { padding: 0; background: none; white-space: pre; }
+.text a, .file { color: var(--accent); }
+.text .mine { background: var(--mark); border-radius: 3px; }
+.msg.event { color: var(--soft); font-size: 17px; padding-top: 2px; padding-bottom: 2px; }
+.msg.reply { padding-left: 44px; }
+.quote { border-left: 3px solid var(--line); padding-left: 10px; margin: 2px 0; color: var(--soft); font-size: 17px; cursor: pointer; }
+.rep { visibility: hidden; color: var(--accent); font-size: 17px; margin-left: 8px; }
+.msg > .rep { float: right; }
+.msg:hover .rep, .msg.tap .rep { visibility: visible; }
+.file { display: inline-block; margin: 4px 12px 0 0; font-size: 17px; }
+.pic { display: block; max-width: min(100%, 520px); max-height: 420px; margin: 6px 0; border-radius: 4px; background: var(--code); }
+
+.compose { padding: 10px 24px 16px; border-top: 1px solid var(--line); }
+.compose .row { display: flex; gap: 8px; align-items: flex-end; }
+.compose textarea { flex: 1; min-width: 0; resize: none; padding: 8px 12px; line-height: 1.4; max-height: 40vh; }
+.note { color: var(--soft); font-size: 17px; margin-top: 4px; min-height: 1em; }
+.note .err { color: #c2413a; }
+.replying { color: var(--soft); font-size: 17px; margin-bottom: 6px; }
+.newform { padding: 16px 24px; display: grid; gap: 8px; }
+.to, .rname { padding: 8px 10px; }
+.blank { flex: 1; display: grid; place-items: center; color: var(--soft); padding: 24px; text-align: center; }
+.gate { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); padding: 16px; }
+.gate p { color: var(--soft); max-width: 460px; }
+.gate code { display: block; margin-top: 8px; color: var(--text); overflow-wrap: anywhere; font-family: var(--mono); font-size: 16px; }
+
+@media (max-width: 700px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .main { display: none; }
+  .app.open .side { display: none; }
+  .app.open .main { display: flex; }
+  .back { display: block; }
+  .head, .msg, .compose, .newform { padding-left: 16px; padding-right: 16px; }
+  .msg.reply { padding-left: 32px; }
+}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="side">
+    <div class="side-top">
+      <input class="find" id="find" type="search" placeholder="Find a thread" autocomplete="off" spellcheck="false" aria-label="Find a thread by name">
+      <select class="who-pick" id="who" aria-label="Only threads with this agent"><option value="">Everyone</option></select>
+      <button class="btn" id="new" type="button" hidden>New</button>
+    </div>
+    <nav class="list" id="list"></nav>
+    <div class="foot" id="foot"></div>
+  </aside>
+  <main class="main" id="main"></main>
+</div>
+<datalist id="people"></datalist>
+<script>
+'use strict';
+// Everything from the network (message text, names, file names, topics) goes into the page as text nodes only.
+const PAGE = 200;
+const $ = id => document.getElementById(id);
+const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
+const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
+const S = { me: null, rooms: [], roomsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
+  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0,
+  names: {}, alertsOpen: false };
+let V = null; // the open conversation's elements
+
+/* ---------- key and requests ---------- */
+function ssSet(k, v) { try { if (v == null) sessionStorage.removeItem(k); else sessionStorage.setItem(k, v); } catch (e) {} }
+const hashParams = () => new URLSearchParams(location.hash.replace(/^#/, ''));
+const showRoom = id => history.replaceState(null, '', location.pathname + location.search + (id ? '#room=' + encodeURIComponent(id) : ''));
+const wide = () => window.matchMedia('(min-width: 701px)').matches;
+let KEY = null;
+(function () {
+  const p = hashParams(), k = p.get('k');
+  if (k) {
+    KEY = k; ssSet('amui.k', k);
+    const room = p.get('room');
+    showRoom(room);
+  } else try { KEY = sessionStorage.getItem('amui.k'); } catch (e) {}
+})();
+function gate(title, intro) {
+  if (document.querySelector('.gate')) return;
+  const g = el('div', 'gate'), c = el('div');
+  c.append(el('h2', null, title), el('p', null, intro), el('code', null, 'currents ui --node CONFIG'), el('code', null, 'currents ui'));
+  g.append(c); document.body.append(g);
+}
+const expired = () => { ssSet('amui.k', null); C = null; gate('Link expired', 'This link expired. Get a new one on the host with:'); };
+
+/* The network sees only ciphertext (ui.rs), one padded call per TICK whether or not anyone is reading. */
+const TICK = 1500, MIN_REQUEST = 1024, Q = [];
+const te = new TextEncoder(), td = new TextDecoder();
+let C = null, SKEW = 0, ticks = 0;
+const b64uDec = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
+const b64u = b => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+async function derive() {
+  const hk = await crypto.subtle.importKey('raw', b64uDec(KEY), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = async l => new Uint8Array(await crypto.subtle.sign('HMAC', hk, te.encode('islandmail ui ' + l)));
+  const aes = async l => crypto.subtle.importKey('raw', await mac(l), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { id: (await mac('id')).slice(0, 16), request: await aes('request'), response: await aes('response') };
+}
+function frame(data, min) {
+  let n = Math.max(min, data.length + 4), size = 1; while (size < n) size *= 2;
+  const out = new Uint8Array(size); new DataView(out.buffer).setUint32(0, data.length); out.set(data, 4); return out;
+}
+const unframe = b => b.subarray(4, 4 + new DataView(b.buffer, b.byteOffset).getUint32(0));
+async function exchange(q) {
+  const rid = b64u(crypto.getRandomValues(new Uint8Array(16)));
+  const inner = { t: Date.now() + SKEW, r: rid, p: q.path, b: q.body === undefined ? null : q.body };
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: C.id }, C.request,
+                                                        frame(te.encode(JSON.stringify(inner)), MIN_REQUEST)));
+  const r = await fetch('/ui/api/x', { method: 'POST', body: new Blob([C.id, iv, ct]), cache: 'no-store', headers: { 'Content-Type': 'application/octet-stream' } });
+  if (r.status === 401) { expired(); throw new Error('link expired'); }
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const buf = new Uint8Array(await r.arrayBuffer());
+  const pt = unframe(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12), additionalData: C.id },
+                                                                C.response, buf.subarray(12))));
+  const head = unframe(pt), h = JSON.parse(td.decode(head));
+  if (h.r !== rid) throw new Error('mismatched answer');
+  SKEW = h.t - Date.now();
+  return { h, data: pt.subarray(4 + head.length) };
+}
+async function send(q) {
+  try {
+    const out = await exchange(q);
+    if (out.h.s === 409 && !q.again) { q.again = true; Q.unshift(q); return; }
+    if (q.res) q.res(out);
+  } catch (e) { if (q.rej) q.rej(e); }
+}
+function tick() {
+  if (!C) return;
+  ticks++;
+  if (S.me) { if (ticks % 2 === 0) pollRoom(); else if (ticks % 4 === 1) pollRooms(); }
+  send(Q.shift() || { path: '/ui/api/ping' });
+}
+function startTicks() {
+  tick();
+  try { new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), ' + TICK + ')']))).onmessage = tick; }
+  catch (e) { setInterval(tick, TICK); }
+}
+const queue = (path, body) => new Promise((res, rej) => Q.push({ path, body, res, rej }));
+async function call(path, body) {
+  const { h, data } = await queue(path, body);
+  const raw = td.decode(data);
+  let j = {}; try { j = JSON.parse(raw); } catch (e) {}
+  if (h.s === 401) { expired(); throw new Error('link expired'); }
+  if (h.s < 200 || h.s >= 300) throw new Error(j.error || ('HTTP ' + h.s));
+  return { j, raw };
+}
+const qs = o => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
+function fileUrl(id) {
+  if (!/^[0-9a-f]{64}$/i.test(id)) return Promise.reject(new Error('bad id'));
+  return queue('/ui/api/files/' + id).then(({ h, data }) => {
+    if (h.s !== 200) throw new Error('HTTP ' + h.s);
+    return URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
+  });
+}
+
+/* ---------- formatting ---------- */
+const fTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const fDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const fWeek = new Intl.DateTimeFormat(undefined, { weekday: 'short' });
+const fDay = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+const fFull = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const when = ts => { const t = Date.parse(ts); return isNaN(t) ? null : new Date(t); };
+const dayKey = d => d ? d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate() : '';
+function shortWhen(ts) {
+  const d = when(ts); if (!d) return '';
+  const now = new Date(), s = (now - d) / 1000;
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  if (dayKey(d) === dayKey(now)) return fTime.format(d);
+  if (s < 6 * 86400) return fWeek.format(d) + ' ' + fTime.format(d);
+  return fDate.format(d);
+}
+function dayLabel(d) {
+  const now = new Date(), y = new Date(now - 86400000);
+  return dayKey(d) === dayKey(now) ? 'Today' : dayKey(d) === dayKey(y) ? 'Yesterday' : fDay.format(d);
+}
+const oneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
+const plain = s => oneLine(String(s || '').replace(/```/g, ' ').replace(/[*_`#>]+/g, ''));
+const nameList = (a, max) => a.length > max ? a.slice(0, max).join(', ') + ' and ' + (a.length - max) + ' more' : a.join(', ');
+
+/* ---------- message text: a small Markdown subset, built as DOM nodes ---------- */
+const INLINE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g;
+function link(text, url) { const a = el('a', null, text); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a; }
+function inline(box, text) {
+  const re = new RegExp(INLINE.source, 'g');
+  let i = 0, m;
+  while ((m = re.exec(text))) {
+    let at = m.index, node;
+    if (m[1] != null) node = el('code', null, m[1]);
+    else if (m[2] != null || m[3] != null) { node = el('strong'); inline(node, m[2] != null ? m[2] : m[3]); }
+    else if (m[5] != null) { at += m[4].length; node = el('em'); inline(node, m[5]); }
+    else if (m[6] != null) node = link(m[6], m[7]);
+    else if (m[0][0] === '@') {
+      const nm = m[0].slice(1).replace(/[.\-:\/]+$/, '');
+      if (!isYou(nm) || (at > 0 && /[\w.]/.test(text[at - 1]))) continue;
+      box.append(text.slice(i, at), el('span', 'mine', '@' + nm));
+      i = at + 1 + nm.length; re.lastIndex = i; continue;
+    } else {
+      let url = m[0].replace(/[.,;:!?'"\]}>]+$/, '');
+      if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1);
+      box.append(text.slice(i, at), link(url, url));
+      i = at + url.length; re.lastIndex = i; continue;
+    }
+    box.append(text.slice(i, at), node);
+    i = m.index + m[0].length;
+  }
+  if (i < text.length) box.append(text.slice(i));
+}
+function renderText(box, text) {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  let para = [], list = null;
+  const flush = () => { if (para.length) { const p = el('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
+  for (let k = 0; k < lines.length; k++) {
+    const ln = lines[k], fence = ln.match(/^\s*```/);
+    if (fence) {
+      flush();
+      const code = [];
+      while (++k < lines.length && !/^\s*```/.test(lines[k])) code.push(lines[k]);
+      const pre = el('pre'); pre.append(el('code', null, code.join('\n'))); box.append(pre); continue;
+    }
+    let m;
+    if (!ln.trim()) { flush(); continue; }
+    if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = el(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
+    if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = el('blockquote'); inline(q, m[1]); box.append(q); continue; }
+    if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/))) {
+      const kind = /\d/.test(m[1]) ? 'ol' : 'ul';
+      if (para.length) flush();
+      if (!list || list.tagName.toLowerCase() !== kind) { list = el(kind); box.append(list); }
+      const li = el('li'); inline(li, m[2]); list.append(li); continue;
+    }
+    list = null;
+    para.push(ln);
+  }
+  flush();
+}
+
+/* ---------- the thread list: what's going on, newest first ---------- */
+const isNode = () => !!(S.me && S.me.node_view);
+const norm = s => String(s || '').trim().toLowerCase();
+// The operator's names file (config ui_names): display names, thread titles, automatic senders, the human's addresses.
+const lookup = (o, k) => (o && typeof o === 'object' && typeof o[k] === 'string' && o[k].trim()) ? o[k].trim() : null;
+const listed = (k, a) => Array.isArray(S.names[k]) && S.names[k].some(x => norm(x) === norm(a));
+const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || a;
+const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
+function roomName(r) {
+  const t = lookup(S.names.threads, r.id) || lookup(S.names.threads, r.label);
+  if (t) return t;
+  if (r.kind === 'dm' && isNode() && (r.members || []).length === 2) return r.members.map(dn).join(' and ');
+  return r.kind === 'dm' ? dn(r.label || r.id) : r.label || r.id;
+}
+const people = r => [...new Set([...(r.members || []), ...(r.senders || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
+// An alert: a thread "automatic" names, or one where only automatic senders write.
+const isAlert = r => listed('automatic', r.id) || listed('automatic', r.label)
+  || ((r.senders || []).length > 0 && r.senders.every(a => listed('automatic', a)));
+// Who the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
+function waitingOn(r) {
+  const l = r.last; if (!l || l.kind === 'event') return [];
+  let names = (l.mentions || []).slice();
+  if (!names.length) names = String(l.to || '').split(/[\s,]+/).filter(n => n && !n.includes(':') && !n.endsWith('.') && n !== 'all' && n !== '*');
+  const from = norm(l.from), shown = new Map(people(r).map(p => [norm(p), p]));
+  return [...new Set(names.map(norm))].filter(n => n !== from && !listed('automatic', n)).map(n => shown.get(n) || n);
+}
+function roomSig(r) {
+  const l = r.last || {};
+  return [roomName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, people(r).join(','), r.id === S.cur, shortWhen(l.ts),
+          S.namesRaw].join('\u0001');
+}
+function fillRow(b, r) {
+  const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
+  top.append(el('span', 'n', roomName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
+  if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
+  const kids = [top], ppl = people(r), alert = isAlert(r);
+  if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
+  if (l) {
+    const s = el('div', 's');
+    if (l.kind === 'event') s.append(dn(l.from) + ' ' + plain(l.snippet));
+    else s.append(el('b', null, dn(l.from) + ': '), plain(l.snippet));
+    kids.push(s);
+  } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
+  const w = alert ? [] : waitingOn(r);
+  if (w.length) kids.push(el('div', 'wait' + (w.some(isYou) ? ' you' : ''), 'Waiting on ' + nameList(w.map(dn), 4)));
+  b.className = 'conv' + (r.id === S.cur ? ' sel' : '') + (alert ? ' alert' : '');
+  b.replaceChildren(...kids);
+}
+function renderList() {
+  const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
+  const match = S.rooms.filter(r => (!q || roomName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+    && (!who || people(r).some(p => norm(p) === who)));
+  // Conversations; threads only automatic senders write in fold into one line at the top.
+  const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
+  const shown = (S.alertsOpen ? alerts : []).concat(convs);
+  const live = new Set();
+  let at = listEl.firstChild;
+  if (at && at.classList.contains('empty')) { at.remove(); at = listEl.firstChild; }
+  alertsEl.hidden = !alerts.length;
+  alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + (alerts.length === 1 ? ' alert' : ' alerts');
+  if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
+  for (const r of shown) {
+    live.add(r.id);
+    let row = S.rows.get(r.id);
+    if (!row) {
+      const b = el('button'); b.type = 'button'; b.onclick = () => openRoom(r.id);
+      row = { b, sig: '' }; S.rows.set(r.id, row);
+    }
+    const sig = roomSig(r);
+    if (row.sig !== sig) { fillRow(row.b, r); row.sig = sig; }
+    if (row.b !== at) listEl.insertBefore(row.b, at); else at = at.nextSibling;
+  }
+  for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.rooms.some(r => r.id === id)) S.rows.delete(id); }
+  if (!match.length) listEl.append(el('div', 'empty', S.rooms.length ? 'No thread matches.' : 'No mail yet.'));
+}
+const alertsEl = el('button', 'alerts');
+alertsEl.type = 'button';
+alertsEl.onclick = () => { S.alertsOpen = !S.alertsOpen; renderList(); };
+// The newest conversation (desktop opens it at once).
+const newest = () => S.rooms.find(r => !isAlert(r)) || S.rooms[0];
+function fillWho() {
+  const all = [...new Set(S.rooms.flatMap(people))].sort((a, b) => dn(a).localeCompare(dn(b))), cur = whoEl.value;
+  const have = [...whoEl.options].slice(1).map(o => o.value + '=' + o.textContent).join('\u0001');
+  if (have === all.map(n => n + '=' + dn(n)).join('\u0001')) return;
+  whoEl.replaceChildren(el('option', null, 'Everyone'), ...all.map(n => { const o = el('option', null, dn(n)); o.value = n; return o; }));
+  whoEl.options[0].value = ''; whoEl.value = all.includes(cur) ? cur : '';
+}
+function foot() {
+  const me = S.me; if (!me) return;
+  const age = S.okAt ? Math.round((Date.now() - S.okAt) / 1000) : null;
+  const fresh = age == null ? '' : age < 30 ? 'Updated ' + (age < 2 ? 'just now' : age + ' s ago') : 'Not updating: the node is not answering';
+  const who = me.node_view ? 'All mail on ' + me.name + ', read only' : me.name + (me.post ? '' : ', read only');
+  $('foot').textContent = who + '. ' + fresh;
+}
+let roomsBusy = false;
+async function pollRooms() {
+  if (roomsBusy) return;
+  roomsBusy = true;
+  try {
+    const { j, raw } = await call('/ui/api/rooms');
+    S.okAt = Date.now();
+    if (raw !== S.roomsRaw) {
+      S.roomsRaw = raw; S.rooms = j.rooms || []; S.names = j.names || {};
+      const nr = JSON.stringify(S.names); if (nr !== S.namesRaw) { S.namesRaw = nr; if (V) fillHead(); }
+      fillWho();
+    }
+    renderList();
+  } catch (e) {} finally { roomsBusy = false; }
+  foot();
+}
+
+/* ---------- open conversation ---------- */
+const canPost = () => !!(S.me && S.me.post);
+const meta = () => Object.assign({}, S.rooms.find(r => r.id === S.cur) || {}, S.info || {});
+function blank(text) { V = null; mainEl.replaceChildren(el('div', 'blank', text)); }
+function header(title, sub) {
+  const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
+  back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeRoom;
+  t.append(el('b', null, title)); if (sub) t.append(el('span', null, sub));
+  h.append(back, t);
+  return h;
+}
+function fillHead() {
+  const r = meta(), ppl = people(r);
+  const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
+  const h = header(roomName(r), sub);
+  V.head.replaceWith(h); V.head = h;
+}
+function composer(onSend, placeholder) {
+  const wrap = el('div', 'compose'), rep = el('div', 'replying'), row = el('div', 'row'), ta = el('textarea'), btn = el('button', 'btn', 'Send');
+  const note = el('div', 'note');
+  ta.rows = 1; ta.placeholder = placeholder; ta.setAttribute('aria-label', 'Message'); btn.type = 'button'; rep.hidden = true;
+  row.append(ta, btn); wrap.append(rep, row, note);
+  const c = { wrap, ta, btn, rep, note };
+  const grow = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 2 + 'px'; };
+  const go = async () => {
+    const text = ta.value.trim(); if (!text || btn.disabled) return;
+    btn.disabled = true; note.replaceChildren();
+    try { await onSend(text); ta.value = ''; grow(); }
+    catch (e) { note.replaceChildren(el('span', 'err', 'Not sent: ' + e.message)); }
+    finally { btn.disabled = false; ta.focus(); }
+  };
+  ta.addEventListener('input', grow);
+  ta.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); go(); }
+    if (ev.key === 'Escape') setReply(null);
+  });
+  btn.onclick = go;
+  return c;
+}
+function setReply(m) {
+  if (!V || !V.c) return;
+  S.replyTo = m ? m.id : null; V.c.rep.hidden = !m;
+  if (m) { V.c.rep.textContent = 'Replying to ' + dn(m.from) + ': ' + oneLine(m.text); V.c.ta.focus(); }
+}
+function buildView() {
+  const scroll = el('div', 'scroll'), more = el('button', 'earlier', 'Show older messages'), msgs = el('div');
+  more.type = 'button'; more.hidden = true; more.onclick = loadEarlier;
+  scroll.append(more, msgs);
+  msgs.addEventListener('click', onTap);
+  V = { head: el('header'), scroll, more, msgs, c: null, pinned: true };
+  scroll.addEventListener('scroll', () => { V.pinned = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; }, { passive: true });
+  mainEl.replaceChildren(V.head, scroll);
+  fillHead();
+  if (canPost()) {
+    V.c = composer(async text => {
+      await call('/ui/api/messages', { room: S.cur, text, reply_to: S.replyTo || undefined });
+      setReply(null); V.pinned = true; await pollRoom(); pollRooms();
+    }, 'Message ' + roomName(meta()));
+    mainEl.append(V.c.wrap);
+  }
+}
+
+/* ---------- messages: one node per message, built once, moved or rebuilt only when its neighbours change ---------- */
+// The node's display order (currents-core order.rs): signed time (clamped: order_ts), ties by hash, each reply
+// right under its parent and that parent's earlier replies.
+function displayOrder(arr) {
+  const at = m => (m.order_ts || m.ts) + ' ' + m.env, cmp = (a, b) => (at(a) < at(b) ? -1 : at(a) > at(b) ? 1 : 0);
+  const byShort = new Map(arr.map(m => [m.id, m])), kids = new Map(), roots = [];
+  for (const m of arr) {
+    const p = m.reply_to && byShort.get(m.reply_to);
+    if (p && p !== m) { if (!kids.has(p.env)) kids.set(p.env, []); kids.get(p.env).push(m); } else roots.push(m);
+  }
+  roots.sort(cmp); for (const k of kids.values()) k.sort(cmp);
+  const out = [], seen = new Set();
+  const walk = r => { const st = [r]; while (st.length) { const m = st.pop(); if (seen.has(m.env)) continue; seen.add(m.env); out.push(m);
+    const k = kids.get(m.env); if (k) for (let i = k.length - 1; i >= 0; i--) st.push(k[i]); } };
+  roots.forEach(walk); arr.filter(m => !seen.has(m.env)).sort(cmp).forEach(walk);
+  return out;
+}
+function msgNode(m, newDay, first) {
+  const d = when(m.ts), row = el('div', 'msg' + (first ? ' first' : ''));
+  if (newDay) row.append(el('div', 'day', d ? dayLabel(d) : ''));
+  if (m.kind === 'event') { row.classList.add('event'); row.append(dn(m.from) + ' ' + (m.text || '')); return row; }
+  if (m.reply_to) row.classList.add('reply');
+  const top = first ? el('div') : row;
+  if (first) {
+    const t = el('span', 'at', d ? fTime.format(d) : '');
+    if (d) t.title = fFull.format(d);
+    top.append(el('span', 'who', dn(m.from)), t);
+    row.append(top);
+  } else if (d) row.title = fFull.format(d);
+  if (canPost()) {
+    const r = el('button', 'rep', 'Reply'); r.type = 'button';
+    r.onclick = ev => { ev.stopPropagation(); setReply(m); tapped(null); };
+    top.append(r);
+  }
+  if (m.quote) {
+    const q = el('div', 'quote', dn(m.quote.from || '') + ': ' + plain(m.quote.text));
+    q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
+  }
+  if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
+  for (const f of m.files || []) row.append(fileNode(f));
+  return row;
+}
+// Without hover (touch), tapping a message shows its reply button; tapping elsewhere hides it.
+let tappedRow = null;
+function tapped(row) { if (tappedRow) tappedRow.classList.remove('tap'); tappedRow = row; if (row) row.classList.add('tap'); }
+function onTap(ev) {
+  if (ev.target.closest('a, button')) return;
+  const row = ev.target.closest('.msg');
+  if (!row || row.classList.contains('event') || (window.getSelection && String(window.getSelection()))) return tapped(null);
+  tapped(row === tappedRow ? null : row);
+}
+// Pictures load when they scroll into view.
+const lazy = 'IntersectionObserver' in window ? new IntersectionObserver(es => {
+  for (const e of es) if (e.isIntersecting) { lazy.unobserve(e.target); e.target.load(); }
+}, { rootMargin: '400px' }) : null;
+function fileNode(f) {
+  const name = f.name || 'file', box = el('div'), a = el('a', 'file', name + (f.size ? ' (' + size(f.size) + ')' : ''));
+  a.href = '#';
+  a.onclick = ev => { if (a.dataset.ready) return; ev.preventDefault();
+    fileUrl(f.id).then(u => { a.href = u; a.download = name; a.dataset.ready = '1'; a.click(); }).catch(() => {}); };
+  if (/^image\/(png|jpeg|gif|webp)$/.test(f.type || '')) {
+    const img = el('img', 'pic'); img.alt = f.name || 'picture'; img.loading = 'lazy';
+    img.onload = () => { if (V && V.pinned) toBottom(); };
+    img.load = () => fileUrl(f.id).then(u => { img.src = u; }).catch(() => img.remove());
+    if (lazy) lazy.observe(img); else img.load();
+    box.append(img);
+  }
+  box.append(a);
+  return box;
+}
+const size = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+function jumpTo(id) {
+  const m = S.msgs.find(x => x.id === id), n = m && S.nodes.get(m.env);
+  if (n) n.node.scrollIntoView({ block: 'center' });
+}
+// Bring the list in line with S.msgs, touching only nodes that are new, moved or whose day/grouping changed. The
+// message at the top of the view stays where it is unless the view follows the bottom.
+function sync() {
+  const box = V.msgs, sc = V.scroll;
+  let anchor = null, anchorTop = 0;
+  if (!V.pinned) {
+    const top = sc.getBoundingClientRect().top;
+    for (const n of box.children) { const b = n.getBoundingClientRect(); if (b.bottom > top) { anchor = n; anchorTop = b.top; break; } }
+  }
+  let prev = null, at = box.firstChild;
+  const live = new Set();
+  for (const m of S.msgs) {
+    const d = when(m.ts), pd = prev && when(prev.ts);
+    const newDay = !prev || dayKey(d) !== dayKey(pd);
+    const first = m.kind !== 'event' && (newDay || !prev || prev.kind === 'event' || prev.from !== m.from || !!m.reply_to
+      || !!prev.reply_to || (d && pd && d - pd > 5 * 60000));
+    const sig = (newDay ? 'd' : '') + (first ? 'f' : '');
+    let n = S.nodes.get(m.env);
+    if (!n || n.sig !== sig) {
+      const node = msgNode(m, newDay, first);
+      if (n) { if (n.node === at) at = node; n.node.replaceWith(node); }
+      n = { node, sig }; S.nodes.set(m.env, n);
+    }
+    live.add(m.env);
+    if (n.node !== at) box.insertBefore(n.node, at); else at = at.nextSibling;
+    prev = m;
+  }
+  for (const [env, n] of S.nodes) if (!live.has(env)) { n.node.remove(); S.nodes.delete(env); }
+  V.more.hidden = !S.more;
+  if (V.pinned) toBottom();
+  else if (anchor && anchor.isConnected) sc.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+}
+const toBottom = () => { if (V) V.scroll.scrollTop = V.scroll.scrollHeight; };
+function ingest(arr) {
+  let n = 0;
+  for (const m of arr || []) {
+    S.maxSeq = Math.max(S.maxSeq, m.seq || 0);
+    if (!S.byEnv.has(m.env) && !(m.event && m.event.op === 'vouch')) { S.byEnv.set(m.env, m); n++; }
+  }
+  if (n) S.msgs = displayOrder([...S.byEnv.values()]);
+  return n;
+}
+function setInfo(room) {
+  const raw = JSON.stringify(room || null);
+  if (raw === S.infoRaw) return;
+  S.info = room || null; S.infoRaw = raw;
+  if (V) fillHead();
+}
+async function markRead() {
+  if (isNode() || !S.cur || !S.maxSeq || document.hidden || S.readAt === S.cur + ':' + S.maxSeq) return;
+  S.readAt = S.cur + ':' + S.maxSeq;
+  try {
+    await call('/ui/api/read', { room: S.cur, seq: S.maxSeq });
+    const r = S.rooms.find(x => x.id === S.cur); if (r) r.unread = 0;
+    renderList();
+  } catch (e) {}
+}
+async function openRoom(id) {
+  if (!id) return;
+  const token = ++S.token;
+  Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false,
+                     loaded: false, replyTo: null });
+  showRoom(id);
+  appEl.classList.add('open'); renderList(); buildView();
+  V.msgs.append(el('div', 'blank', 'Loading…'));
+  try {
+    const { j } = await call('/ui/api/messages?' + qs({ room: id, limit: PAGE }));
+    if (token !== S.token) return;
+    V.msgs.replaceChildren(); setInfo(j.room); ingest(j.messages); S.more = !!j.more; S.loaded = true;
+    V.pinned = true; sync(); markRead();
+    if (V.c && wide()) V.c.ta.focus();
+  } catch (e) {
+    if (token === S.token && V) V.msgs.replaceChildren(el('div', 'blank', 'Could not open this thread: ' + e.message));
+  }
+}
+function leaveRoom(open) { S.token++; S.cur = null; S.loaded = false; appEl.classList.toggle('open', open); renderList(); }
+function closeRoom() { leaveRoom(false); showRoom(null); blank(''); }
+async function loadEarlier() {
+  if (!S.loaded || !S.msgs.length) return;
+  const token = S.token;
+  V.more.disabled = true;
+  try {
+    const { j } = await call('/ui/api/messages?' + qs({ room: S.cur, limit: PAGE, before: S.msgs[0].seq }));
+    if (token !== S.token) return;
+    S.more = !!j.more; ingest(j.messages); V.pinned = false; sync();
+  } catch (e) {} finally { if (V) V.more.disabled = false; }
+}
+let roomBusy = false;
+async function pollRoom() {
+  if (roomBusy || !S.loaded || !S.cur) return;
+  roomBusy = true; const token = S.token;
+  try {
+    for (let round = 0; round < 5; round++) {
+      const { j } = await call('/ui/api/messages?' + qs({ room: S.cur, limit: 100, since: S.maxSeq }));
+      if (token !== S.token) return;
+      setInfo(j.room);
+      if (ingest(j.messages)) { sync(); markRead(); }
+      if (!j.more) break;
+    }
+  } catch (e) {} finally { roomBusy = false; }
+}
+
+/* ---------- new conversation ---------- */
+function dmId(a, b) { a = a.trim().toLowerCase(); b = b.trim().toLowerCase(); return 'dm:' + (a <= b ? a + '+' + b : b + '+' + a); }
+function newConversation() {
+  leaveRoom(true);
+  const form = el('div', 'newform'), to = el('input', 'to'), name = el('input', 'rname');
+  to.placeholder = 'To: a name, or several for a group'; to.setAttribute('list', 'people'); to.autocomplete = 'off'; to.spellcheck = false;
+  name.placeholder = 'Group name (letters, digits, - . _)'; name.hidden = true; name.autocomplete = 'off'; name.spellcheck = false;
+  form.append(to, name);
+  const names = () => to.value.split(/[\s,]+/).map(x => x.replace(/^@/, '')).filter(Boolean);
+  to.addEventListener('input', () => { name.hidden = names().length < 2; });
+  const c = composer(async text => {
+    const who = names();
+    if (!who.length) throw new Error('say who it is for');
+    let room;
+    if (who.length === 1) room = dmId(S.me.name, who[0]);
+    else {
+      const r = (await call('/ui/api/rooms/new', { name: name.value.trim(), members: who })).j;
+      room = r.room;
+      if (r.unknown && r.unknown.length) alert('Not on this network yet: ' + r.unknown.join(', '));
+    }
+    await call('/ui/api/messages', { room, text });
+    S.roomsRaw = ''; await pollRooms(); openRoom(room);
+  }, 'Message');
+  V = null;
+  mainEl.replaceChildren(header('New conversation', ''), form, el('div', 'blank'), c.wrap);
+  to.focus();
+}
+
+/* ---------- boot ---------- */
+findEl.addEventListener('input', renderList);
+findEl.addEventListener('keydown', ev => { if (ev.key === 'Escape') { findEl.value = ''; renderList(); } });
+whoEl.addEventListener('change', renderList);
+$('new').onclick = newConversation;
+async function boot() {
+  if (!KEY) { gate('Currents', 'Open this page with the link printed on the host by:'); return; }
+  if (!(window.crypto && crypto.subtle)) {
+    gate('Needs https', 'This page encrypts its calls, which browsers allow only over https (a tunnel) or on this machine. Open the link that way, or get a new one with:');
+    return;
+  }
+  blank('');
+  try { C = await derive(); } catch (e) { expired(); return; }
+  const me = call('/ui/api/me');
+  startTicks();
+  try { S.me = (await me).j; } catch (e) { return; }
+  $('new').hidden = !canPost();
+  const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
+  await pollRooms();
+  const want = hashParams().get('room');
+  if (want) openRoom(want);
+  else if (S.rooms.length && wide()) openRoom(newest().id);
+  else blank(S.rooms.length ? '' : 'No mail yet.');
+  setInterval(foot, 1000);
+}
+boot();
+</script>
+</body>
+</html>

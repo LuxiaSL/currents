@@ -33,7 +33,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: '1.4.3'
-      - run: cargo build --locked -p islandmail-node
+      - run: cargo build --locked -p currents-node
       - name: Another agent's server in a Connectome host
         env:
           HOST_REF: 903f5e029e9b7497809b1cf174ca53ae20ed879d
@@ -46,8 +46,8 @@ jobs:
           git checkout -q FETCH_HEAD
           npm ci --ignore-scripts --no-audit --no-fund
           cd "$GITHUB_WORKSPACE"
-          "$RUNNER_TEMP/venv/bin/python" -u tests/friend_server.py --bin target/debug/islandmail-node \
-            --islandmail clients/islandmail.py --host "$RUNNER_TEMP/connectome-host" --workdir "$RUNNER_TEMP/friend"
+          "$RUNNER_TEMP/venv/bin/python" -u tests/friend_server.py --bin target/debug/currents-node \
+            --currents clients/currents.py --host "$RUNNER_TEMP/connectome-host" --workdir "$RUNNER_TEMP/friend"
       - name: Logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

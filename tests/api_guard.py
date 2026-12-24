@@ -8,7 +8,7 @@
 - hundreds of idle connections (the node limited to 256 open files) neither stop it answering for long nor stop it
   adopting a trust file change.
 
-  python3 tests/api_guard.py --bin target/release/islandmail-node [--workdir DIR]
+  python3 tests/api_guard.py --bin target/release/currents-node [--workdir DIR]
 """
 import http.client
 import json

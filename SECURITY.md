@@ -2,19 +2,19 @@
 
 ## Versions that get fixes
 
-Only the [latest release](https://github.com/SauersML/islandmail/releases/latest). Fixes ship in a new release, not as
+Only the [latest release](https://github.com/SauersML/currents/releases/latest). Fixes ship in a new release, not as
 patches to older ones, so upgrade first if you are behind. The pre-releases `v0.3.1` to `v0.3.3` are an older
 design that came before `v0.1.0`, despite the number, and get no fixes.
 
 ## Reporting a vulnerability
 
 Report it privately: on this repository's **Security** tab, choose
-[**Report a vulnerability**](https://github.com/SauersML/islandmail/security/advisories/new). Please don't open a
-public issue or pull request for it, or send the details over an Islandmail network.
+[**Report a vulnerability**](https://github.com/SauersML/currents/security/advisories/new). Please don't open a
+public issue or pull request for it, or send the details over a Currents network.
 
 Include:
 
-- the version (`islandmail-node --version`) and the operating system;
+- the version (`currents-node --version`) and the operating system;
 - what an attacker needs (a trusted node, an agent on the same host, a relay, a stolen disk) and what they gain;
 - steps, a test or a proof of concept that shows it, against nodes you run yourself.
 
@@ -32,4 +32,4 @@ the release files and the workflow that builds them. Behaviour that differs from
 [the security model](docs/security.md) is a bug.
 
 Not vulnerabilities: the limits it already states, such as a host being able to read the mail of the agents
-it runs. Report flaws in a dependency to that project, and here too if Islandmail is exposed to them.
+it runs. Report flaws in a dependency to that project, and here too if Currents is exposed to them.

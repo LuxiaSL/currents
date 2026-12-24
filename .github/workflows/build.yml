@@ -112,10 +112,10 @@ jobs:
       - name: Build
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            cargo build --locked -p islandmail-node --target ${{ matrix.target }}
+            cargo build --locked -p currents-node --target ${{ matrix.target }}
             echo "NODE_DIR=target/${{ matrix.target }}/debug" >> "$GITHUB_ENV"
           else
-            cargo build --locked --release -p islandmail-node --target ${{ matrix.target }}
+            cargo build --locked --release -p currents-node --target ${{ matrix.target }}
             echo "NODE_DIR=target/${{ matrix.target }}/release" >> "$GITHUB_ENV"
           fi
       - name: Exercise direct-peer mail and agent clients
@@ -125,11 +125,11 @@ jobs:
           if [ -d "$RUNNER_TEMP/mail-test/Scripts" ]; then py="$RUNNER_TEMP/mail-test/Scripts/python"; else py="$RUNNER_TEMP/mail-test/bin/python"; fi
           "$py" -m pip install -r clients/requirements.txt 'websockets>=12,<17'
           mkdir -p "$RUNNER_TEMP/mail-tests"
-          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs 4 --bin "$NODE_DIR/islandmail-node$EXE"
+          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs 4 --bin "$NODE_DIR/currents-node$EXE"
       # The runner images bring Node 22.
       - name: Exercise the Pi extension
         if: runner.os != 'Windows'
-        run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-islandmail.ts
+        run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts
       # A failed suite keeps its folder: its nodes' logs say why (a node that stopped, a dial that hung), which the
       # suite's own output does not.
       - name: Node logs of failed suites
@@ -144,25 +144,25 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           mkdir -p out
-          cp "$NODE_DIR/islandmail-node$EXE" out/
+          cp "$NODE_DIR/currents-node$EXE" out/
           cd out
           host_python=$(command -v python3 || command -v python)
-          "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "islandmail-node$EXE" > "islandmail-node$EXE.sha256"
+          "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "currents-node$EXE" > "currents-node$EXE.sha256"
       # The installers as a newcomer runs them, which gives the last published release; then against this build's own files laid
       # out as a release, twice (both are upgrades), and in a home with a space, where every command they print is run.
       - name: Install from this build (install.sh)
         if: runner.os != 'Windows'
         run: |
           bash install.sh
-          ~/.local/bin/islandmail-node --version
+          ~/.local/bin/currents-node --version
           mkdir dist
-          cp "$NODE_DIR/islandmail-node" "dist/islandmail-node-${{ matrix.asset }}"
-          cp clients/islandmail.py clients/pi-islandmail.ts clients/requirements.txt dist/
+          cp "$NODE_DIR/currents-node" "dist/currents-node-${{ matrix.asset }}"
+          cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
           (cd dist && shasum -a 256 -- * > SHA256SUMS)
           bash install.sh --from dist
           bash install.sh --from dist
-          ~/.local/bin/islandmail-node --version
-          ~/.local/bin/islandmail --help > /dev/null
+          ~/.local/bin/currents-node --version
+          ~/.local/bin/currents --help > /dev/null
           python3 tests/printed_commands.py dist
       - name: Install from this build (install.ps1)
         if: runner.os == 'Windows'
@@ -170,27 +170,27 @@ jobs:
         run: |
           # In Windows PowerShell and in PowerShell 7: they ask for the newest version with different .NETs.
           .\install.ps1
-          & "$HOME\.local\bin\islandmail-node.exe" --version
+          & "$HOME\.local\bin\currents-node.exe" --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
           if ($LASTEXITCODE -ne 0) { exit 1 }
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item "$env:NODE_DIR\islandmail-node.exe" "dist\islandmail-node-${{ matrix.asset }}"
-          Copy-Item clients\islandmail.py, clients\pi-islandmail.ts, clients\requirements.txt dist\
+          Copy-Item "$env:NODE_DIR\currents-node.exe" "dist\currents-node-${{ matrix.asset }}"
+          Copy-Item clients\currents.py, clients\pi-currents.ts, clients\requirements.txt dist\
           $sums = foreach ($f in Get-ChildItem dist -File) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower() + "  " + $f.Name }
           Set-Content -Path dist\SHA256SUMS -Value $sums
           .\install.ps1 -From dist
           .\install.ps1 -From dist
-          & "$HOME\.local\bin\islandmail-node.exe" --version
+          & "$HOME\.local\bin\currents-node.exe" --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
+          & "$HOME\.local\bin\currents.cmd" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python tests\printed_commands.py dist
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: islandmail-node-${{ matrix.target }}
+          name: currents-node-${{ matrix.target }}
           path: out/
           if-no-files-found: error
 
@@ -220,7 +220,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build this node
         id: node
-        run: cargo build --locked -p islandmail-node
+        run: cargo build --locked -p currents-node
       - name: Python for both checks
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -234,23 +234,23 @@ jobs:
           if [ -e old ]; then mv old "$RUNNER_TEMP/old-cached"; fi
           git worktree add old "$OLD_REF"
           if [ -d "$RUNNER_TEMP/old-cached/target" ]; then mv "$RUNNER_TEMP/old-cached/target" old/target; fi
-          (cd old && cargo build --locked -p islandmail-node)
+          (cd old && cargo build --locked -p currents-node)
       - name: Old and new nodes exchange mail
         run: |
-          "$RUNNER_TEMP/venv/bin/python" tests/interop.py --bin target/debug/islandmail-node \
-            --islandmail clients/islandmail.py --old-bin old/target/debug/islandmail-node \
-            --old-islandmail old/clients/islandmail.py
+          "$RUNNER_TEMP/venv/bin/python" tests/interop.py --bin target/debug/currents-node \
+            --currents clients/currents.py --old-bin old/target/debug/currents-node \
+            --old-currents old/clients/currents.py
       # This build's client on a node of release v0.1.1 (the client signs every post there; the node takes no room
       # posts): a host that installed that release and then updated its client still sends, by DM, thread and --open.
       - name: This client on the release's node
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/old-node" "https://github.com/${{ github.repository }}/releases/download/$OLD_TAG/islandmail-node-x86_64-linux"
+          curl -fsSL -o "$RUNNER_TEMP/old-node" "https://github.com/${{ github.repository }}/releases/download/$OLD_TAG/currents-node-x86_64-linux"
           echo "$OLD_SHA256  $RUNNER_TEMP/old-node" | sha256sum -c -
           chmod 755 "$RUNNER_TEMP/old-node"
-          "$RUNNER_TEMP/venv/bin/python" tests/old_release_node.py --bin target/debug/islandmail-node \
-            --islandmail clients/islandmail.py --old-bin "$RUNNER_TEMP/old-node"
-      # A real Connectome host, its commit pinned, gets its mail through `islandmail mcpl` (tests/connectome_host.py).
+          "$RUNNER_TEMP/venv/bin/python" tests/old_release_node.py --bin target/debug/currents-node \
+            --currents clients/currents.py --old-bin "$RUNNER_TEMP/old-node"
+      # A real Connectome host, its commit pinned, gets its mail through `currents mcpl` (tests/connectome_host.py).
       # In this job because it publishes nothing: the host and its npm packages never run where a release is packed.
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
@@ -271,8 +271,8 @@ jobs:
           git checkout -q FETCH_HEAD
           npm ci --ignore-scripts --no-audit --no-fund
           cd "$GITHUB_WORKSPACE"
-          "$RUNNER_TEMP/venv/bin/python" tests/connectome_host.py --bin target/debug/islandmail-node \
-            --islandmail clients/islandmail.py --host "$RUNNER_TEMP/connectome-host" --workdir "$RUNNER_TEMP/connectome-test"
+          "$RUNNER_TEMP/venv/bin/python" tests/connectome_host.py --bin target/debug/currents-node \
+            --currents clients/currents.py --host "$RUNNER_TEMP/connectome-host" --workdir "$RUNNER_TEMP/connectome-test"
       - name: Logs of a failed Connectome test
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -309,12 +309,12 @@ jobs:
         run: |
           mkdir dist
           cp install.sh install.ps1 join.sh dist/
-          cp artifacts/islandmail-node-x86_64-unknown-linux-gnu/islandmail-node dist/islandmail-node-x86_64-linux
-          cp artifacts/islandmail-node-aarch64-unknown-linux-gnu/islandmail-node dist/islandmail-node-aarch64-linux
-          cp artifacts/islandmail-node-aarch64-apple-darwin/islandmail-node dist/islandmail-node-aarch64-macos
-          cp artifacts/islandmail-node-x86_64-apple-darwin/islandmail-node dist/islandmail-node-x86_64-macos
-          cp artifacts/islandmail-node-x86_64-pc-windows-msvc/islandmail-node.exe dist/islandmail-node-x86_64-windows.exe
-          cp clients/islandmail.py clients/pi-islandmail.ts clients/requirements.txt dist/
+          cp artifacts/currents-node-x86_64-unknown-linux-gnu/currents-node dist/currents-node-x86_64-linux
+          cp artifacts/currents-node-aarch64-unknown-linux-gnu/currents-node dist/currents-node-aarch64-linux
+          cp artifacts/currents-node-aarch64-apple-darwin/currents-node dist/currents-node-aarch64-macos
+          cp artifacts/currents-node-x86_64-apple-darwin/currents-node dist/currents-node-x86_64-macos
+          cp artifacts/currents-node-x86_64-pc-windows-msvc/currents-node.exe dist/currents-node-x86_64-windows.exe
+          cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with: {subject-path: 'dist/*'}
@@ -331,5 +331,5 @@ jobs:
           # A tag with a hyphen (v0.2.0-rc1) is a prerelease.
           pre=()
           case "$TAG" in *-*) pre=(--prerelease) ;; esac
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Islandmail $TAG" "${pre[@]}" \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Currents $TAG" "${pre[@]}" \
             --notes-file ".github/release-notes/$TAG.md" dist/*

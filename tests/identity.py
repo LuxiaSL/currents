@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The client's identity commands (docs/identity-rotation.md), on three nodes, with a standby host (its own
-ISLANDMAIL_DIR, no node) holding alice's rotation keys.
+CURRENTS_DIR, no node) holding alice's rotation keys.
 
 - The standby makes a rotation key (identity next) and alice at a incepts against its commitment; the witnesses
   proposed by default are the other trusted nodes, b and c.
@@ -13,7 +13,7 @@ ISLANDMAIL_DIR, no node) holding alice's rotation keys.
 - Recovery: the witnesses' operators vouch (identity vouch); a node that is no witness refuses; it is pending 72 h.
 - Refusals: a rotation key file in the identities folder; a node behind the identity's log (rollback).
 
-  python3 tests/identity.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/identity.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import json
 import os
@@ -25,9 +25,9 @@ from two_nodes import Network, check, client_env, free_port, report, req, suite_
 
 
 def main():
-    a, work = suite_args("islandmail")
+    a, work = suite_args("currents")
     hosts = {"a": "alice", "b": "bob", "c": "carol"}
-    net = Network(a.bin, work, {h: [name] for h, name in hosts.items()}, 2, a.islandmail)
+    net = Network(a.bin, work, {h: [name] for h, name in hosts.items()}, 2, a.currents)
     for h in hosts:
         # The client finds its node's config where join puts it (for the default witnesses and refused folders).
         os.makedirs(os.path.join(net.dir(h), "node"))
@@ -38,7 +38,7 @@ def main():
     def cl(h, *args):
         # h: a host's agent client, or "standby" (no node of its own). Returns its exit code, stdout and stderr.
         env = client_env(net.dir(h), net.api[h] if h in net.api else free_port(), PATH=path_env)
-        p = subprocess.run([sys.executable, a.islandmail, *args], env=env, capture_output=True, text=True, timeout=120, cwd=work)
+        p = subprocess.run([sys.executable, a.currents, *args], env=env, capture_output=True, text=True, timeout=120, cwd=work)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
 
     def state(h):
@@ -106,7 +106,7 @@ def main():
         rc, out, err = cl("a", "identity", "rotate", "--reveal=" + reveal, "--next=" + c2, "--out", unsigned)
         check("alice builds the rotation for the standby", rc == 0 and os.path.exists(unsigned), out + err)
         check("and is told that the old key still counts for a while, and how to end it", "still counts" in out
-              and "islandmail-node revoke CONFIG alice" in out, out)
+              and "currents-node revoke CONFIG alice" in out, out)
         rc, signed, err = cl("standby", "identity", "sign-rotation", unsigned)
         check("the standby adds the rotation key's signature", rc == 0 and len(signed) > 100, err[-300:])
         rc, again, err = cl("standby", "identity", "sign-rotation", unsigned)
@@ -136,7 +136,7 @@ def main():
 
         # The owner of a's node ends the old key now, before its window is over; alice goes on with the new one.
         p = subprocess.run([a.bin, "revoke", os.path.join(net.dir("a"), "node", "config.json"), "alice"], capture_output=True, text=True)
-        check("islandmail-node revoke ends the old key and names the one she goes on with", p.returncode == 0
+        check("currents-node revoke ends the old key and names the one she goes on with", p.returncode == 0
               and "revoked alice " + old_id in p.stdout and "alice goes on with " + i["id"] in p.stdout, p.stdout + p.stderr)
         rc, out, err = cl("a", "send", "--to", "bob", "after the revocation")
         check("alice still writes", rc == 0, err[-200:])
@@ -155,7 +155,7 @@ def main():
         check("identity show prints the log", rc == 0 and "sn 2" in out and "live" in out, out + err)
 
         # Post-quantum: a rotation to a hybrid key (Ed25519 + ML-DSA-65). Tokens, certify proofs and mail then carry
-        # both halves (the client signs through islandmail-node), and every node verifies both.
+        # both halves (the client signs through currents-node), and every node verifies both.
         next3h = os.path.join(offhost, "alice-next-3h.json")
         rc, out, err = cl("a", "identity", "rotate", "--hybrid", "--rotation-key", next3, "--next-out", next3h, "--wait", "60")
         check("alice rotates to a hybrid key", rc == 0 and "rotated to" in out and ident().get("suite") == "hyb65", out + err)

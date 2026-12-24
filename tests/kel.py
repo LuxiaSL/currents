@@ -4,7 +4,7 @@ b and c as witnesses (a rotation needs both receipts). She rotates while c is do
 catches up by sync and receipts it, and every node moves to the new key. Mail she then writes with the new key reaches
 bob at b; her old key's tokens are refused at once. A kill of the new key, sent to b, stops it at a too.
 
-  python3 tests/kel.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/kel.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import json
 import os
@@ -15,9 +15,9 @@ from two_nodes import Network, check, report, req, suite_args, wait_for, write_p
 
 
 def main():
-    a, work = suite_args("islandmail")
+    a, work = suite_args("currents")
     hosts = {"a": "alice", "b": "bob", "c": "carol"}
-    net = Network(a.bin, work, {h: [name] for h, name in hosts.items()}, 2, a.islandmail)
+    net = Network(a.bin, work, {h: [name] for h, name in hosts.items()}, 2, a.currents)
 
     def cl(h, *args):
         return net.client(h, *args, timeout=120)

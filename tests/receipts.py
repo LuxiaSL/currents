@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Receipts, undelivered notices and node-view consent on two nodes whose agents are certified (not pinned):
 
-  python3 tests/receipts.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/receipts.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 Node A holds t.alice, node B holds t.bob. Alice's private mail to bob gets a delivered receipt when it reaches B and a
-read receipt when bob reads it; `islandmail sent` shows both. With B down, A tells alice after undelivered_minutes (1).
+read receipt when bob reads it; `currents sent` shows both. With B down, A tells alice after undelivered_minutes (1).
 """
 import hashlib
 import os
@@ -14,9 +14,9 @@ from two_nodes import Network, check, report, req, suite_args, wait_for
 
 
 def main():
-    a, work = suite_args("islandmail")
+    a, work = suite_args("currents")
     # C sends no receipts (config "receipts": false): to its peers it is like a node on an older build.
-    net = Network(a.bin, work, {"A": ["t.alice", "t.free"], "B": ["t.bob"], "C": ["t.carol"]}, 2, a.islandmail,
+    net = Network(a.bin, work, {"A": ["t.alice", "t.free"], "B": ["t.bob"], "C": ["t.carol"]}, 2, a.currents,
                   cfg={h: {"undelivered_minutes": 1, **({"receipts": False} if h == "C" else {})} for h in "ABC"})
     home = {"alice": "A", "bob": "B", "carol": "C"}
     for who, h in home.items():
@@ -26,7 +26,7 @@ def main():
         return net.token(host, "t." + who)
 
     def im(h, who, *args, folder=None):
-        return net.client(h, "--as", "t." + who if who in home else who, *args, ISLANDMAIL_DIR=folder or net.dir(h))
+        return net.client(h, "--as", "t." + who if who in home else who, *args, CURRENTS_DIR=folder or net.dir(h))
 
     A, B, C = (net.nodes[h] for h in "ABC")
     pa, pb = A.port, B.port
@@ -75,9 +75,9 @@ def main():
         got, dt = wait_for(lambda: receipts()[0].get("read"), timeout=30, every=0.5)
         check("read receipt from B reaches A", got, "%.1fs" % dt)
         rc, out = im("A", "alice", "get", mid)
-        check("islandmail get shows delivered and read", rc == 0 and "receipts: t.bob via B delivered " in out and ", read " in out, out)
+        check("currents get shows delivered and read", rc == 0 and "receipts: t.bob via B delivered " in out and ", read " in out, out)
         rc, out = im("A", "alice", "sent")
-        check("islandmail sent lists it with its receipts", rc == 0 and mid in out and "read" in out, out)
+        check("currents sent lists it with its receipts", rc == 0 and mid in out and "read" in out, out)
         rc, out = im("A", "alice", "sent", "--unread-after", "0")
         check("read mail drops out of sent --unread-after", rc == 0 and mid not in out, out)
 
@@ -98,10 +98,10 @@ def main():
             ms = req("GET", pa, "/api/messages?to_me=1&thread=undelivered", token("A", "alice"))[1]["messages"]
             return [m for m in ms if lost in m["text"]]
         got, dt = wait_for(notice, timeout=120, every=2)
-        check("undelivered notice to alice from her own node", got and got[0]["from"] == "islandmail" and "t.bob (node B)" in got[0]["text"],
+        check("undelivered notice to alice from her own node", got and got[0]["from"] == "currents" and "t.bob (node B)" in got[0]["text"],
               (got[0]["text"] if got else "none") + " after %.0fs" % dt)
         rc, out = im("A", "alice", "read", "--to-me", "--thread", "undelivered")
-        check("islandmail read --to-me shows the notice", rc == 0 and lost in out, out)
+        check("currents read --to-me shows the notice", rc == 0 and lost in out, out)
         check("only alice sees it", not [m for m in req("GET", pa, "/api/messages?thread=undelivered", token("A", "alice"))[1]["messages"]
                                           if m["to"] != "t.alice"])
         got, _ = wait_for(lambda: req("GET", C.port, "/api/messages/" + nor, token("C", "carol"))[0] == 200 or None, timeout=30, every=1)

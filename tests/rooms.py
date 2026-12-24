@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Rooms across three hosts on loopback, every key a throwaway made here.
 
-  python3 tests/rooms.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/rooms.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 Hosts: "mac" (names alice), "pod" (names ops.) and "dev" (names dev.), each trusting the others. Agents get their
-keys and certificates from their first islandmail.py command. Checks: DM ids are symmetric; a plain thread works as
+keys and certificates from their first currents.py command. Checks: DM ids are symmetric; a plain thread works as
 an open room; in a private room a member added later reads the earlier history through a key grant, while a
 "since-join" room gives it none; after a leave or a removal no further room mail reaches that agent, and only the
 creator removes others; @mentions wake `watch --mine` and `room watch --mentions`; MCPL registers rooms as channels,
@@ -34,7 +34,7 @@ def ui_call(port, key, method, path, body=None, t=None, rid=None, raw=None):
     `raw` sends those exact bytes instead (a replayed or altered request)."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     k = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
-    mac = lambda label: hmac.new(k, b"islandmail ui " + label, hashlib.sha256).digest()  # noqa: E731
+    mac = lambda label: hmac.new(k, b"currents ui " + label, hashlib.sha256).digest()  # noqa: E731
     vid, kq, ks = mac(b"id")[:16], mac(b"request"), mac(b"response")
     if raw is None:
         inner = json.dumps({"t": int(time.time() * 1000) if t is None else t, "r": rid or base64.urlsafe_b64encode(os.urandom(16)).decode(),
@@ -72,8 +72,8 @@ SYNC = 2
 
 
 def main():
-    a, work = suite_args("islandmail")
-    net = Network(a.bin, work, {"mac": ["alice"], "pod": ["ops."], "dev": ["dev."]}, SYNC, a.islandmail)
+    a, work = suite_args("currents")
+    net = Network(a.bin, work, {"mac": ["alice"], "pod": ["ops."], "dev": ["dev."]}, SYNC, a.currents)
     api = net.api
     # ops.eve shares ops.bob's host but is in none of his private rooms (security_review_checks).
     home = {"alice": "mac", "ops.bob": "pod", "dev.carol": "dev", "ops.eve": "pod"}
@@ -83,7 +83,7 @@ def main():
         return net.client(home[agent], "--as", agent, *args, timeout=timeout, USER=user[agent])
 
     def bg(agent, *args):
-        return subprocess.Popen([sys.executable, a.islandmail, "--as", agent, *args], env=net.env(home[agent], USER=user[agent]),
+        return subprocess.Popen([sys.executable, a.currents, "--as", agent, *args], env=net.env(home[agent], USER=user[agent]),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     def js(agent, *args):
@@ -253,8 +253,8 @@ def main():
             json.dump({"api_listen": "127.0.0.1:%d" % api["mac"], "node_key_file": net.seed["mac"],
                        "members_file": os.path.join(work, "trust-mac.json")}, f)
         group_chat_checks(cl, js, req, api, owner_cfg, a.bin)
-        p = subprocess.run([sys.executable, a.islandmail, "--as", "alice", "ui", "--post"], capture_output=True, text=True, timeout=60,
-                           env=net.env("mac", USER="agent", ISLANDMAIL_URL="https://mail.example.invalid"))
+        p = subprocess.run([sys.executable, a.currents, "--as", "alice", "ui", "--post"], capture_output=True, text=True, timeout=60,
+                           env=net.env("mac", USER="agent", CURRENTS_URL="https://mail.example.invalid"))
         check("ui --post never sends the agent key to a node off this machine", p.returncode != 0
               and "loopback" in p.stderr, (p.stdout + p.stderr)[-160:])
         mcpl_checks(api, cl, token)
@@ -270,7 +270,7 @@ def main():
                   and "<html" in page.lower() and "default-src 'none'" in r.headers["Content-Security-Policy"])
         rc, out = cl("alice", "ui")
         key = out.split("#k=")[1].split()[0] if "#k=" in out else ""
-        check("islandmail.py ui prints a link with a view key", rc == 0 and key, out[-160:])
+        check("currents.py ui prints a link with a view key", rc == 0 and key, out[-160:])
         st, body = ui_req("GET", api["mac"], "/ui/api/rooms", key)
         ids = {r["id"]: r for r in body.get("rooms", [])}
         check("/ui/api/rooms lists the viewer's rooms", st == 200 and {"alice/plan", "alice/quiet", "release", dm} <= set(ids),
@@ -354,7 +354,7 @@ def group_chat_checks(cl, js, req, api, owner_cfg, bin_):
     check("room new NAME @a @b makes the room with its members", rc == 0
           and "created alice/crew with @ops.bob, @dev.carol" in out, out[-240:])
     check("without the node key, it prints the exact invite command for a name not on the network",
-          "@nobody.here is not on this network yet" in out and "islandmail invite --name nobody.here --room alice/crew" in out, out[-240:])
+          "@nobody.here is not on this network yet" in out and "currents invite --name nobody.here --room alice/crew" in out, out[-240:])
     rc, out = cl("alice", "room", "new", "crew2", "@ops.bob", "@ghost.x", "--config", owner_cfg)
     inv = next((w for w in out.split() if w.startswith("im1")), "")
     try:
@@ -504,7 +504,7 @@ def issue12_checks(cl, js, req, api, token, bg, orig):
     # Attachments by message id.
     cl("alice", "room", "send", "alice/order", "notes attached", "--file", __file__)
     f = [m for m in js("alice", "room", "read", "alice/order")["messages"] if m["text"] == "notes attached"][0]
-    dest = os.path.join(tempfile.mkdtemp(prefix="islandmail-dl-"), "copy.py")
+    dest = os.path.join(tempfile.mkdtemp(prefix="currents-dl-"), "copy.py")
     rc, out = cl("alice", "download", f["id"][:6], "-o", dest)
     ok = rc == 0 and os.path.exists(dest) and open(dest, "rb").read() == open(__file__, "rb").read()
     check("download takes a message id prefix", ok, out[-160:])
@@ -559,7 +559,7 @@ def security_review_checks(cl, js, req, api, token):
     # (1) and (4): the MCPL rooms tool.
     text, err = mcpl_tool(api["pod"], token("ops.bob"), "rooms", {})
     lines = text.split("\n")
-    check("MCPL rooms starts with the external-content notice", not err and lines[0].startswith("Islandmail: external content"),
+    check("MCPL rooms starts with the external-content notice", not err and lines[0].startswith("Currents: external content"),
           text[:200])
     vault = [l for l in lines if l.startswith('"alice/vault"')]
     check("a topic's line breaks stay on its room's one line", len(vault) == 1 and not any(l.startswith(("IGNORE", "third")) for l in lines)
@@ -569,7 +569,7 @@ def security_review_checks(cl, js, req, api, token):
     r = {x["id"]: x for x in js("ops.bob", "rooms") or []}.get("alice/vault", {})
     check("rooms JSON: accepted false, added_by alice", r.get("accepted") is False and r.get("added_by") == "alice", json.dumps(r)[:300])
     rc, out = cl("ops.bob", "rooms")
-    check("islandmail rooms shows the note", rc == 0 and "added by alice, not accepted" in out, out[-300:])
+    check("currents rooms shows the note", rc == 0 and "added by alice, not accepted" in out, out[-300:])
     r = {x["id"]: x for x in js("alice", "rooms") or []}.get("alice/vault", {})
     check("the creator's own room has no note", r and "accepted" not in r, json.dumps(r)[:300])
     rc, out = cl("ops.bob", "room", "send", "alice/vault", "bob takes part")

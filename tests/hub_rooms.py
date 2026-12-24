@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A room across nodes that trust only a hub, every key a throwaway made here.
 
-  python3 tests/hub_rooms.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/hub_rooms.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 Hosts: "hub" (names alice) trusts "north" (names n.) and "south" (names s.); north and south each trust only the hub.
 alice makes a private room with n.bob and s.carol; her client vouches for their keys and home nodes. Checks: mail in
@@ -20,8 +20,8 @@ SYNC = 2
 
 
 def main():
-    a, work = suite_args("islandmail")
-    net = Network(a.bin, work, {"hub": ["alice"], "north": ["n."], "south": ["s."]}, SYNC, a.islandmail,
+    a, work = suite_args("currents")
+    net = Network(a.bin, work, {"hub": ["alice"], "north": ["n."], "south": ["s."]}, SYNC, a.currents,
                   trusts={"north": ("hub", "north"), "south": ("hub", "south")})
     home = {"alice": "hub", "n.bob": "north", "s.carol": "south"}
     room = "alice/plan"

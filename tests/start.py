@@ -4,7 +4,7 @@ letter each way. A first start that fails can be repeated. Then what `start` ref
 computer that already has a node (running or not, its config in the usual folder or not) or a key of that name, and
 names, relays and addresses no node would take. Loopback only: no relay is contacted.
 
-  python3 tests/start.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/start.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import argparse
 import json
@@ -17,16 +17,16 @@ from two_nodes import check, client_env, client_module, free_port, report, run, 
 
 
 def main():
-    a, work = suite_args("islandmail")
+    a, work = suite_args("currents")
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("a", "b", "beside b", "c", "d")}
 
     def path(host, *names):
         return os.path.join(work, host, "client", *names)
 
     def cl(host, *args):
-        # The node's folder is the default one inside ISLANDMAIL_DIR, as for a newcomer who names no --config.
+        # The node's folder is the default one inside CURRENTS_DIR, as for a newcomer who names no --config.
         env = client_env(path(host), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"))
-        return run_client(a.islandmail, env, *args, timeout=150)
+        return run_client(a.currents, env, *args, timeout=150)
 
     def fresh(host):  # the options that keep two hosts apart on one machine
         api, udp = ports[host]
@@ -53,8 +53,8 @@ def main():
 
     try:
         rc, out = cl("a", "invite", "--name", "bob")
-        check("invite on a computer with no node names both ways to get one", rc == 1 and "islandmail join im1" in out
-              and "islandmail start NAME" in out, out)
+        check("invite on a computer with no node names both ways to get one", rc == 1 and "currents join im1" in out
+              and "currents start NAME" in out, out)
 
         for name in ("all", "Room", "-x", "eng.", "a b"):
             rc, out = cl("a", "start", name, "--no-relay", *fresh("a"))
@@ -78,7 +78,7 @@ def main():
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         said = out.splitlines()  # its stdout, then its stderr
         check("start makes the first node, says how to invite and ends as join.sh does", rc == 0 and len(said) > 1
-              and "islandmail invite --name bob " in said[0] and said[1] == "done: you are alice", out)
+              and "currents invite --name bob " in said[0] and said[1] == "done: you are alice", out)
         check("--no-relay: no relay in the config or the trust file", load("a", "node", "config.json")["relay"] == []
               and load("a", "node", "members.json")["relays"] == [])
 
@@ -101,13 +101,13 @@ def main():
         for name in ("alice", "carol"):
             rc, out = cl("a", "start", name, "--no-relay", *fresh("a"))
             check("start %s where a node runs: refused, and says how to invite" % name,
-                  rc == 1 and "already has a node" in out and "It is running" in out and "islandmail invite" in out, out)
+                  rc == 1 and "already has a node" in out and "It is running" in out and "currents invite" in out, out)
         stop("a")
-        says = "It may be restarting; if it stays away, start it with: islandmail-node run " + path("a", "node", "config.json")
+        says = "It may be restarting; if it stays away, start it with: currents-node run " + path("a", "node", "config.json")
         check("any command says how to start a node that is not running", wait_for(lambda: says in cl("a", "who")[1])[0])
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
-              and "islandmail-node run " + path("a", "node", "config.json") in out, out)
+              and "currents-node run " + path("a", "node", "config.json") in out, out)
         check("and nothing on that computer has changed", state() == before)
 
         stop("b")
@@ -121,15 +121,15 @@ def main():
                   and not os.path.exists(path("b", "node")) and not os.path.exists(path("b", "identities", "zoe.json")), out)
         rc, out = cl("b", "who")
         check("any command there says to wait, and names neither start nor join", rc == 1 and "it may be restarting" in out
-              and "islandmail start" not in out and "islandmail join" not in out, out)
+              and "currents start" not in out and "currents join" not in out, out)
 
-        def hint(host):  # what an agent without ISLANDMAIL_URL reads; asked directly, the usual address may be in use here
+        def hint(host):  # what an agent without CURRENTS_URL reads; asked directly, the usual address may be in use here
             im, at = client_module(), "127.0.0.1:%d" % ports["b"][0]
             im.DIR, im.MAIL = path(host), "http://" + at
             return im.not_running(at)
-        os.environ.pop("ISLANDMAIL_URL", None)
+        os.environ.pop("CURRENTS_URL", None)
         check("join and start are named only where no node was ever seen", "it may be restarting" in hint("b")
-              and "islandmail start" not in hint("b") and "islandmail start NAME" in hint("nobody"), hint("b") + hint("nobody"))
+              and "currents start" not in hint("b") and "currents start NAME" in hint("nobody"), hint("b") + hint("nobody"))
         rc, out = cl("b", "nodekey", "--bin", a.bin)
         theirs = run(a.bin, "pubkey", path("b", "old-node", "node.seed"))
         check("nodekey there prints the key of that node and makes none", rc == 0 and out == theirs
@@ -161,7 +161,7 @@ def main():
             raise im.Fail("stop here")
         im.first_run, im.DIR = instead, path("d")
         for extra in ([], ["--relay", "https://relay.example.org"]):
-            sys.argv = ["islandmail", "start", "dora", "--bin", a.bin, "--api", "127.0.0.1:%d" % ports["d"][0], *extra]
+            sys.argv = ["currents", "start", "dora", "--bin", a.bin, "--api", "127.0.0.1:%d" % ports["d"][0], *extra]
             try:
                 im.main()
             except SystemExit:

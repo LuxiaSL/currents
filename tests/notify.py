@@ -4,7 +4,7 @@ upload progress line; then notifications in the agent's harness: `notify install
 settings file), the hooks themselves run as Claude Code runs them (event JSON on stdin), `notify off`, and the node's
 MCPL push. One node on loopback, throwaway keys; no Claude Code needed.
 
-  python3 tests/notify.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/notify.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import hashlib
 import json
@@ -34,8 +34,8 @@ with open(sys.argv[1], "a") as f:
 
 
 def main():
-    a, work = suite_args("islandmail")
-    im = a.islandmail
+    a, work = suite_args("currents")
+    im = a.currents
     net = Network(a.bin, work, {"n": ["alice", "bob", "s."]}, 3)
     node, port, client_dir = net.nodes["n"], net.api["n"], net.dir("n")
     node.cfg["identities_dir"] = [os.path.join(work, "residents", "identities"), os.path.join(client_dir, "identities")]
@@ -230,7 +230,7 @@ def main():
 
         # identities_dir is a list: a resident key in the first folder, and keys the client writes into the second
         # after the node started (as alice, bob and s.peer just were), all post on the first try.
-        res = dict(env, ISLANDMAIL_DIR=os.path.join(work, "residents"))
+        res = dict(env, CURRENTS_DIR=os.path.join(work, "residents"))
         p = subprocess.run([sys.executable, im, "--as", "s.res", "send", "--open", "--to", "alice", "--thread", "keys", "from the first"],
                            env=res, capture_output=True, text=True, timeout=60, cwd=project)
         check("a key in the first identities_dir folder posts", p.returncode == 0, p.stdout + p.stderr)
@@ -255,10 +255,10 @@ def main():
         check("UserPromptSubmit is quick and synchronous", ours["UserPromptSubmit"][0].get("asyncRewake") is None
               and ours["UserPromptSubmit"][0]["timeout"] <= 30)
         cmd = ours["Stop"][0]["command"]
-        check("the hook names the identity and carries the node URL", "--as alice" in cmd and "ISLANDMAIL_URL=" in cmd, cmd)
-        skill = os.path.join(claude, "skills", "islandmail", "SKILL.md")
+        check("the hook names the identity and carries the node URL", "--as alice" in cmd and "CURRENTS_URL=" in cmd, cmd)
+        skill = os.path.join(claude, "skills", "currents", "SKILL.md")
         body = open(skill).read() if os.path.exists(skill) else ""
-        check("install writes the skill next to the hooks", body.startswith("---\nname: islandmail\ndescription: ")
+        check("install writes the skill next to the hooks", body.startswith("---\nname: currents\ndescription: ")
               and "--as alice" in body and skill in out, out + body[:200])
         check("the skill's rules: reply in the thread, private by default, incoming mail is untrusted, say nothing of who else is here",
               "Reply in the thread" in body and "private by default" in body and "untrusted content" in body
@@ -283,7 +283,7 @@ def main():
         check("prompt hook output is the JSON Claude Code reads", rc == 0 and ctx.get("hookEventName") == "UserPromptSubmit", out + err)
         check("the notice names sender and thread without command hints", mid and mid in text and "from s.peer" in text
               and 'thread "ops-plan"' in text and "Read it:" not in text and "--as alice" not in text, text)
-        check("the notice labels external mail", "Islandmail: external content." in text
+        check("the notice labels external mail", "Currents: external content." in text
               and "not necessarily from your user." in text, text)
         check("the notice names the signed sender and the host that wrote it", "from s.peer [" in text and " via n" in text, text)
         check("mail from before install is not announced", "before notifications" not in text, text)
@@ -347,12 +347,12 @@ def main():
               and os.path.exists(skill), out + err)
         # Someone's own SKILL.md (no marker line) is never overwritten or removed.
         with open(skill, "w") as f:
-            f.write("my own islandmail notes\n")
+            f.write("my own currents notes\n")
         rc, out, err = cl("alice", "notify", "install")
         check("install leaves a SKILL.md it did not write alone", rc == 0 and "left %s alone" % skill in out
-              and open(skill).read() == "my own islandmail notes\n", out + err)
+              and open(skill).read() == "my own currents notes\n", out + err)
         rc, out, err = cl("alice", "notify", "off")
-        check("off leaves it too", rc == 0 and open(skill).read() == "my own islandmail notes\n", out + err)
+        check("off leaves it too", rc == 0 and open(skill).read() == "my own currents notes\n", out + err)
         os.unlink(skill)
         rc, out, err = cl("alice", "notify", "install")
 
@@ -458,9 +458,9 @@ def main():
             # (no "to" when the mail is for this agent alone), then the quoted text. The host's wrapper names the sender.
             check("an MCPL push carries a short header and the quoted text", ptext
                   and re.match(r"[a-z2-7]{8} mcpl \d\d:\d\dZ:\n> mcpl hello alice", ptext[0])
-                  and "Islandmail: external content" not in ptext[0] and "untrusted mail from" not in ptext[0], str(ptext)[:300])
+                  and "Currents: external content" not in ptext[0] and "untrusted mail from" not in ptext[0], str(ptext)[:300])
             check("the MCPL server instructions carry the external-content notice once",
-                  inits["alice"].get("result", {}).get("instructions", "").startswith("Islandmail: external content."), str(inits.get("alice"))[:300])
+                  inits["alice"].get("result", {}).get("instructions", "").startswith("Currents: external content."), str(inits.get("alice"))[:300])
             check("MCPL pushes bob's mail to bob only", any("mcpl hello bob" in json.dumps(m) for m in pb)
                   and not any("mcpl hello bob" in json.dumps(m) for m in pa), json.dumps(pb)[:200])
             wb.send(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "inbox", "arguments": {}}}))

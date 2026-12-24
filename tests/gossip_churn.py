@@ -4,7 +4,7 @@ a settle period no node may log a "gossip neighbor down" for 60 s, and every nod
 With iroh-gossip's default active view of 5 slots, each periodic join from a node outside a full view evicted a
 random neighbour, which rejoined and evicted another: hundreds of up/down pairs a minute that never stopped.
 
-  python3 tests/gossip_churn.py --bin target/release/islandmail-node [--workdir DIR] [--nodes 8] [--watch 60]
+  python3 tests/gossip_churn.py --bin target/release/currents-node [--workdir DIR] [--nodes 8] [--watch 60]
 """
 import os
 import re
@@ -14,7 +14,7 @@ from two_nodes import Network, check, report, suite_args
 
 EVENT = re.compile(r"gossip neighbor (up|down) (\S+)")
 # Neighbours coming and going are routine, so the node logs them at debug: turn that on for this test's nodes.
-os.environ.setdefault("ISLANDMAIL_NODE_LOG", "islandmail_node=info,islandmail_node::net=debug,iroh=warn,iroh_gossip=warn")
+os.environ.setdefault("CURRENTS_NODE_LOG", "currents_node=info,currents_node::net=debug,iroh=warn,iroh_gossip=warn")
 
 
 def events(path):

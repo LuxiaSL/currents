@@ -2,8 +2,8 @@
 //! of a valid v2 envelope (most mutations of base64 JSON would never reach decapsulation), through every check a
 //! receiving node runs, trial decapsulation of every slot with identity and epoch keys, and opening.
 #![no_main]
-use islandmail_core::{b64u, b64u_decode, Envelope};
-use islandmail_fuzz as world;
+use currents_core::{b64u, b64u_decode, Envelope};
+use currents_fuzz as world;
 use libfuzzer_sys::fuzz_target;
 
 const NOW: i64 = 1_800_000_000_000;
@@ -50,7 +50,7 @@ fuzz_target!(|data: &[u8]| {
     let agents = l.agents(&[], &|_| None, env.ts_ms());
     // The writing node's signature is the first gate: re-sign as node B so every later check runs too.
     let mut e = env;
-    e.node = islandmail_core::keys::fmt_key(&world::node_b().public());
+    e.node = currents_core::keys::fmt_key(&world::node_b().public());
     if e.v >= 2 {
         e.id = e.id_v2();
     }

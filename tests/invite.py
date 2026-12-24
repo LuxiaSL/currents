@@ -8,7 +8,7 @@ inviter falls back to the reply line and `accept`. A flood of bad join attempts 
 invite bound to one node key for two names: refused anywhere else, the bound host joins as both, and the inviting
 node (holding alice's key, as for an agent on MCPL) adds them to the room itself.
 
-  python3 tests/invite.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
+  python3 tests/invite.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import json
 import os
@@ -66,8 +66,8 @@ def forge(invite, seed, name=None, nonce=None):
 
 
 def main():
-    a, work = suite_args("islandmail")
-    im = a.islandmail
+    a, work = suite_args("currents")
+    im = a.currents
 
     # Host A: a node set up the usual way (key, trust file, config), names "alice".
     adir = os.path.join(work, "a")
@@ -93,7 +93,7 @@ def main():
     def env_of(host):
         api = a_api if host == "a" else fresh[host][2]
         # RUST_BACKTRACE as many agent sandboxes set it: refusals must still say why (issue #22).
-        env = dict(os.environ, ISLANDMAIL_DIR=os.path.join(work, host, "client"), ISLANDMAIL_URL="http://127.0.0.1:%d" % api,
+        env = dict(os.environ, CURRENTS_DIR=os.path.join(work, host, "client"), CURRENTS_URL="http://127.0.0.1:%d" % api,
                    RUST_BACKTRACE="1", CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"))
         env.pop("CLAUDECODE", None)
         return env
@@ -218,7 +218,7 @@ def main():
         opener.stdin.write(b"built on alice's host\n")
         opener.stdin.close()
         got, t = wait_for(lambda: [m for m in js("b", "read", "--to-me") or []
-                                   if "islandmail live join alice/build" in m.get("text", "")], timeout=45)
+                                   if "currents live join alice/build" in m.get("text", "")], timeout=45)
         check("bob hears by mail that alice opened a live connection to him", bool(got), "%.1fs" % t)
         rc, out, err = cl("b", "live", "join", "alice/build")
         check("bob joins it from the invited host, and alice's line arrives", rc == 0 and out == "built on alice's host",

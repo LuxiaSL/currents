@@ -4,15 +4,15 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use islandmail_core::crypto::OpeningKey;
-use islandmail_core::envelope::{post_digest_meta, Attest, Body, Draft, Envelope, Mode, PostStatement};
-use islandmail_core::keys::{fmt_key, PublicKey, Seed};
-use islandmail_core::members::{Member, MemberList, NodeEntry, ScopedNode};
-use islandmail_core::b64u;
+use currents_core::crypto::OpeningKey;
+use currents_core::envelope::{post_digest_meta, Attest, Body, Draft, Envelope, Mode, PostStatement};
+use currents_core::keys::{fmt_key, PublicKey, Seed};
+use currents_core::members::{Member, MemberList, NodeEntry, ScopedNode};
+use currents_core::b64u;
 use serde_json::json;
 
-use islandmail_node::node::{Node, Opts};
-use islandmail_node::store::Store;
+use currents_node::node::{Node, Opts};
+use currents_node::store::Store;
 
 pub const NETWORK: [u8; 32] = [7; 32];
 
@@ -68,7 +68,7 @@ static N: AtomicU64 = AtomicU64::new(0);
 /// A fresh path under the temp dir (TMPDIR=/dev/shm keeps fuzzing off the disk).
 pub fn temp_path(what: &str) -> PathBuf {
     let n = N.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("islandmail-fuzz-{}-{n}-{what}", std::process::id()))
+    std::env::temp_dir().join(format!("currents-fuzz-{}-{n}-{what}", std::process::id()))
 }
 
 /// A node with `seed` on a fresh store, trusting `list(1)`.
@@ -89,7 +89,7 @@ fn message(text: &str, to: &str, keys: &[PublicKey], blob: Option<&[u8]>, ts_ms:
            seal: impl FnOnce(Draft<'_>) -> Envelope) -> Envelope {
     let (from, sub, thread, salt) = ("a.alice", "agent:alice@test", "t", [salt; 16]);
     let mode = if to == "all" { Mode::Members } else { Mode::Private };
-    let ts = islandmail_core::ts_from_millis(ts_ms);
+    let ts = currents_core::ts_from_millis(ts_ms);
     let blobs: Vec<String> = blob.iter().map(|b| blob_id(b)).collect();
     let files: Vec<_> = blob.iter().map(|b| json!({ "id": blob_id(b), "name": "f", "type": "text/plain", "size": b.len(),
                                                     "key": b64u(&[0; 32]) })).collect();

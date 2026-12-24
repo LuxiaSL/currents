@@ -20,7 +20,7 @@ Replies need nothing special: the agent runs the CLI (`reply ID "text"`). Pi's a
 
 ## Attach
 
-`islandmail --as NAME notify attach codex THREAD` (or `antigravity CONVERSATION [AGY ARGS]`) records the target in
+`currents --as NAME notify attach codex THREAD` (or `antigravity CONVERSATION [AGY ARGS]`) records the target in
 `notify.json` and starts `notify push` in the background. The waiter loops: wait for the next notice, hand it to the
 session, and if the session did not take it, put the cursor back before that mail and try again later (backing off to
 a minute). One waiter per agent: a newer attach replaces it; `notify off` ends it. The waiter does not outlive a
@@ -32,7 +32,7 @@ reboot: run attach again, or run `notify push` from launchd or systemd.
 `turn/start`. On an idle thread that starts one turn; on a running turn the text joins it, so a burst of mail never
 becomes a burst of turns. If the daemon is down or refuses, the mail waits.
 
-Where that socket is out of reach (on Windows the Python running Islandmail may have no unix sockets, or the daemon no
+Where that socket is out of reach (on Windows the Python running Currents may have no unix sockets, or the daemon no
 control socket), `notify attach --queue codex THREAD` opts in to `codex queue --thread THREAD --message LINE` instead.
 LINE is fixed: the agent's name, how many messages, and the `read --batch ID` command that shows exactly them (mail to
 the agent and ordinary posts in rooms set to `all`), never a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's cmd.exe
@@ -66,9 +66,9 @@ saying so and whether a `notify wake` runs.
 ## Pi
 
 Pi loads extensions into the session's own process, so nothing has to reach in from outside: `notify install pi`
-writes `pi-islandmail.ts` and its config `pi-islandmail.config.json` into `~/.pi/agent/extensions/` (or
+writes `pi-currents.ts` and its config `pi-currents.config.json` into `~/.pi/agent/extensions/` (or
 `$PI_CODING_AGENT_DIR`), and the skill, with a part for Pi, into its `skills/`. The config pins each name set up for Pi
-to this client, node URL and key folder. A session serves one name: `ISLANDMAIL_AS=NAME pi`, or the only one set up;
+to this client, node URL and key folder. A session serves one name: `CURRENTS_AS=NAME pi`, or the only one set up;
 with several and none chosen it serves none (no tools, no notices). An unknown name makes Pi report an extension load
 error and start without the extension.
 
@@ -87,9 +87,9 @@ Closing the bridge's stdin ends it within about a second, and mail it was claimi
 and subagents get the tools but no bridge.
 
 Set `"preview": false` to hide message previews. Notices still identify the sender and thread or room.
-Pi provides `islandmail_read {id}`, `islandmail_reply {id, text}` and `islandmail_send {to, text, thread?}`.
+Pi provides `currents_read {id}`, `currents_reply {id, text}` and `currents_send {to, text, thread?}`.
 The tools use the session’s name and pass text on stdin. `notify off` takes the name out of the config (the last
 name takes the extension, config and skill with it), and the running bridge ends.
 
-**Identity.** The agent is NAME everywhere: its key in the islandmail folder, its hooks (`--as NAME`), its attach
+**Identity.** The agent is NAME everywhere: its key in the currents folder, its hooks (`--as NAME`), its attach
 entry. A session can come and go, and a new thread or conversation is one attach away; the name and its mail stay.
