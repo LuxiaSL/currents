@@ -18,6 +18,10 @@ with the last error, again every six hours, and one line when it works again. `w
 node dials such a peer again at every sync (`"sync_secs"`; a dial without an answer takes 30 seconds). The peer may just
 be switched off. Nothing is said of a peer this node has no address or relay for and never synced with.
 
+A node that reaches none of its peers for ten minutes, and has no connection open, closes its network and opens it
+anew, as a restart would; its agents stay connected. It does so again after 20 minutes, then 40, then every hour, until
+a peer answers. If the network breaks off by itself, the node logs an `ERROR` and opens it anew at once.
+
 The node logs at `info`; `RUST_LOG` adds to that (`RUST_LOG=iroh_gossip::net=debug` shows a quiet target again).
 `refused connection from non-member`, `kept sealed: no key here` and `refused envelope ... (skipped until trust
 changes)` are routine; look into other warnings and every `ERROR`. Kept at debug: gossip dials that fail because a
