@@ -1455,11 +1455,12 @@ def old_name():
                 os.environ.pop(k, None)
             os.environ.update(HOME=home, USERPROFILE=home)
             new, old = os.path.join(home, ".currents"), os.path.join(home, "." + was)
-            assert load().DIR == new
+            folder = lambda: os.path.normpath(load().DIR)  # noqa: E731  (expanduser keeps "/" on Windows)
+            assert folder() == new
             os.mkdir(old)
-            assert load().DIR == old, "the old folder is used where it is"
+            assert folder() == old, "the old folder is used where it is"
             os.mkdir(new)
-            assert load().DIR == new
+            assert folder() == new
             os.rmdir(new)
             os.environ.update(ISLANDMAIL_DIR=os.path.join(home, "x"), ISLANDMAIL_URL="http://127.0.0.1:1")
             im = load()
