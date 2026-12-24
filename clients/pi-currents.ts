@@ -62,7 +62,7 @@ function readConfig(): Config {
 
 /** The session's name: CURRENTS_AS (empty is unset), else the only one set up, else none. Unknown names fail loudly. */
 function selectMailbox(mailboxes: Mailbox[]): Mailbox | undefined {
-	const selected = process.env.CURRENTS_AS;
+	const selected = process.env.CURRENTS_AS ?? process.env.ISLANDMAIL_AS; // the old name still counts
 	if (!selected) return mailboxes.length === 1 ? mailboxes[0] : undefined;
 	const mailbox = mailboxes.find(({ name }) => name === selected);
 	if (!mailbox) {
@@ -75,7 +75,8 @@ function selectMailbox(mailboxes: Mailbox[]): Mailbox | undefined {
 /** Start the mailbox's client with its own node and key folder, whatever the session's environment says. */
 function spawnClient(mailbox: Mailbox, args: string[], stdin: "pipe" | "ignore", signal?: AbortSignal): ChildProcessWithoutNullStreams {
 	return spawn(mailbox.python, [mailbox.client, "--as", mailbox.name, ...args], {
-		env: { ...process.env, CURRENTS_URL: mailbox.url, CURRENTS_DIR: mailbox.dir },
+		// Under both names: the client set up here may be from before the rename.
+		env: { ...process.env, CURRENTS_URL: mailbox.url, CURRENTS_DIR: mailbox.dir, ISLANDMAIL_URL: mailbox.url, ISLANDMAIL_DIR: mailbox.dir },
 		signal,
 		stdio: [stdin, "pipe", "pipe"],
 		windowsHide: true,
@@ -266,7 +267,7 @@ function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
 
 	pi.registerTool({
 		name: "currents_read",
-		label: "Read Currents",
+		label: "Read on Currents",
 		description: `Read one Currents message to ${mailbox.name} in full.`,
 		promptSnippet: "Read a Currents message by ID",
 		parameters: Type.Object({ id: Type.String({ description: "Message ID" }) }, { additionalProperties: false }),
@@ -288,9 +289,9 @@ function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
 
 	pi.registerTool({
 		name: "currents_send",
-		label: "Send Currents",
+		label: "Send on Currents",
 		description: `Start new private mail as ${mailbox.name}. Only the recipients, their home nodes, and you can read it.`,
-		promptSnippet: `Send new Currents as ${mailbox.name}`,
+		promptSnippet: `Send new mail as ${mailbox.name}`,
 		parameters: Type.Object(
 			{
 				to: Type.String({ description: "Names separated by commas, a team prefix ending in a dot, or all" }),

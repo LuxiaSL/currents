@@ -87,24 +87,24 @@ const KEYS: [&str; 21] = ["data_dir", "api_listen", "iroh_port", "iroh_ip", "rel
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "live_pace_s", "receipts", "relay_days",
                           "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb"];
 
-/// Whether env var `name` is set to a true value (1, true, yes, on).
+/// Whether env var `CURRENTS_<name>` (or its old name) is set to a true value (1, true, yes, on).
 pub fn env_on(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    currents_core::env(name).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 impl Config {
     /// Config "envelope_v2_only", or CURRENTS_ENVELOPE_V2_ONLY.
     pub fn v2_only(&self) -> bool {
-        self.envelope_v2_only || env_on("CURRENTS_ENVELOPE_V2_ONLY")
+        self.envelope_v2_only || env_on("ENVELOPE_V2_ONLY")
     }
 
     pub fn network_bound(&self) -> Option<bool> {
-        if env_on("CURRENTS_NETWORK_BOUND") { Some(true) } else { self.network_bound }
+        if env_on("NETWORK_BOUND") { Some(true) } else { self.network_bound }
     }
 
     /// Config "pq_transport_only", or CURRENTS_PQ_TRANSPORT_ONLY.
     pub fn pq_only(&self) -> bool {
-        self.pq_transport_only || env_on("CURRENTS_PQ_TRANSPORT_ONLY")
+        self.pq_transport_only || env_on("PQ_TRANSPORT_ONLY")
     }
 }
 
@@ -186,12 +186,18 @@ impl Config {
     }
 }
 
+/// This user's folder: `.currents`, or the `.islandmail` an install under the old name made, which is used where it is.
+fn home_in(user: &Path) -> PathBuf {
+    let (new, old) = (user.join(".currents"), user.join(".islandmail"));
+    if !new.exists() && old.exists() { old } else { new }
+}
+
 /// The identities folder of a config that names none: v0.1.x's `join` wrote none, with the config at DIR/node/config.json
 /// and the keys in DIR/identities. Any other config is refused, and so is a folder other users can open.
 fn joined_identities(config: &Path) -> Result<PathBuf> {
     let config = std::path::absolute(config)?;
     let joined = config.ends_with("node/config.json");
-    let home = if joined { config.ancestors().nth(2).map(Path::to_path_buf) } else { std::env::home_dir().map(|h| h.join(".currents")) };
+    let home = if joined { config.ancestors().nth(2).map(Path::to_path_buf) } else { std::env::home_dir().map(|h| home_in(&h)) };
     let dir = home.unwrap_or_default().join("identities");
     let needs = format!("config {} needs \"identities_dir\", the folder (or list of folders) with this host's agent identity \
                          files: the node signs its agents' posts with them. Add this line after the first {{, with your folder \

@@ -2977,7 +2977,7 @@ impl Store {
     }
 
     /// A notice from this node to one of its agents: a local row (day "local") that is never offered to peers, shown
-    /// as mail from "currents" to `to` only (private, audience `to_key`).
+    /// as mail from `NOTICE_SENDER` to `to` only (private, audience `to_key`).
     /// Records `agent`'s audience items (id, line) and, in the same transaction, the notice that tells it what grew:
     /// `summary` on its first look (its baseline), else the lines of the items new since the last call. Items gone
     /// since are forgotten, so one that comes back is new again.
@@ -3511,7 +3511,7 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let store = Store::open(&dir.join("store"))?;
         let n = store.insert_notice("ed25519:node", "alice", "ed25519:alice", "undelivered", "your mail")?.unwrap();
-        assert_eq!((n.sender.as_str(), n.recipient.as_str(), n.readers.as_deref()), ("currents", "alice", Some(",alice,")));
+        assert_eq!((n.sender.as_str(), n.recipient.as_str(), n.readers.as_deref()), (currents_core::wire::NOTICE_SENDER, "alice", Some(",alice,")));
         assert!(store.day_hashes()?.is_empty() && store.envelopes(std::slice::from_ref(&n.env_id))?.is_empty()
                 && store.heads("undelivered")?.is_empty());
         // Not even to a peer that asks for the day "local" by name, though the notice names this node as its writer;

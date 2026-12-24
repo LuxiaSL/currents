@@ -40,8 +40,20 @@ import urllib.parse
 import urllib.request
 import uuid
 
-MAIL = os.environ.get("CURRENTS_URL", "http://127.0.0.1:8787").rstrip("/")
-DIR = os.path.expanduser(os.environ.get("CURRENTS_DIR", "~/.currents"))
+
+def env_var(name, default=None):
+    # CURRENTS_NAME, else ISLANDMAIL_NAME: what was set up under the old name goes on.
+    return os.environ.get("CURRENTS_" + name, os.environ.get("ISLANDMAIL_" + name, default))
+
+
+def home_folder():
+    # ~/.currents, or the ~/.islandmail an install under the old name made, which is used where it is.
+    new, old = os.path.expanduser("~/.currents"), os.path.expanduser("~/.islandmail")
+    return old if os.path.isdir(old) and not os.path.isdir(new) else new
+
+
+MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
+DIR = os.path.expanduser(env_var("DIR") or home_folder())
 UA = "currents.py/2"
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
@@ -533,7 +545,7 @@ def not_running(at):
         return ""
     if seen:
         return ". The node that was here isn't running; it may be restarting. If it stays away, start it the way it was started"
-    if own is None and "CURRENTS_URL" not in os.environ:
+    if own is None and env_var("URL") is None:
         return ". No node on this computer yet? With an invite: currents join im1...; without one: currents start NAME"
     return ""
 
@@ -1161,7 +1173,7 @@ def owner_step(action, config, arg, body, timeout=60, path=None):
 
 
 def node_exe(a):
-    exe = getattr(a, "bin", None) or shutil.which("currents-node")
+    exe = getattr(a, "bin", None) or shutil.which("currents-node") or shutil.which("islandmail-node")  # the old name
     if not exe:
         raise Fail("currents-node is not on PATH. The installer puts it there: https://github.com/SauersML/currents#install "
                    "(for one you built yourself: --bin PATH)")
@@ -1281,9 +1293,10 @@ def first_run(config, inv, a):
 def cmd_start(a):
     # The first node of a new network: a fresh host set up as join does it, only that nobody invited it.
     name = safe_name(a.name)
-    if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or name.lower() in ("all", NOTICE_SENDER, "room"):
+    if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or \
+            name.lower() in ("all", NOTICE_SENDER, "room", "current", "currents"):
         raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and not all, "
-                   "currents or room" % name)
+                   "current, currents, room or %s" % (name, NOTICE_SENDER))
     for url in a.relay or []:
         if not re.fullmatch(r"https?://[^/@\s]+/?", url):
             raise Fail("a relay is an address such as https://relay.example.org, not %r" % url)
@@ -2074,10 +2087,15 @@ NOTIFY_RECHECK = 15  # seconds between checks that a newer waiter has not taken 
 NOTIFY_EVENTS = ("SessionStart", "Stop", "UserPromptSubmit")
 ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
 ANTIGRAVITY_HOOK_PREFIX = "currents-"
+OLD_ANTIGRAVITY_HOOK_PREFIX = "islandmail-"
 HARNESSES = ("claude-code", "antigravity")  # the ones that run `notify hook`
 PI_EXTENSION_MARK = "// currents: written by currents.py notify install pi, and rewritten or removed by notify install/off."
 PI_EXTENSION_FILE = "pi-currents.ts"
 PI_CONFIG_FILE = "pi-currents.config.json"
+# What notify install wrote under the old name: it goes on working, and the next install or off replaces or removes it.
+OLD_PI_EXTENSION_MARK = "// islandmail: written by islandmail.py notify install pi, and rewritten or removed by notify install/off."
+OLD_PI_EXTENSION_FILE = "pi-islandmail.ts"
+OLD_PI_CONFIG_FILE = "pi-islandmail.config.json"
 
 # Per-room wake settings are the notify adapters' policy (Claude Code's and Antigravity's), set only by the agent itself
 # (notify.json "rooms"): a room's topic is untrusted, so its "[notify: ...]" hint is shown, never followed. A DM never
@@ -2202,7 +2220,7 @@ def notify_hook_command(name):
     parts = []
     if MAIL != "http://127.0.0.1:8787":
         parts.append("CURRENTS_URL=" + shlex.quote(MAIL))
-    if os.environ.get("CURRENTS_DIR"):
+    if env_var("DIR"):
         parts.append("CURRENTS_DIR=" + shlex.quote(DIR))
     exe = sys.executable.replace("\\", "/") if os.name == "nt" else sys.executable
     me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
@@ -2224,7 +2242,7 @@ def antigravity_hook_command(name, windows=os.name == "nt"):
     if not windows:
         return notify_hook_command(name) + " --harness antigravity"
     env = ([("CURRENTS_URL", MAIL)] if MAIL != "http://127.0.0.1:8787" else []) + \
-          ([("CURRENTS_DIR", DIR)] if os.environ.get("CURRENTS_DIR") else [])
+          ([("CURRENTS_DIR", DIR)] if env_var("DIR") else [])
     run = "call %s %s --as %s notify hook --harness antigravity" % (
         cmd_quote(sys.executable), cmd_quote(os.path.abspath(__file__)), safe_name(name))
     return " && ".join(["set " + cmd_quote(k + "=" + v) for k, v in env] + [run])
@@ -2307,6 +2325,9 @@ def strip_notify_hooks(s, name):
 
 SKILL_MARK = ("<!-- currents: written by currents.py notify install, and rewritten or removed by notify install/off. "
               "Delete this line to keep your own edits. -->")
+
+OLD_SKILL_MARK = ("<!-- islandmail: written by islandmail.py notify install, and rewritten or removed by notify install/off. "
+                  "Delete this line to keep your own edits. -->")
 
 SKILL = """---
 name: currents
@@ -2394,10 +2415,26 @@ def skill_text(names, pi=False):
     return SKILL % {"mark": SKILL_MARK, "names": who, "run": run} + (PI_SKILL if pi else "")
 
 
+def remove_skill(f):
+    os.unlink(f)
+    try:
+        os.rmdir(os.path.dirname(f))
+    except OSError:
+        pass
+
+
 def sync_skill(f, names, pi=False):
     # Write the skill F for NAMES (Claude Code's: the identities with hooks; Pi's: those in its extension config), or
     # remove it when none are left. A SKILL.md without our marker line is someone's own: left alone. Returns what
-    # happened, for the caller to print.
+    # happened, for the caller to print. The skill written under the old name makes way for this one.
+    old_file = os.path.join(os.path.dirname(os.path.dirname(f)), "islandmail", "SKILL.md")
+    try:
+        with open(old_file, encoding="utf-8") as fh:
+            ours = OLD_SKILL_MARK in fh.read()
+    except FileNotFoundError:
+        ours = False
+    if ours:
+        remove_skill(old_file)
     try:
         with open(f, encoding="utf-8") as fh:
             old = fh.read()
@@ -2407,12 +2444,8 @@ def sync_skill(f, names, pi=False):
         return "left %s alone (it is not the one currents wrote)" % f if names else None
     if not names:
         if old is None:
-            return None
-        os.unlink(f)
-        try:
-            os.rmdir(os.path.dirname(f))
-        except OSError:
-            pass
+            return "removed the currents skill %s" % old_file if ours else None
+        remove_skill(f)
         return "removed the currents skill %s" % f
     new = skill_text(names, pi)
     if new == old:
@@ -2452,7 +2485,7 @@ def install_antigravity(ident):
     name, path = safe_name(ident["name"]), antigravity_hooks_path()
     s = read_settings(path, need_hooks=False)
     key = ANTIGRAVITY_HOOK_PREFIX + name
-    had = s.pop(key, None) is not None
+    had = [s.pop(k, None) for k in (key, OLD_ANTIGRAVITY_HOOK_PREFIX + name)] != [None, None]
     hook = [{"type": "command", "command": antigravity_hook_command(name), "timeout": NOTIFY_PROMPT_TIMEOUT}]
     s[key] = dict({"enabled": True}, **{event: hook for event in ANTIGRAVITY_EVENTS})
     write_text(path, json.dumps(s, indent=2) + "\n")
@@ -2464,7 +2497,8 @@ def install_antigravity(ident):
         start_cursor(ident, "notify")
     except (Fail, OSError, KeyError):
         pass  # the first hook run starts it
-    return had, [k[len(ANTIGRAVITY_HOOK_PREFIX):] for k in s if k.startswith(ANTIGRAVITY_HOOK_PREFIX) and k != key], path
+    others = {k[len(p):] for p in (ANTIGRAVITY_HOOK_PREFIX, OLD_ANTIGRAVITY_HOOK_PREFIX) for k in s if k.startswith(p) and k != key}
+    return had, sorted(others), path
 
 
 def pi_paths():
@@ -2484,15 +2518,47 @@ def pi_config(path):
     return s
 
 
+def pi_extension():
+    # The extension's text, from the file beside this client (not beside a link to it).
+    here = os.path.dirname(os.path.realpath(__file__))
+    for name in (PI_EXTENSION_FILE, OLD_PI_EXTENSION_FILE):  # an installer under the old name leaves it under that one
+        try:
+            with open(os.path.join(here, name), encoding="utf-8") as f:
+                return f.read()
+        except FileNotFoundError:
+            pass
+    raise Fail("%s is missing (it ships beside this client); install Currents again" % os.path.join(here, PI_EXTENSION_FILE))
+
+
+def move_old_pi():
+    # The extension and its config under the old name, in Pi's agent folder: the names set up there move to the new
+    # files and the old ones go, or every session would load two extensions. Someone's own file with that name stays.
+    ext, path, _ = pi_paths()
+    old_ext, old_path = (os.path.join(os.path.dirname(ext), f) for f in (OLD_PI_EXTENSION_FILE, OLD_PI_CONFIG_FILE))
+    try:
+        with open(old_ext, encoding="utf-8") as f:
+            ours = f.readline().rstrip("\n") == OLD_PI_EXTENSION_MARK
+    except FileNotFoundError:
+        ours = os.path.exists(old_path) or os.path.islink(old_ext)  # an editable install's link, its file renamed since
+    if not ours:
+        return
+    was, s = pi_config(old_path), pi_config(path)
+    have = {i.get("name") for i in s.get("identities", []) if isinstance(i, dict)}
+    moved = [i for i in was.get("identities", []) if isinstance(i, dict) and i.get("name") not in have]
+    if moved:
+        s = {**was, **s, "identities": s.get("identities", []) + moved}
+        write_text(path, json.dumps(s, indent=2) + "\n")
+        if not os.path.exists(ext):
+            write_text(ext, pi_extension())
+    for f in (old_ext, old_path):
+        if os.path.lexists(f):
+            os.unlink(f)
+
+
 def install_pi(ident):
     name = ident["name"]
     ext, path, skill = pi_paths()
-    src = os.path.join(os.path.dirname(os.path.realpath(__file__)), PI_EXTENSION_FILE)  # beside the file, not a link
-    try:
-        with open(src, encoding="utf-8") as f:
-            code = f.read()
-    except FileNotFoundError:
-        raise Fail("%s is missing (it ships beside this client); install Currents again" % src)
+    code = pi_extension()
     # An extension file without our marker line is someone's own: refuse rather than replace it.
     try:
         with open(ext, encoding="utf-8") as f:
@@ -2500,6 +2566,7 @@ def install_pi(ident):
                 raise Fail("%s is not the one currents wrote; move it away, then run notify install pi again" % ext)
     except FileNotFoundError:
         pass
+    move_old_pi()
     # The config before the extension, so a Pi that loads the extension finds this name. The entry pins this client,
     # node and key folder, which the extension's commands then use whatever the session's environment says.
     s = pi_config(path)
@@ -2527,6 +2594,7 @@ def remove_pi(name):
     # NAME out of the extension's config; with no name left the extension (if ours), its config and the skill go too.
     # Returns lines for the caller to print.
     ext, path, skill = pi_paths()
+    move_old_pi()
     s = pi_config(path)
     ids = s.get("identities", [])
     kept = [i for i in ids if not (isinstance(i, dict) and i.get("name") == name)]
@@ -2589,7 +2657,8 @@ def cmd_notify_off(a):
     for path, claude in ((claude_settings(), True), (antigravity_hooks_path(), False)):
         try:
             s = read_settings(path, need_hooks=claude)
-            if strip_notify_hooks(s, name) if claude else s.pop(ANTIGRAVITY_HOOK_PREFIX + safe_name(name), None):
+            keys = [p + safe_name(name) for p in (ANTIGRAVITY_HOOK_PREFIX, OLD_ANTIGRAVITY_HOOK_PREFIX)]
+            if strip_notify_hooks(s, name) if claude else [k for k in keys if s.pop(k, None)]:
                 write_text(path, json.dumps(s, indent=2) + "\n")
                 print("removed %s's notification hooks from %s" % (name, path))
         except Fail as x:
@@ -3417,7 +3486,7 @@ def live_pipe(a, path):
                 a.ways = ways
                 say("connected with %s%s" % (_one_line(m["joined"]), _live_ends(m)))
                 if a.program:
-                    program = subprocess.Popen(a.program, env={**os.environ, "CURRENTS_WITH": m["joined"]},
+                    program = subprocess.Popen(a.program, env={**os.environ, "CURRENTS_WITH": m["joined"], "ISLANDMAIL_WITH": m["joined"]},
                                                stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
                     out, source = program.stdin, program.stdout
                 if m["puts"] or program:

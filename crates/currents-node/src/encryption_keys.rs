@@ -37,7 +37,7 @@ impl EncryptionKeys {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             // A crash during atomic publication can leave a second link to a private key.
-            let unpublished = name.starts_with(".currents-node-") && name.ends_with(".tmp");
+            let unpublished = [".currents-node-", ".islandmail-node-"].iter().any(|p| name.starts_with(p)) && name.ends_with(".tmp");
             let stored = name.strip_suffix(".seed").and_then(|n| n.parse::<i64>().ok());
             if unpublished || stored.is_some_and(|e| e <= cutoff) {
                 fs::remove_file(entry.path())?;

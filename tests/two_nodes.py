@@ -158,7 +158,7 @@ class Node:
             json.dump(self.cfg, f, indent=1)
         log = open(os.path.join(self.work, self.name + ".log"), "a")
         self.proc = subprocess.Popen([self.bin, "run", path], stdout=log, stderr=subprocess.STDOUT,
-                                     env=dict(os.environ, RUST_LOG=os.environ.get("CURRENTS_NODE_LOG", "currents_node=info,iroh=warn,iroh_gossip=warn"),
+                                     env=dict(os.environ, RUST_LOG=os.environ.get("CURRENTS_NODE_LOG", "currents_node=info,islandmail_node=info,iroh=warn,iroh_gossip=warn"),
                                               **self.env))
         ok, _ = wait_for(lambda: self._up(), timeout=30)
         return ok
@@ -208,7 +208,9 @@ def report(work):
 
 
 def client_env(client_dir, port, **extra):
-    return {**os.environ, "CURRENTS_DIR": client_dir, "CURRENTS_URL": "http://127.0.0.1:%d" % port, **extra}
+    # Under both names: a suite's client may be from before the rename.
+    ours = {"DIR": client_dir, "URL": "http://127.0.0.1:%d" % port}
+    return {**os.environ, **{p + k: v for p in ("CURRENTS_", "ISLANDMAIL_") for k, v in ours.items()}, **extra}
 
 
 def run_client(script, env, *args, timeout=60, **kw):

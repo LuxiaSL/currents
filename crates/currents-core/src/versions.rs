@@ -17,7 +17,7 @@ const V1_CLOSES_MS: i64 = 1_799_971_200_000;
 /// `V1_CLOSES` in ms; a debug build takes CURRENTS_TEST_V1_CLOSES_MS, so tests run nodes on either side of it.
 pub fn v1_closes_ms() -> i64 {
     #[cfg(debug_assertions)]
-    if let Some(ms) = std::env::var("CURRENTS_TEST_V1_CLOSES_MS").ok().and_then(|v| v.parse().ok()) {
+    if let Some(ms) = crate::env("TEST_V1_CLOSES_MS").and_then(|v| v.parse().ok()) {
         return ms;
     }
     V1_CLOSES_MS

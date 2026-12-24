@@ -1410,6 +1410,75 @@ def networks():
     print("ok: identities are per network; join refuses reuse before spending the invite, unless asked")
 
 
+def old_name():
+    # What was set up when Currents was called islandmail goes on: the folder, the environment, the hooks, the skill and
+    # Pi's extension. Setting it up again replaces what is there; nothing is there twice.
+    saved = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_CONFIG_DIR", "PI_CODING_AGENT_DIR",
+                                            "CURRENTS_DIR", "CURRENTS_URL", "ISLANDMAIL_DIR", "ISLANDMAIL_URL")}
+    was = "island" "mail"
+    try:
+        with tempfile.TemporaryDirectory() as home:
+            for k in saved:
+                os.environ.pop(k, None)
+            os.environ.update(HOME=home, USERPROFILE=home)
+            new, old = os.path.join(home, ".currents"), os.path.join(home, "." + was)
+            assert load().DIR == new
+            os.mkdir(old)
+            assert load().DIR == old, "the old folder is used where it is"
+            os.mkdir(new)
+            assert load().DIR == new
+            os.rmdir(new)
+            os.environ.update(ISLANDMAIL_DIR=os.path.join(home, "x"), ISLANDMAIL_URL="http://127.0.0.1:1")
+            im = load()
+            assert (im.DIR, im.MAIL) == (os.path.join(home, "x"), "http://127.0.0.1:1")
+            os.environ["CURRENTS_URL"] = "http://127.0.0.1:2"
+            assert load().MAIL == "http://127.0.0.1:2", "the new name wins"
+            for k in ("CURRENTS_URL", "ISLANDMAIL_URL", "ISLANDMAIL_DIR"):
+                del os.environ[k]
+
+            im, ident = load(), {"name": "alice"}
+            im.start_cursor = lambda *a: None  # no node here
+            # Claude Code: the old client's hooks and skill.
+            hook = "/x/python /x/%s/%s.py --as alice notify hook" % (was, was)
+            theirs = {"hooks": [{"type": "command", "command": "their own"}]}
+            im.write_text(im.claude_settings(), json.dumps({"hooks": {e: [theirs, {"hooks": [{"type": "command", "command": hook}]}]
+                                                                      for e in im.NOTIFY_EVENTS}}))
+            skill = os.path.join(home, ".claude", "skills", was, "SKILL.md")
+            im.write_text(skill, "---\nname: x\n---\n%s\n" % im.OLD_SKILL_MARK)
+            had, others, _, _ = im.install_claude_code(ident)
+            hooks = im.read_settings(im.claude_settings())["hooks"]
+            assert had and not others and all(len(hooks[e]) == 2 and hooks[e][0] == theirs and "currents.py" in hooks[e][1]["hooks"][0]["command"]
+                                              for e in im.NOTIFY_EVENTS), hooks
+            assert os.path.exists(im.skill_path()) and not os.path.exists(os.path.dirname(skill))
+            # Antigravity.
+            path = im.antigravity_hooks_path()
+            im.write_text(path, json.dumps({was + "-alice": {"enabled": True}, was + "-bob": {"enabled": True}, "theirs": {}}))
+            had, others, _ = im.install_antigravity(ident)
+            assert had and others == ["bob"] and sorted(im.read_settings(path, need_hooks=False)) == ["currents-alice", was + "-bob", "theirs"]
+            # Pi: both names move, and one extension is left.
+            ext, cfg, _ = im.pi_paths()
+            folder = os.path.dirname(ext)
+            entry = lambda n: {"name": n, "python": "/x/python", "client": "/x/%s.py" % was, "url": im.MAIL, "dir": old}
+            im.write_text(os.path.join(folder, im.OLD_PI_EXTENSION_FILE), im.OLD_PI_EXTENSION_MARK + "\n")
+            im.write_text(os.path.join(folder, im.OLD_PI_CONFIG_FILE), json.dumps({"preview": False, "identities": [entry("alice"), entry("bob")]}))
+            had, others, _, _ = im.install_pi(ident)
+            got = im.pi_config(cfg)
+            assert had and others == ["bob"] and got["preview"] is False and [i["name"] for i in got["identities"]] == ["alice", "bob"], got
+            assert got["identities"][1] == entry("bob") and sorted(os.listdir(folder)) == sorted([im.PI_EXTENSION_FILE, im.PI_CONFIG_FILE])
+            # Off, with only the old files there.
+            for f in (ext, cfg):
+                os.unlink(f)
+            im.write_text(os.path.join(folder, im.OLD_PI_EXTENSION_FILE), im.OLD_PI_EXTENSION_MARK + "\n")
+            im.write_text(os.path.join(folder, im.OLD_PI_CONFIG_FILE), json.dumps({"identities": [entry("alice")]}))
+            assert im.remove_pi("alice") and os.listdir(folder) == [], os.listdir(folder)
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+    print("ok: what was set up under the old name goes on, and is replaced when set up again")
+
+
 def lost_peers():
     """whoami names the peers the node has not synced with for a while; nothing with an older node, or when all is well."""
     im = load()
@@ -1695,4 +1764,5 @@ if __name__ == "__main__":
     queue_batches()
     wake_rooms()
     lost_peers()
+    old_name()
     networks()

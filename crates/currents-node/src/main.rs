@@ -121,7 +121,9 @@ const QUIET: &str = "currents_node=info,iroh=warn,iroh_gossip=warn,iroh_gossip::
                      iroh::socket::transports::relay::actor=error,iroh::socket::remote_map=error,iroh::net_report=error";
 
 fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
-    let extra = rust_log.map(str::trim).filter(|s| !s.is_empty());
+    // A RUST_LOG written under the old name still names this program's targets.
+    let rust_log = rust_log.map(|s| s.replace("islandmail_node", "currents_node").replace("islandmail_core", "currents_core"));
+    let extra = rust_log.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let directives = extra.map_or_else(|| QUIET.to_string(), |e| format!("{QUIET},{e}"));
     tracing_subscriber::EnvFilter::try_new(&directives).unwrap_or_else(|e| {
         eprintln!("RUST_LOG {extra:?} ignored: {e}");
@@ -300,6 +302,7 @@ mod tests {
         let asked = super::log_filter(Some("iroh_gossip::net=debug")).to_string();
         assert!(asked.contains("iroh_gossip::net=debug") && !asked.contains("iroh_gossip::net=error"), "{asked}");
         assert_eq!(super::log_filter(None).to_string(), super::log_filter(Some(" ")).to_string());
+        assert_eq!(super::log_filter(Some("islandmail_node::net=debug")).to_string(), super::log_filter(Some("currents_node::net=debug")).to_string());
         assert!(super::log_filter(Some("=[bad")).to_string().contains("iroh::net_report=error"));
     }
 }

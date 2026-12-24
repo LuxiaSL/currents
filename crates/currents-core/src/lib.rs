@@ -31,7 +31,12 @@ const B64: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_encode_padding(false).with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-/// What every currents signature covers: PAE(domain, network, fields…), so nothing signed for one purpose or one
+/// Environment variable `CURRENTS_<name>`, else `ISLANDMAIL_<name>`: services and scripts set up under the old name go on.
+pub fn env(name: &str) -> Option<String> {
+    ["CURRENTS_", "ISLANDMAIL_"].iter().find_map(|p| std::env::var(format!("{p}{name}")).ok())
+}
+
+/// What every Currents signature covers: PAE(domain, network, fields…), so nothing signed for one purpose or one
 /// network verifies as another.
 pub fn signed(domain: &str, network: &str, fields: &[&[u8]]) -> Vec<u8> {
     paseto::pae(&[&[domain.as_bytes(), network.as_bytes()][..], fields].concat())

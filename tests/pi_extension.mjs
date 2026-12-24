@@ -104,7 +104,9 @@ process.env.FAKE_LOG = log;
 const { default: currents } = await import(pathToFileURL(extension).href);
 
 /** Load the extension into a fresh fake Pi with CURRENTS_AS set to AS (undefined unsets it). */
-function load(as) {
+function load(as, oldName) {
+	if (oldName === undefined) delete process.env.ISLANDMAIL_AS;
+	else process.env.ISLANDMAIL_AS = oldName;
 	if (as === undefined) delete process.env.CURRENTS_AS;
 	else process.env.CURRENTS_AS = as;
 	const pi = {
@@ -147,6 +149,8 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	let tools = -1;
 	try { tools = load("").tools.size; } catch (e) { error = e.message; }
 	check("an empty CURRENTS_AS counts as unset", tools === 0 && !error, error);
+	check("ISLANDMAIL_AS, its old name, selects one too", load(undefined, "bob").tools.get("currents_send")?.description.includes("as bob"));
+	check("CURRENTS_AS wins over it", load("alice", "bob").tools.get("currents_send")?.description.includes("as alice"));
 }
 
 // A single mailbox set up serves the session without CURRENTS_AS.

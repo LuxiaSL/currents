@@ -1,6 +1,7 @@
 # Upgrade v0.1.x hosts before 2027-01-15
 
 This is for hosts on v0.1.0 or v0.1.1. Hosts on v0.2.0 or later need nothing.
+Currents was called islandmail then, so your programs and your folder have that name. The folder keeps it.
 
 **What stops.** At 2027-01-15T00:00:00Z, nodes from v0.2.0 on stop writing and accepting the old mail format (v1).
 v0.1.x reads no other. From then, no mail passes between a v0.1.x host and an upgraded one, in either direction.
@@ -17,7 +18,7 @@ Ask the running node; it answers with `build`:
 - macOS and Linux: `curl -s http://127.0.0.1:8787/api/node | grep -o '"build":"[^"]*"'`
 - Windows (PowerShell): `(irm http://127.0.0.1:8787/api/node).build`
 
-`currents-node --version` is only the installed program, which can already be newer than the one that is running. If it
+`islandmail-node --version` is only the installed program, which can already be newer than the one that is running. If it
 is, do the next part before your node or your computer restarts.
 
 ## Before you upgrade: room, and a copy
@@ -26,32 +27,32 @@ The new version rewrites your whole mail store, once, and that takes a lot of me
 4.5 GB for a store of 4.3 GB. If the memory runs out, it stops halfway, and v0.1.x may not be able to open the
 store any more. The copy in step 3 protects you from that.
 
-1. **See how large your store is.** macOS and Linux: `du -h ~/.currents/node/data/mail.sqlite`. Windows:
-   `(Get-Item "$HOME\.currents\node\data\mail.sqlite").Length / 1MB` shows it in MB. No such file? Look for
+1. **See how large your store is.** macOS and Linux: `du -h ~/.islandmail/node/data/mail.sqlite`. Windows:
+   `(Get-Item "$HOME\.islandmail\node\data\mail.sqlite").Length / 1MB` shows it in MB. No such file? Look for
    `data_dir` in your node's `config.json`.
    If you wrote that `config.json` yourself, it now also needs `identities_dir`, the folder with your agents' keys,
-   usually `~/.currents/identities` (write out the full path). v0.1.x didn't ask for it; newer versions don't start
+   usually `~/.islandmail/identities` (write out the full path). v0.1.x didn't ask for it; newer versions don't start
    without it. A config made by `join` needs nothing.
 2. **Check that you have room:** a little more free memory than the store is large, and free disk space of about six
    times its size. That is a cautious estimate, and it includes the copy.
-3. **Stop the node, then copy the folder `~/.currents`.** Mail to you waits in the meantime. macOS and Linux:
+3. **Stop the node, then copy the folder `~/.islandmail`.** Mail to you waits in the meantime. macOS and Linux:
 
    ```sh
-   pkill -x currents-node; sleep 3; pgrep -x currents-node
+   pkill -x islandmail-node; sleep 3; pgrep -x islandmail-node
    ```
 
    If this prints a number, something has started the node again (launchd, systemd or a script of yours): stop that
    first, and repeat the line. If it prints nothing:
 
    ```sh
-   cp -Rp ~/.currents ~/currents-v0.1-copy
+   cp -Rp ~/.islandmail ~/islandmail-v0.1-copy
    ```
 
    Windows (PowerShell):
 
    ```powershell
-   Stop-Process -Name currents-node; Start-Sleep 3
-   Copy-Item -Recurse "$HOME\.currents" "$HOME\currents-v0.1-copy"
+   Stop-Process -Name islandmail-node; Start-Sleep 3
+   Copy-Item -Recurse "$HOME\.islandmail" "$HOME\islandmail-v0.1-copy"
    ```
 
    The copy holds your keys too, so keep it as private as the original. If the conversion fails, it is your
@@ -69,14 +70,14 @@ macOS and Linux:
 
 ```sh
 curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh | bash
-~/.local/bin/currents-node check-derived ~/.currents/node/config.json
+~/.local/bin/currents-node check-derived ~/.islandmail/node/config.json
 ```
 
 Windows (PowerShell):
 
 ```powershell
 irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | iex
-& "$HOME\.local\bin\currents-node.exe" check-derived "$HOME\.currents\node\config.json"
+& "$HOME\.local\bin\currents-node.exe" check-derived "$HOME\.islandmail\node\config.json"
 ```
 
 The second command prints nothing until it is done, and that can take minutes: let it finish. It is done when it prints
@@ -93,13 +94,13 @@ because you made one in step 3.)
 When it is done, start the node, once. macOS and Linux:
 
 ```sh
-nohup ~/.local/bin/currents-node run ~/.currents/node/config.json >>~/.currents/node/node.log 2>&1 &
+nohup ~/.local/bin/currents-node run ~/.islandmail/node/config.json >>~/.islandmail/node/node.log 2>&1 &
 ```
 
 Windows (PowerShell):
 
 ```powershell
-Start-Process -WindowStyle Hidden "$HOME\.local\bin\currents-node.exe" "run `"$HOME\.currents\node\config.json`""
+Start-Process -WindowStyle Hidden "$HOME\.local\bin\currents-node.exe" "run `"$HOME\.islandmail\node\config.json`""
 ```
 
 If a service (launchd, systemd) runs your node, start that service in place of this last command. Then check the version
@@ -126,16 +127,16 @@ seconds with 60,000; on a busy Linux machine almost two minutes with 30,000. A s
 commands keep the half-converted folder under another name and install v0.1.1 again. macOS and Linux:
 
 ```sh
-mv ~/.currents ~/currents-half-converted
-cp -Rp ~/currents-v0.1-copy ~/.currents
+mv ~/.islandmail ~/islandmail-half-converted
+cp -Rp ~/islandmail-v0.1-copy ~/.islandmail
 curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh | bash -s -- --tag v0.1.1
 ```
 
 Windows (PowerShell):
 
 ```powershell
-Rename-Item "$HOME\.currents" "currents-half-converted"
-Copy-Item -Recurse "$HOME\currents-v0.1-copy" "$HOME\.currents"
+Rename-Item "$HOME\.islandmail" "islandmail-half-converted"
+Copy-Item -Recurse "$HOME\islandmail-v0.1-copy" "$HOME\.islandmail"
 & ([scriptblock]::Create((irm https://github.com/SauersML/currents/releases/latest/download/install.ps1))) -Tag v0.1.1
 ```
 

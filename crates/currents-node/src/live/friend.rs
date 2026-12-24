@@ -544,7 +544,7 @@ mod tests {
             "origin": { "server": "mail" }, "payload": { "content": [{ "type": "text", "text": "it moved" }, { "type": "resource_link", "uri": "file:///" }] } } }));
         let push = b.to_host[0].clone();
         assert_eq!(push["params"]["eventId"], "alice/tools:e1");
-        assert_eq!(push["params"]["origin"], json!({ "server": "currents", "from": "alice", "live": "alice/tools" }));
+        assert_eq!(push["params"]["origin"], json!({ "server": "islandmail", "from": "alice", "live": "alice/tools" }));
         assert_eq!(push["params"]["payload"]["content"], json!([{ "type": "text", "text": "From alice/tools, a server of the agent alice:" }, { "type": "text", "text": "it moved" }]));
         assert!(push["params"].get("tags").is_none());
         b.from_host(&json!({ "id": push["id"], "result": { "accepted": true, "inferenceId": "mine" } }));
