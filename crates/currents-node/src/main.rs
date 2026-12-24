@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use currents_core::keys::fmt_key;
-use currents_node::{api, config, invite, net, node, private_fs, store};
+use currents_node::{api, config, invite, net, node, private_fs, restart, store};
 
 const IDENTITIES_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -144,7 +144,15 @@ async fn run(path: &Path) -> Result<()> {
     let cfg = config::Config::load(path)?;
     let listen = loopback(&cfg.api_listen, "api_listen")?;
     let ui_listen = cfg.ui_listen.as_deref().map(|a| loopback(a, "ui_listen")).transpose()?;
-    let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
+    let mut tries = if std::env::var_os(restart::AFTER).is_some() { 100 } else { 0 };
+    let listener = loop {
+        match tokio::net::TcpListener::bind(listen).await {
+            // The program before this one is just ending.
+            Err(_) if tries > 0 => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            l => break l.with_context(|| format!("binding {listen}"))?,
+        }
+        tries -= 1;
+    };
     private_fs::create_dir(&cfg.data_dir)?;
     anyhow::ensure!(cfg.data_dir.symlink_metadata()?.is_dir(), "data_dir must be a directory");
     private_fs::restrict_dir(&cfg.data_dir)?;

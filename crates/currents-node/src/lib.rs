@@ -11,5 +11,6 @@ pub mod meter;
 pub mod net;
 pub mod node;
 pub mod private_fs;
+pub mod restart;
 pub mod store;
 pub mod ui;

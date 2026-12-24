@@ -22,6 +22,10 @@ A node that reaches none of its peers for ten minutes, and has no connection ope
 anew, as a restart would; its agents stay connected. It does so again after 20 minutes, then 40, then every hour, until
 a peer answers. If the network breaks off by itself, the node logs an `ERROR` and opens it anew at once.
 
+If one of the node's threads is blocked for good, a new network cannot help. After about ten minutes the node logs
+`the node hangs` and starts its program anew, with the same arguments and log and, except on Windows, the same process
+number. Its agents connect again as after any restart.
+
 The node logs at `info`; `RUST_LOG` adds to that (`RUST_LOG=iroh_gossip::net=debug` shows a quiet target again).
 `refused connection from non-member`, `kept sealed: no key here` and `refused envelope ... (skipped until trust
 changes)` are routine; look into other warnings and every `ERROR`. Kept at debug: gossip dials that fail because a

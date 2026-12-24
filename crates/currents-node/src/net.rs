@@ -611,15 +611,17 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 impl Net {
     /// Close the endpoint and stop every background task, so nothing here holds the node or its store afterwards.
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn shutdown(self) -> Result<()> { self.close().await.0 }
+
+    /// `shutdown`, and whether every task has ended. One that has not blocks its thread, and holds what it held.
+    async fn close(self) -> (Result<()>, bool) {
         // The dialer's endpoint holds the gate, which holds the node.
         self.node.dialer.lock().unwrap().take();
         let closed = tokio::time::timeout(CLOSE_WAIT, self.router.shutdown()).await;
         self.tasks.iter().for_each(|t| t.abort());
         // Bounded: a task that waits for a lock cannot be stopped.
-        let _ = tokio::time::timeout(CLOSE_WAIT, async { for t in self.tasks { let _ = t.await; } }).await;
-        closed.context("the endpoint did not close in time")??;
-        Ok(())
+        let ended = tokio::time::timeout(CLOSE_WAIT, async { for t in self.tasks { let _ = t.await; } }).await.is_ok();
+        (closed.context("the endpoint did not close in time").and_then(|r| Ok(r?)), ended)
     }
 
     /// Why this network does not work any more, if it has ended. The router closes the endpoint when the endpoint's
@@ -643,18 +645,19 @@ impl Net {
     }
 
     /// Returns once this network must be opened anew, and why. `wait` is how old it must be when the reason is only
-    /// that no peer can be reached: each time twice as long, until one is.
-    async fn failed(&self, w: &Watch, wait: &mut Duration) -> Failed {
+    /// that no peer can be reached: each time twice as long, until one is. Every look counts `pulse` up.
+    async fn failed(&self, w: &Watch, wait: &mut Duration, pulse: &AtomicU64) -> Failed {
         let began = std::time::Instant::now();
         let (mut seen, mut still) = (self.turns.load(Relaxed), Duration::ZERO);
         loop {
             tokio::time::sleep(w.look).await;
+            pulse.fetch_add(1, Relaxed);
             if let Some(why) = self.ended() { return Failed::Broken(why); }
             // Counted in looks, not read from a clock: while the computer sleeps, neither of the two goes on.
             let turns = self.turns.load(Relaxed);
             still = if turns == seen { still + w.look } else { Duration::ZERO };
             seen = turns;
-            if still > w.still + 2 * self.every { return Failed::Broken("its sync loop stands still"); }
+            if still > w.still + 2 * self.every { return Failed::Still; }
             if !self.alone(w.alone) {
                 *wait = w.alone;
             } else if began.elapsed() >= *wait {
@@ -667,6 +670,8 @@ impl Net {
 
 enum Failed {
     Broken(&'static str),
+    /// The sync loop waits for ever, for an answer that never comes or for a lock.
+    Still,
     /// Perhaps the others are only switched off. But a node was once without its peers for 32 hours, until a restart
     /// (#159), so this does what a restart would.
     Alone,
@@ -676,37 +681,64 @@ enum Failed {
 #[derive(Clone, Copy)]
 struct Watch {
     look: Duration,
-    /// How long the sync loop may stand still, beyond two of its turns. This finds a loop that awaits something for
-    /// ever. One that blocks its thread on a lock can stop tokio's timers, and this watch with them.
+    /// How long the sync loop may stand still, beyond two of its turns.
     still: Duration,
+    /// How long the task that looks (`keep`) may stand still itself before `guard` has the program started anew. A
+    /// thread that blocks on a lock can stop tokio's timers, and every task with them.
+    frozen: Duration,
     /// How long no peer was reached before the network is opened anew for the first time.
     alone: Duration,
     longest: Duration,
 }
 
-const WATCH: Watch = Watch { look: Duration::from_secs(5), still: Duration::from_secs(300), alone: LOST_AFTER, longest: Duration::from_secs(3600) };
+const WATCH: Watch = Watch { look: Duration::from_secs(5), still: Duration::from_secs(300), frozen: Duration::from_secs(600), alone: LOST_AFTER, longest: Duration::from_secs(3600) };
 
 /// Mail this node writes, on its way to gossip. Whichever network runs now reads it.
 type Outbound = Arc<tokio::sync::Mutex<mpsc::Receiver<Envelope>>>;
 
 /// Keeps a node's network up: opens it anew, within the running node, when it has ended or reaches nobody. Without
-/// this the node would go on answering its agents while no mail came or went, until somebody restarted it.
+/// this the node would go on answering its agents while no mail came or went, until somebody restarted it. Where a new
+/// network cannot help, because a thread is blocked, it has the whole program started anew.
 pub struct Keeper {
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
+    /// `guard` ends when this is dropped.
+    _guarded: std::sync::mpsc::Sender<()>,
+}
+
+/// Starts the program anew, told why. Returns if it cannot, and in tests.
+type Restart = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+/// Watches `keep` from a thread of its own, with nothing of tokio's and no lock: `pulse` must go on counting.
+fn guard(pulse: &AtomicU64, w: &Watch, ended: std::sync::mpsc::Receiver<()>, restart: &Restart) {
+    let (mut seen, mut still) = (pulse.load(Relaxed), Duration::ZERO);
+    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ended.recv_timeout(w.look) {
+        // Counted in looks, as in `Net::failed`.
+        let now = pulse.load(Relaxed);
+        still = if now == seen { still + w.look } else { Duration::ZERO };
+        seen = now;
+        if still > w.frozen {
+            restart("its threads are blocked");
+            still = Duration::ZERO;
+        }
+    }
 }
 
 impl Keeper {
     pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>) -> Result<Keeper> {
-        Self::watching(cfg, node, outbound, WATCH).await
+        Self::watching(cfg, node, outbound, WATCH, Arc::new(crate::restart::now)).await
     }
 
-    async fn watching(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>, watch: Watch) -> Result<Keeper> {
+    async fn watching(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>, watch: Watch, restart: Restart) -> Result<Keeper> {
         let outbound: Outbound = Arc::new(tokio::sync::Mutex::new(outbound));
         let net = open(cfg, node.clone(), outbound.clone()).await?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(keep(net, cfg.clone(), node, outbound, watch, stopped));
-        Ok(Keeper { stop, task })
+        let pulse = Arc::new(AtomicU64::new(0));
+        let (_guarded, ended) = std::sync::mpsc::channel();
+        let (p, r) = (pulse.clone(), restart.clone());
+        std::thread::Builder::new().name("guard".into()).spawn(move || guard(&p, &watch, ended, &r))?;
+        let task = tokio::spawn(keep(net, cfg.clone(), node, outbound, watch, pulse, restart, stopped));
+        Ok(Keeper { stop, task, _guarded })
     }
 
     /// Closes the network, for good.
@@ -716,30 +748,41 @@ impl Keeper {
     }
 }
 
-async fn keep(mut net: Net, cfg: Config, node: Arc<Node>, outbound: Outbound, watch: Watch, mut stopped: tokio::sync::oneshot::Receiver<()>) {
+#[allow(clippy::too_many_arguments)]
+async fn keep(mut net: Net, cfg: Config, node: Arc<Node>, outbound: Outbound, watch: Watch, pulse: Arc<AtomicU64>, restart: Restart,
+              mut stopped: tokio::sync::oneshot::Receiver<()>) {
     let mut wait = watch.alone;
     loop {
         let failed = tokio::select! {
             _ = &mut stopped => None,
-            failed = net.failed(&watch, &mut wait) => Some(failed),
+            failed = net.failed(&watch, &mut wait, &pulse) => Some(failed),
         };
         match &failed {
             Some(Failed::Broken(why)) => tracing::error!("the connection to other nodes broke off: {why}; opening it anew"),
+            Some(Failed::Still) => tracing::error!("the connection to other nodes broke off: its sync loop stands still; opening it anew"),
             Some(Failed::Alone) => tracing::info!("no other node can be reached; opening the connection to them anew"),
             None => {}
         }
-        if let Err(e) = net.shutdown().await { tracing::warn!("closing the network: {e:#}"); }
-        if failed.is_none() { return; }
+        let (closed, ended) = net.close().await;
+        if let Err(e) = closed { tracing::warn!("closing the network: {e:#}"); }
+        match failed {
+            None => return,
+            // It stood still for minutes and cannot be stopped either.
+            Some(Failed::Still) if !ended => restart("its sync loop is blocked"),
+            Some(_) => {}
+        }
         let mut pause = Duration::from_secs(1);
         net = loop {
             match open(&cfg, node.clone(), outbound.clone()).await {
                 Ok(net) => break net,
+                // Such as a computer without the address the node listens on: it goes on trying.
                 Err(e) => tracing::error!("opening the network failed, next try in {} s: {e:#}", pause.as_secs()),
             }
             tokio::select! {
                 _ = &mut stopped => return,
                 _ = tokio::time::sleep(pause) => {}
             }
+            pulse.fetch_add(1, Relaxed);
             pause = (pause * 2).min(Duration::from_secs(60));
         };
     }
@@ -1031,6 +1074,8 @@ impl Ctx {
         if old.iter().all(|u| want.contains(u)) && new.iter().all(|u| have.contains(u)) {
             return;
         }
+        #[cfg(test)]
+        if tests::relays_hang(&self.node) { std::future::pending::<()>().await; }
         for url in old.iter().filter(|u| !want.contains(u)) {
             self.endpoint.remove_relay(url).await;
         }
@@ -1457,8 +1502,10 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     let router = Router::builder(endpoint.clone()).accept(GOSSIP_ALPN, gossip.clone())
         .accept(SYNC_ALPN, SyncProto::new(node.clone()))
         .accept(JOIN_ALPN, JoinProto::new(node.clone()))
-        .accept(crate::live::LIVE_ALPN, crate::live::LiveProto::new(node.clone()))
-        .spawn();
+        .accept(crate::live::LIVE_ALPN, crate::live::LiveProto::new(node.clone()));
+    #[cfg(test)]
+    let router = router.accept(tests::PANICS_ALPN, tests::Panics);
+    let router = router.spawn();
     *node.dialer.lock().unwrap() = Some(Dialer { endpoint: endpoint.clone(), lookup: lookup.clone(), relays: relays.clone() });
 
     let topic = TopicId::from_bytes(node.members.read().unwrap().topic());
@@ -2332,16 +2379,34 @@ mod tests {
         Ok(())
     }
 
-    const CLOSELY: Watch = Watch { look: Duration::from_millis(100), still: Duration::from_secs(600), alone: Duration::from_secs(600), longest: Duration::from_secs(600) };
+    const CLOSELY: Watch = Watch { look: Duration::from_millis(100), still: Duration::from_secs(600), frozen: Duration::from_secs(600), alone: Duration::from_secs(600), longest: Duration::from_secs(600) };
 
     /// `stopped` nodes under a `Keeper` each, as the program runs them.
     async fn kept(nodes: Vec<Stopped>, watch: Watch) -> Result<Vec<(Arc<Node>, Keeper)>> {
         let mut out = Vec::new();
         for (node, addr, mut cfg, rx) in nodes {
             (cfg.iroh_ip, cfg.iroh_port) = (Some(*addr.ip()), addr.port());
-            out.push((node.clone(), Keeper::watching(&cfg, node, rx, watch).await?));
+            let restart: Restart = Arc::new(|why| panic!("no reason to start the program anew: {why}"));
+            out.push((node.clone(), Keeper::watching(&cfg, node, rx, watch, restart).await?));
         }
         Ok(out)
+    }
+
+    /// Answered by every node in tests, by a handler that panics.
+    pub(super) const PANICS_ALPN: &[u8] = b"test/panics";
+
+    #[derive(Debug, Clone)]
+    pub(super) struct Panics;
+
+    impl ProtocolHandler for Panics {
+        async fn accept(&self, _: Connection) -> Result<(), AcceptError> { panic!("made up") }
+    }
+
+    /// The networks (trust file "network") whose endpoints never answer a change of relays.
+    static RELAYS_HANG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn relays_hang(node: &Node) -> bool {
+        RELAYS_HANG.lock().unwrap().contains(&node.members.read().unwrap().network)
     }
 
     /// Not to be kept: iroh frees the port once the last copy of an endpoint is gone, and the next network needs it.
@@ -2394,21 +2459,145 @@ mod tests {
         let mut up = running(stopped(&[list.clone(), list], &seeds, &[])?).await?;
         let (_, whole) = up.pop().unwrap();
         let (_, mut net) = up.pop().unwrap();
-        let mut wait = CLOSELY.alone;
-        let fine = tokio::time::timeout(Duration::from_secs(5), net.failed(&Watch { still: Duration::from_secs(60), ..CLOSELY }, &mut wait)).await;
+        let (mut wait, pulse) = (CLOSELY.alone, AtomicU64::new(0));
+        let fine = tokio::time::timeout(Duration::from_secs(5), net.failed(&Watch { still: Duration::from_secs(60), ..CLOSELY }, &mut wait, &pulse)).await;
         assert!(fine.is_err(), "a network that works is left alone");
 
         // As if the loop waited for ever: its turns are no longer counted where the watch looks.
         net.turns = Arc::new(AtomicU64::new(0));
-        let failed = tokio::time::timeout(Duration::from_secs(60), net.failed(&Watch { still: Duration::from_secs(1), ..CLOSELY }, &mut wait)).await?;
-        assert!(matches!(failed, Failed::Broken(why) if why.contains("stands still")));
+        let failed = tokio::time::timeout(Duration::from_secs(60), net.failed(&Watch { still: Duration::from_secs(1), ..CLOSELY }, &mut wait, &pulse)).await?;
+        assert!(matches!(failed, Failed::Still));
 
         assert!(net.ended().is_none());
         net.tasks[0].abort();
-        let failed = tokio::time::timeout(Duration::from_secs(60), net.failed(&CLOSELY, &mut wait)).await?;
+        let failed = tokio::time::timeout(Duration::from_secs(60), net.failed(&CLOSELY, &mut wait, &pulse)).await?;
         assert!(matches!(failed, Failed::Broken(why) if why.contains("tasks")));
         net.shutdown().await?;
         whole.shutdown().await
+    }
+
+    /// A handler that panics ends iroh's router, and that closes the endpoint. The node opens a new one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handler_that_panics_does_not_end_the_network() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        let up = kept(stopped(&[list.clone(), list], &seeds, &[])?, CLOSELY).await?;
+        let synced = |of: usize, with: usize| up[of].0.synced.lock().unwrap().contains_key(&seeds[with].public());
+        until("both have synced", || synced(0, 1) && synced(1, 0)).await;
+        let closed = endpoint_of(&up[0].0).unwrap().closed();
+        let from = endpoint_of(&up[1].0).unwrap();
+        let conn = from.connect(EndpointAddr::new(EndpointId::from_bytes(&seeds[0].public())?), PANICS_ALPN).await?;
+        tokio::time::timeout(Duration::from_secs(60), closed).await.context("the panic did not close the endpoint")?;
+        drop((conn, from));
+        until("a new endpoint", || endpoint_of(&up[0].0).is_some_and(|e| !e.is_closed())).await;
+        for (node, _) in &up { node.synced.lock().unwrap().clear(); }
+        until("both have synced again", || synced(0, 1) && synced(1, 0)).await;
+        for (_, keeper) in up { keeper.shutdown().await; }
+        Ok(())
+    }
+
+    /// The new endpoint cannot have its port at first (a computer that has lost its address is the same): the node
+    /// goes on trying, does not take that for a hang, and syncs once it can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_port_that_is_taken_for_a_while_is_tried_again() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        let up = kept(stopped(&[list.clone(), list], &seeds, &[])?, Watch { frozen: Duration::from_secs(20), ..CLOSELY }).await?;
+        let synced = |of: usize, with: usize| up[of].0.synced.lock().unwrap().contains_key(&seeds[with].public());
+        until("both have synced", || synced(0, 1) && synced(1, 0)).await;
+        // This copy of the closed endpoint holds the port.
+        let old = endpoint_of(&up[0].0).unwrap();
+        old.close().await;
+        until("the old network is gone", || endpoint_of(&up[0].0).is_none()).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(endpoint_of(&up[0].0).is_none(), "the port was free, so this test shows nothing");
+        drop(old);
+        until("a new endpoint", || endpoint_of(&up[0].0).is_some_and(|e| !e.is_closed())).await;
+        for (node, _) in &up { node.synced.lock().unwrap().clear(); }
+        until("both have synced again", || synced(0, 1) && synced(1, 0)).await;
+        for (_, keeper) in up { keeper.shutdown().await; }
+        Ok(())
+    }
+
+    /// The trust file names a new relay and the endpoint never takes it over: the sync loop goes on without.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relays_that_are_not_taken_over_do_not_stop_the_sync() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        let up = running(stopped(&[list.clone(), list.clone()], &seeds, &[])?).await?;
+        let (node, peer) = (up[0].0.clone(), seeds[1].public());
+        let synced = || node.synced.lock().unwrap().contains_key(&peer);
+        until("they have synced", synced).await;
+        RELAYS_HANG.lock().unwrap().push(list.network.clone());
+        node.members.write().unwrap().relays = vec!["http://127.0.0.1:9".into()];
+        // One turn of the loop may be past the relays already: two more are not.
+        let (turns, from) = (up[0].1.turns.clone(), up[0].1.turns.load(Relaxed));
+        until("the loop goes on", || turns.load(Relaxed) >= from + 3).await;
+        node.synced.lock().unwrap().clear();
+        until("they sync all the same", synced).await;
+        for (_, net) in up { net.shutdown().await?; }
+        Ok(())
+    }
+
+    /// A `Restart` that only tells, and where it tells.
+    fn told() -> (Restart, std::sync::mpsc::Receiver<&'static str>) {
+        let (tell, told) = std::sync::mpsc::channel();
+        (Arc::new(move |why| { let _ = tell.send(why); }), told)
+    }
+
+    /// Every thread of tokio's is blocked on a lock, so its timers stand still and no task of it can tell. This test
+    /// runs outside of tokio for the same reason.
+    #[test]
+    fn a_node_whose_threads_are_blocked_is_started_anew() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        let (node, addr, mut cfg, rx) = stopped(&[list], &seeds[..1], &[])?.pop().unwrap();
+        (cfg.iroh_ip, cfg.iroh_port) = (Some(*addr.ip()), addr.port());
+        let (restart, told) = told();
+        let keeper = rt.block_on(Keeper::watching(&cfg, node, rx, Watch { frozen: Duration::from_secs(10), ..CLOSELY }, restart))?;
+        assert!(told.recv_timeout(Duration::from_secs(15)).is_err(), "a node that works is left alone");
+        let lock = Arc::new(std::sync::Mutex::new(()));
+        let held = lock.lock().unwrap();
+        for _ in 0..4 {
+            let l = lock.clone();
+            rt.spawn(async move { drop(l.lock()) });
+        }
+        let why = told.recv_timeout(Duration::from_secs(120));
+        drop(held);
+        assert_eq!(why.context("nobody noticed")?, "its threads are blocked");
+        rt.block_on(keeper.shutdown());
+        Ok(())
+    }
+
+    /// Only the sync loop is blocked, on a lock it takes at every turn. Whether tokio's timers go on is chance: `keep`
+    /// tells in the one case, `guard` in the other. Once the lock is free, the node syncs again.
+    #[test]
+    fn a_node_whose_sync_loop_is_blocked_is_started_anew() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        let mut nodes = stopped(&[list.clone(), list], &seeds, &[])?;
+        let other = rt.block_on(kept(vec![nodes.pop().unwrap()], CLOSELY))?.pop().unwrap().1;
+        let (node, addr, mut cfg, rx) = nodes.pop().unwrap();
+        (cfg.iroh_ip, cfg.iroh_port) = (Some(*addr.ip()), addr.port());
+        let (restart, told) = told();
+        let w = Watch { still: Duration::from_secs(5), frozen: Duration::from_secs(20), ..CLOSELY };
+        let keeper = rt.block_on(Keeper::watching(&cfg, node.clone(), rx, w, restart))?;
+        let synced = || node.synced.lock().unwrap().contains_key(&seeds[1].public());
+        rt.block_on(until("they have synced", synced));
+        let held = node.pull.lock().unwrap();
+        let why = told.recv_timeout(Duration::from_secs(180));
+        drop(held);
+        assert!(why.context("nobody noticed")?.contains("blocked"));
+        rt.block_on(async {
+            until("an endpoint", || endpoint_of(&node).is_some_and(|e| !e.is_closed())).await;
+            node.synced.lock().unwrap().clear();
+            until("they have synced again", synced).await;
+            keeper.shutdown().await;
+            other.shutdown().await;
+        });
+        Ok(())
     }
 
     /// The limit only catches a hang: a busy machine may need its time.
