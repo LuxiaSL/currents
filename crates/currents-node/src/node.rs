@@ -1450,6 +1450,24 @@ impl Node {
         Ok(posted)
     }
 
+    /// What an agent says in a channel, as an answer to `reply_to` if that isn't empty. A private letter can name the
+    /// thread of a current whose posts others read: its answer goes to who wrote it, in that thread, and to nobody else.
+    pub fn channel_answer(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>) -> Result<Posted, ApiError> {
+        let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
+        if let Some(orig) = orig.as_ref().filter(|o| o.mode == "private" && o.sender_sub != who.sub) {
+            if orig.sender_sub == currents_core::wire::NOTICE_SUB {
+                return Err(ApiError::new(400, "that was a notice of this node: nobody reads an answer to it"));
+            }
+            let members = self.members.read().unwrap().clone();
+            // Of two private currents the caller chose this one, as with `current_send`.
+            if orig.thread == current && (orig.current().is_none()
+                || self.current_plan(current, &who.name, None, &members, &self.agents())?.mode != Mode::Private) {
+                return self.post(who, &json!({ "to": orig.sender, "thread": orig.thread, "text": text, "reply_to": orig.env_id }));
+            }
+        }
+        self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id) }), None)
+    }
+
     /// POST /api/current-ops {op, ...}: new {name, members, topic, open}, add/remove {current, members}, leave
     /// {current}, vouch {current}.
     pub fn current_op(&self, who: &Caller, v: &Value) -> Result<Value, ApiError> {
@@ -1589,7 +1607,7 @@ impl Node {
             return capped_keys(members.all_keys().into_iter().chain(full_agents(members, agents).map(|a| a.key)));
         }
         if !agents.iter().any(|a| addressed_to(to, &[&a.name])) {
-            return Err(ApiError::new(400, "no trusted agent matches the private recipient"));
+            return Err(ApiError::new(400, "no trusted agent matches the private recipient (a new one is known here within a minute, once the nodes have synced)"));
         }
         Ok(members::private_keys(agents, to, from))
     }
@@ -4076,6 +4094,38 @@ pub(crate) mod tests {
     /// The node holds `agent` as `name`, as if its identity file were in identities_dir.
     pub(crate) fn hold(node: &Node, name: &str, agent: &Seed) {
         node.opts.identities.write().unwrap().push((name.to_string(), agent.clone()));
+    }
+
+    /// An agent's plain answer to a private letter in an open thread was refused (a reply to private mail must be
+    /// private too), so it was lost. It goes to the letter's writer alone; the tool `current_send` still refuses.
+    #[test]
+    fn a_channel_answer_to_a_private_letter_goes_to_its_writer_alone() {
+        let (node, _, _, _) = homes();
+        let (dana, eve) = (Seed::generate(), Seed::generate());
+        let mut callers = vec![];
+        for (name, seed) in [("dana", &dana), ("h.eve", &eve)] {
+            hold(&node, name, seed);
+            assert_eq!(node.certify(&proof(seed, name, &node)).unwrap().0, 201);
+            callers.push(node.verify(&token(seed, name, &node)).unwrap());
+        }
+        let (dana, eve) = (&callers[0], &callers[1]);
+        let letter = node.post(eve, &json!({ "to": "dana", "thread": "elm", "text": "between us" })).unwrap().row;
+        assert_eq!(letter.mode, "private");
+        let id = currents_core::short_id(&letter.env_id);
+
+        let answer = node.channel_answer(dana, "elm", "yes", Some(&id)).unwrap().row;
+        assert_eq!((answer.mode.as_str(), answer.recipient.as_str(), answer.thread.as_str()), ("private", "h.eve", "elm"));
+        assert_eq!(answer.reply_to.as_deref(), Some(letter.env_id.as_str()));
+        let e = node.current_send(dana, "elm", json!({ "text": "yes", "reply_to": id }), None).err().unwrap();
+        assert!(e.message.contains("must be private too"), "{}", e.message);
+        // Without a letter, or as an answer to a post that all may read, it is a post in the current.
+        let post = node.channel_answer(eve, "elm", "to all", None).unwrap().row;
+        assert_eq!(post.mode, "members");
+        assert_eq!(node.channel_answer(dana, "elm", "seen", Some(&post.env_id)).unwrap().row.mode, "members");
+
+        let notice = node.store.insert_notice(&fmt_key(&node.seed.public()), "dana", &dana.key, "readers", "who can read").unwrap().unwrap();
+        let e = node.channel_answer(dana, "readers", "thanks", Some(&notice.env_id)).err().unwrap();
+        assert!(e.message.contains("nobody reads an answer"), "{}", e.message);
     }
 
     /// Beta report: `dm read alice` (a DM to an agent named "read") and a DM to an agent known only through a current
