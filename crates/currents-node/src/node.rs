@@ -600,17 +600,29 @@ impl Node {
             let mut records = self.store.peer_hybrid_keys(&names, epoch)?;
             records.extend(self.store.peer_hybrid_keys(&names, epoch - 1)?);
             records.extend(self.hybrid_key.read().unwrap().clone());
-            for n in &nodes {
+            let recent = |records: &[currents_core::node_key::NodeHybridKey], n: &PublicKey| {
                 let name = fmt_key(n);
                 let find = |at: i64| records.iter().filter(|r| r.node == name).find_map(|r| r.verify(n, &members.network, at).ok());
-                let record = find(now).or_else(|| find(now - ROTATION_MS));
-                match record {
-                    Some(target) => out.push(Wrap { key: *n, target, epoch: true }),
-                    None => {
-                        tracing::info!("no recent hybrid encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
-                        out.push(Wrap { key: *n, target: self.identity_target(n, true)?, epoch: false });
-                    }
+                find(now).or_else(|| find(now - ROTATION_MS))
+            };
+            for n in &nodes {
+                if let Some(target) = recent(&records, n) {
+                    out.push(Wrap { key: *n, target, epoch: true });
+                    continue;
                 }
+                // A sync may be storing this node's keys right now, its six-hour record before its identity's
+                // (`net::take_keys`). So the identity's is read first and the six-hour records once more after it: with
+                // an ML-KEM key from that sync, its six-hour key is there too.
+                let identity = self.identity_target(n, true)?;
+                let name = [fmt_key(n)];
+                let mut late = self.store.peer_hybrid_keys(&name, epoch)?;
+                late.extend(self.store.peer_hybrid_keys(&name, epoch - 1)?);
+                if let Some(target) = recent(&late, n) {
+                    out.push(Wrap { key: *n, target, epoch: true });
+                    continue;
+                }
+                tracing::info!("no recent hybrid encryption key from node {}: wrapping to its long-lived key", &name[0][..12]);
+                out.push(Wrap { key: *n, target: identity, epoch: false });
             }
         } else {
             let mut records = self.store.peer_encryption_keys(&names, epoch)?;
@@ -641,6 +653,10 @@ impl Node {
     /// An identity's long-lived wrap target: X25519 from its Ed25519 key and, with `hybrid`, its ML-KEM key (derived
     /// here for this node and the identities it holds, else from the identity's signed record, if one has arrived).
     fn identity_target(&self, key: &PublicKey, hybrid: bool) -> Result<Target> {
+        #[cfg(test)]
+        if let Some(f) = tests::BEFORE_IDENTITY.take() {
+            f(self);
+        }
         let x = currents_core::keys::x25519_public(key)?;
         if !hybrid {
             return Ok(Target { x, kem: None });
@@ -3208,6 +3224,12 @@ pub(crate) mod tests {
         assert!(raw.is_empty(), "outside a current there is no call: {raw}");
     }
 
+    type Hook = Box<dyn FnOnce(&Node)>;
+    thread_local! {
+        /// Runs once on this thread, just before `identity_target` reads an identity's key.
+        pub(super) static BEFORE_IDENTITY: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    }
+
     pub(crate) fn setup() -> (Node, Seed, Seed, MemberList, mpsc::Receiver<Envelope>) {
         let (node_a, node_b, alice) = (Seed::generate(), Seed::generate(), Seed::generate());
         let list = MemberList { network_bound_only: false, scoped: vec![],
@@ -4592,7 +4614,7 @@ pub(crate) mod tests {
 
     /// The two-home network with `dana` held at the pod and `h.bob` at the mac, both certified on both, and the
     /// third member node (ops) running too.
-    fn sealed_net() -> (Node, Node, Node, Caller) {
+    pub(crate) fn sealed_net() -> (Node, Node, Node, Caller) {
         let (mut mac, mut pod, ops_seed, list) = homes();
         let (dana, h_bob) = (Seed::generate(), Seed::generate());
         pod.opts.identities.get_mut().unwrap().push(("dana".into(), dana));
@@ -4787,6 +4809,28 @@ pub(crate) mod tests {
         assert_eq!(pod.ingest(env.clone()).unwrap().unwrap().text.as_deref(), Some("to the epoch"));
         pod.epoch_keys.write().unwrap().clear();
         assert!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_none(), "the epoch seed gone, nothing opens it");
+    }
+
+    /// A first sync that stores a node's keys while a message to it is being wrapped, after the look for its six-hour
+    /// key: the message goes to that key all the same, not to the long-lived one that came with it.
+    #[test]
+    fn keys_that_arrive_while_wrapping_are_used_with_the_six_hour_key() {
+        use currents_core::node_key::{NodeHybridKey, ROTATION_MS};
+        let (mac, pod, _ops, _bob) = sealed_net();
+        mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap(); // as before any sync
+        let (members, agents) = (mac.members.read().unwrap().clone(), mac.agents());
+        let record = NodeHybridKey::issue(&pod.seed, &members.network, now_millis().div_euclid(ROTATION_MS), &Seed::generate());
+        let (x, identity) = (record.x25519.clone(), pod.seed.kem_record(None));
+        BEFORE_IDENTITY.set(Some(Box::new(move |n: &Node| {
+            n.store.remember_hybrid_key(&record).unwrap();
+            n.store.put_identity_kem(&identity, false).unwrap();
+        })));
+        let wraps = mac.wrap_targets(&members, &agents, &[pod.me()], true).unwrap();
+        assert!(BEFORE_IDENTITY.take().is_none(), "the keys arrived after the first look");
+        let to_pod = wraps.iter().find(|w| w.key == pod.me()).unwrap();
+        assert!(to_pod.epoch, "wrapped to the long-lived key");
+        assert_eq!(currents_core::b64u(&to_pod.target.x), x);
+        assert!(to_pod.target.kem.is_some());
     }
 
     /// v1 closes by the mail's own date, so a held send dated past the instant is never sealed v1 (#72).

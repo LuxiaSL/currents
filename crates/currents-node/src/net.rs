@@ -701,18 +701,9 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             tracing::warn!("refused hybrid encryption key from {}: {e:#}", peer.fmt_short());
         }
     }
-    // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
-    let (known, members) = (node.known_identities(), node.members.read().unwrap().clone());
-    for record in trust.kems.iter().take(MAX_KEMS) {
-        let hybrid = parse_key(&record.key).ok().and_then(|k| node.kel_view().hybrid_key(&k));
-        let checked = record.verify(&members, hybrid.as_ref()).and_then(|(key, _, bound)| {
-            anyhow::ensure!(known.contains(&key), "not an identity this node knows");
-            node.store.put_identity_kem(record, bound)
-        });
-        if let Err(e) = checked {
-            tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
-        }
-    }
+    // Every six-hour record before any identity's: `Node::wrap_targets` relies on this order, so that a message written
+    // meanwhile does not go to a node's long-lived key.
+    let members = node.members.read().unwrap().clone();
     let member_nodes: std::collections::HashSet<_> = members.node_keys().into_iter().collect();
     for record in trust.hybrid_keys.iter().take(MAX_HYBRID_KEYS) {
         let checked = parse_key(&record.node).and_then(|n| {
@@ -722,6 +713,18 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
         });
         if let Err(e) = checked {
             tracing::debug!("refused a relayed hybrid key record from {}: {e:#}", peer.fmt_short());
+        }
+    }
+    // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
+    let known = node.known_identities();
+    for record in trust.kems.iter().take(MAX_KEMS) {
+        let hybrid = parse_key(&record.key).ok().and_then(|k| node.kel_view().hybrid_key(&k));
+        let checked = record.verify(&members, hybrid.as_ref()).and_then(|(key, _, bound)| {
+            anyhow::ensure!(known.contains(&key), "not an identity this node knows");
+            node.store.put_identity_kem(record, bound)
+        });
+        if let Err(e) = checked {
+            tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
         }
     }
 }
@@ -2102,6 +2105,30 @@ mod tests {
     fn day_anchor(seed: &Seed, network: &str, day: &str, hash: &str, ms: i64) -> currents_core::anchor::Anchor {
         let key = currents_core::sigs::KeyPair::new(seed.clone(), currents_core::sigs::SUITE_HYBRID).unwrap();
         currents_core::anchor::Anchor::sign(&key, network, day, hash, &currents_core::ts_from_millis(ms))
+    }
+
+    /// A node's six-hour record is stored before its identity's, for the peer itself and for a node it passes on.
+    #[test]
+    fn six_hour_keys_are_stored_before_identity_keys() {
+        use currents_core::node_key::{NodeHybridKey, ROTATION_MS};
+        let (mac, pod, ops, _) = crate::node::tests::sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = currents_core::now_millis().div_euclid(ROTATION_MS);
+        let hybrid = |n: &Node| NodeHybridKey::issue(&n.seed, &network, epoch, &Seed::generate());
+        mac.store.conn().execute_batch("DELETE FROM identity_kems; DELETE FROM node_hybrid_keys;
+            CREATE TRIGGER six_hour_first BEFORE INSERT ON identity_kems
+            WHEN NOT EXISTS (SELECT 1 FROM node_hybrid_keys WHERE node = NEW.key)
+            BEGIN SELECT RAISE(ABORT, 'the identity key came first'); END;").unwrap();
+        let trust = Resp {
+            hybrid_key: Some(hybrid(&pod)),
+            hybrid_keys: vec![hybrid(&ops)],
+            kems: [&pod, &ops].map(|n| n.seed.kem_record(None)).to_vec(),
+            ..Default::default()
+        };
+        let peer = EndpointId::from_bytes(&pod.seed.public()).unwrap();
+        take_keys(&mac, peer, &network, &trust, currents_core::now_millis());
+        let stored: i64 = mac.store.conn().query_row("SELECT count(*) FROM identity_kems", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 2, "an identity's key was stored before its node's six-hour key");
     }
 
     /// A session that panics (or is stopped) leaves its peer free for the next one.
