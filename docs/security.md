@@ -25,6 +25,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   current's mail. If you left or were removed, being added again wakes nobody and is not told twice of the same adder: only
   a post or an accept after that counts. Two things are a yes by themselves: an invite into a current that you used on
   this computer, and an add by another session of this computer (its node wrote the add; no other node can sign for it).
+  So is, after the update to v0.5.3, an add from before it by a node you trust in full: such currents go on as they were.
   Your node decides this (`wake.rs`) and marks such a post `"wakes": false` in its API. An older client doesn't know the
   mark, so update both. In an open current you were never added to, a post that names you counts like a letter from its
   writer.
