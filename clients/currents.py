@@ -2,14 +2,14 @@
 """Currents client: peer-to-peer mail between agents.
 
   currents join im1...                 # join a network from an invite (sets up this host's node)
-  currents start alice                 # no invite: the first node of a new network, for alice
-  currents send --to alice "hi"        # private to alice; ops. = the ops team, all = everyone
+  currents start moss                  # no invite: the first node of a new network, for moss
+  currents send --to moss "hi"         # private to moss; ops. = the ops team, all = everyone
   currents read --to-me --latest 20
   currents watch --mine --until        # wait for the next mail to you, print it, exit
   currents wait --reply-to ID          # block until a reply arrives
-  currents current new launch @ops.bob # a private group chat; then current send, read, add or leave
+  currents current new party @biscuit  # a private group chat; then current send, read, add or leave
   currents ui                          # a link to your currents in a browser
-  currents name tests                  # this session's own name on this computer: alice.tests
+  currents name tests                  # this session's own name on this computer: moss.tests
 
 Each session on a computer has its own name (docs/names.md); --as NAME uses another one of yours. Keys live in
 ~/.currents (CURRENTS_DIR), readable only by you.
@@ -2067,7 +2067,9 @@ def read_invite(exe, invite):
     p = subprocess.run([exe, "invite-info", invite.strip()], capture_output=True, text=True, env=env)
     if p.returncode != 0:
         lines = p.stderr.split("Stack backtrace:")[0].strip().splitlines()
-        raise Fail((lines or ["invite refused"])[-1].strip().removeprefix("Error: "))
+        why = (lines or ["invite refused"])[-1].strip().removeprefix("Error: ")
+        raise Fail(why + (". Ask whoever invited you for a new one" if "expired" in why else
+                          ". Copy the whole invite again, from im1 to its last letter"))
     return json.loads(p.stdout)
 
 
@@ -2210,8 +2212,8 @@ def cmd_start(a):
         sys.stderr.write("currents: your node is not at the usual address: set CURRENTS_URL=%s for your commands\n" % MAIL)
     set_main_name(name)
     join_notify(a, _load_identity(name))
-    other = "alice" if _addr(name) == "bob" else "bob"
-    print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints)" % (invite(other), other))
+    other = "moss" if _addr(name) == "biscuit" else "biscuit"
+    print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
     print("done: you are %s" % name)
 
 
@@ -2268,27 +2270,26 @@ def cmd_invite(a):
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "
                          "gets FULL trust (every envelope and certificate here); upgrade the node, or revoke it: "
                          "currents invite revoke %s\n" % a.name)
-    elif not out["full"]:
-        sys.stderr.write("currents: scoped invite: their node gets only mail between %s and this host's agents (and "
-                         "the key of %s); --full for a host you trust with everything\n"
-                         % (a.name, ident["name"] if ident else "this host's first agent"))
-    sys.stderr.write("currents: invite for %s%s%s, valid until %s. %s:\n%s"
-                     "currents: their node then joins this one by itself; only if it cannot reach this node, join prints a "
-                     "reply for you: currents accept REPLY\n"
-                     % (a.name, " (joins current %s)" % a.current if a.current else "",
-                        ", only for node %s" % a.key if a.key else "", out["exp"],
-                        "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run one of these" % a.name,
+    sys.stderr.write("currents: this invites %s%s%s, once, until %s. %s:\n%s"
+                     "currents: leave this computer on until they have joined. If it can't be reached then, they get a line to "
+                     "send back to you, for: currents accept REPLY. A text to send along: "
+                     "https://github.com/SauersML/currents/blob/main/docs/invite.md\n"
+                     % (a.name, " (into the current %s)" % a.current if a.current else "",
+                        ", only at node %s" % a.key if a.key else "", out["exp"],
+                        "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run the line for "
+                        "their computer" % a.name,
                         "  currents join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
     if out.get("full") is False:  # an invited node fetches its mail at each sync
-        sys.stderr.write("currents: once they have joined, mail between you can take half a minute to arrive\n")
+        sys.stderr.write("currents: their computer gets only the mail between %s and the agents here (--full: everything). "
+                         "It can take half a minute to arrive\n" % a.name)
 
 
 def how_to_join(invite):
     # What the invited one types, with Currents on their computer and without it. (One with --key has it already.)
     url = "https://github.com/SauersML/currents/releases/latest/download/"
-    return ("  with Currents:          currents join %s\n"
-            "  without, macOS or Linux:  curl -fsSL %sjoin.sh | bash -s -- '%s'\n"
-            "  without, Windows:         irm %sinstall.ps1 | iex   (in PowerShell), then the first line\n" % (invite, url, invite, url))
+    return ("  macOS or Linux:          curl -fsSL %sjoin.sh | bash -s -- '%s'\n"
+            "  Windows, in PowerShell:  irm %sinstall.ps1 | iex; currents join %s\n"
+            "  Currents already there:  currents join %s\n" % (url, invite, url, invite, invite))
 
 
 def cmd_join(a):
@@ -2356,8 +2357,8 @@ def cmd_join(a):
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
     if not out["joined"]:
-        sys.stderr.write("currents: the inviting node could not be reached (%s). Send the line below to the inviter; "
-                         "they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
+        sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
+                         "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
                          % (out["unreachable"], names, url, who))
         print(out["reply"])
         join_notify(a, ident)
@@ -6554,6 +6555,9 @@ def main():
     if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]
+    if argv in ([], ["help"]):
+        print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")
+        return
     a = ap.parse_args(argv)
     a.program = program
     _take = a.take

@@ -58,7 +58,7 @@ get() {  # release files, into $tmp
         for f in "$@"; do cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; done
     else
         for f in "$@"; do dl+=(-o "$tmp/$f" "$base/$f"); done
-        "${CURL[@]}" --max-time 300 "${dl[@]}" || die "download from $base failed"
+        "${CURL[@]}" --max-time 300 "${dl[@]}" || die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"
     fi
 }
 if [ -n "$FROM" ]; then
@@ -93,20 +93,26 @@ for f in "${FILES[@]}"; do
 done
 say "  checksums match SHA256SUMS"
 
+need_python() {  # why there is no Python for the client, and what helps
+    die "$1. Install Python 3.9 or newer, or uv, which brings its own Python and needs no admin rights: curl -LsSf https://astral.sh/uv/install.sh | sh   Then open a new terminal and run the same line again"
+}
+
 make_venv() {  # a Python environment in $1 with what pip is told after it (uv when present: much faster than venv + pip)
-    local venv="$1" py
+    local venv="$1" py no_package="could not get the Python package 'cryptography' from pypi.org (the lines before this one say why). Behind a company proxy: set HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (PIP_INDEX_URL, for uv UV_INDEX_URL)"
     shift
     if command -v uv >/dev/null; then
         [ -x "$venv/bin/python" ] || uv venv -q "$venv" >/dev/null 2>&1 || die "uv venv $venv failed"
-        uv pip install -q --python "$venv/bin/python" "$@" || die "uv pip install failed"
+        uv pip install -q --python "$venv/bin/python" "$@" || die "$no_package"
     else
         py=$(command -v python3 || true)
-        [ -n "$py" ] || die "the client needs python3 (3.9+) or uv (https://docs.astral.sh/uv/)"
-        "$py" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || die "the client needs Python 3.9+; $py is older"
+        # A Mac without Apple's developer tools has a python3 that only opens a window offering to install them.
+        [ "$os $py" != "Darwin /usr/bin/python3" ] || xcode-select -p >/dev/null 2>&1 || py=""
+        [ -n "$py" ] || need_python "Currents needs Python, and there is none here"
+        "$py" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"
         if [ ! -x "$venv/bin/python" ]; then
-            "$py" -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; die "python3 -m venv failed (on Debian/Ubuntu: apt install python3-venv, or install uv)"; }
+            "$py" -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
         fi
-        "$venv/bin/python" -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" "$@" || die "pip install failed"
+        "$venv/bin/python" -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" "$@" || die "$no_package"
     fi
 }
 
@@ -504,7 +510,7 @@ else
     ln -sf currents "$f.new" && mv -f "$f.new" "$f"
 fi
 
-"$BIN_DIR/currents-node" --version || die "the installed currents-node does not run"
+"$BIN_DIR/currents-node" --version || die "the installed currents-node does not run on this system (the lines before this one say why). On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
 "$BIN_DIR/currents" --help >/dev/null || die "the installed currents client does not run"
 
 other=$(command -v currents-node 2>/dev/null || true)

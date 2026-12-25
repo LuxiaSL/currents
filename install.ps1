@@ -42,10 +42,11 @@ function Get-ReleaseFile([string]$f) {
 
 # A Python environment in $venv with what pip is told in $what (uv when present: much faster than venv + pip).
 function New-Venv([string]$venv, [string[]]$what) {
+    $noPackage = "could not get the Python package 'cryptography' from pypi.org. Behind a company proxy: set `$env:HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (`$env:PIP_INDEX_URL, for uv `$env:UV_INDEX_URL)"
     $vpy = Join-Path $venv "Scripts\python.exe"
     if (Get-Command uv -ErrorAction SilentlyContinue) {
         if (-not (Test-Path $vpy) -and (Quiet uv @("venv", "-q", $venv)) -ne 0) { Die "uv venv $venv failed" }
-        if ((Quiet uv (@("pip", "install", "-q", "--python", $vpy) + $what)) -ne 0) { Die "uv pip install failed" }
+        if ((Quiet uv (@("pip", "install", "-q", "--python", $vpy) + $what)) -ne 0) { Die $noPackage }
     } else {
         if (-not (Test-Path $vpy)) {
             # python.exe may be the Microsoft Store stub, which runs nothing: try each candidate.
@@ -56,9 +57,9 @@ function New-Venv([string]$venv, [string[]]$what) {
                 if ((Quiet $cand[0] ($pargs + @("-c", "import sys; sys.exit(sys.version_info < (3, 9))"))) -ne 0) { continue }
                 if ((Quiet $cand[0] ($pargs + @("-m", "venv", $venv))) -eq 0) { $made = $true; break }
             }
-            if (-not $made) { Die "the client needs Python 3.9+ (python.org or: winget install Python.Python.3.12) or uv" }
+            if (-not $made) { Die "Currents needs Python 3.9 or newer, and there is none here. This installs it without admin rights: winget install --scope user Python.Python.3.12   (or take it from https://www.python.org). Then open a new PowerShell and run the same line again" }
         }
-        if ((Quiet $vpy (@("-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip")) + $what)) -ne 0) { Die "pip install failed" }
+        if ((Quiet $vpy (@("-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip")) + $what)) -ne 0) { Die $noPackage }
     }
 }
 

@@ -36,6 +36,7 @@ LOG="$IM/join.log"
 
 INVITE="" START="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM=""
 die() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; exit 1; }
+no() { printf 'currents: error: %s. Nothing was changed.\n' "$*" >&2; exit 1; }   # before anything is done, so without a log
 say() { printf 'currents: %s\n' "$*"; printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -47,11 +48,18 @@ while [ $# -gt 0 ]; do
         --ref) REF="${2:?--ref needs a tag, such as v0.5.2}"; shift 2 ;;
         --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | grep '^#' 2>/dev/null || echo "usage: join.sh INVITE [options]"; exit 0 ;;
-        -*) die "unknown option $1" ;;
-        *) [ -z "$INVITE" ] || die "one invite only"; INVITE="$1"; shift ;;
+        -*) no "unknown option $1" ;;
+        *) [ -z "$INVITE" ] || no "one invite only"; INVITE="$1"; shift ;;
     esac
 done
-[ -z "$INVITE" ] || [ -z "$START" ] || die "either an invite or --start NAME, not both"
+[ -z "$INVITE" ] || [ -z "$START" ] || no "either an invite or --start NAME, not both"
+AGAIN="Copy the whole invite again, from im1 to its last letter, and keep the quotes around it"
+case "$INVITE" in
+    ""|im1*) ;;
+    imr1*) no "this is a reply, not an invite. Whoever invited you runs: currents accept REPLY" ;;
+    *) no "this is not an invite: one begins with im1. $AGAIN" ;;
+esac
+case "${INVITE#im1}" in *[!A-Za-z0-9]*) no "this is not a whole invite. $AGAIN" ;; esac   # im1... of the examples, too
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
@@ -84,6 +92,8 @@ else
     run bash "$inst" ${args[@]+"${args[@]}"} || die "install.sh failed: $(why)"
     grep -E '^  (signature is right|not checked|v[0-9].* is from before)' "$LOG" | tail -n 1 | sed 's/^ */currents: /' || true
 fi
+TYPED=$CMD   # what to type here now: a new terminal has the folder in its PATH, this one perhaps not
+case ":$PATH:" in *":$BIN_DIR:"*) ;; *) TYPED=$(printf %q "$BIN_DIR/$CMD") ;; esac
 export PATH="$BIN_DIR:$PATH"
 IMC="$BIN_DIR/$CMD"
 NODE_BIN="$BIN_DIR/$CMD-node"
@@ -98,10 +108,12 @@ c=json.load(open(sys.argv[1])); a=c.get("api_listen","127.0.0.1:8787").replace("
 urllib.request.urlopen("http://%s/api/node"%a, timeout=2).read()' "$CONFIG" >/dev/null 2>&1
 }
 names_of_invite() {  # the invite's names, one per line (also checks its signature and expiry)
-    "$NODE_BIN" invite-info "$1" 2>>"$LOG" | pyq 'import json,sys; print("\n".join(json.load(sys.stdin)["names"]))'
+    local i
+    i=$("$NODE_BIN" invite-info "$1" 2>>"$LOG") && printf '%s' "$i" | pyq 'import json,sys; print("\n".join(json.load(sys.stdin)["names"]))'
 }
 inviter_of_invite() {  # who the self-test mails: the inviting agent, else the inviting host's first exact name
-    "$NODE_BIN" invite-info "$1" 2>>"$LOG" | pyq 'import json,sys
+    local i
+    i=$("$NODE_BIN" invite-info "$1" 2>>"$LOG") && printf '%s' "$i" | pyq 'import json,sys
 i=json.load(sys.stdin); print(i.get("from") or next((n for n in i["node"]["names"] if not n.endswith(".")), ""))'
 }
 my_name() {  # the identity here that the invite's names give, if one exists
@@ -147,7 +159,10 @@ elif [ -n "$START" ]; then
     say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
 else
     [ -n "$INVITE" ] || die "usage: join.sh INVITE (the im1... line you were sent), or without one: join.sh --start NAME"
-    [ ${#NAMES[@]} -gt 0 ] || die "the invite was refused: $(tail -n 1 "$LOG" | sed 's/^Error: //')"
+    if [ ${#NAMES[@]} = 0 ]; then
+        why=$(tail -n 1 "$LOG" | sed 's/^Error: //')
+        case "$why" in *expired*) die "$why. Ask whoever invited you for a new one" ;; *) die "the invite was refused: $why. $AGAIN" ;; esac
+    fi
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
@@ -156,7 +171,7 @@ else
     tail -n "+$((lines + 1))" "$LOG" | by_hand
     printf '%s\n' "$jout" >>"$LOG"
     if ! printf '%s\n' "$jout" | grep -q '^joined as '; then
-        printf 'currents: error: the inviting node could not be reached. Send your inviter this reply line; they run "currents accept REPLY", then re-run this command:\n%s\n' "$jout" >&2
+        printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. Send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
         exit 1
     fi
     NAME=$(my_name "${NAMES[@]}")
@@ -311,7 +326,7 @@ if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     fi
 fi
 [ -n "$tools" ] && say "mail tool (MCP) for:$tools; restart the agent's session to load it" \
-    || say "no Claude Code or Codex here; use the CLI: $CMD --as $NAME send --to NAME \"text\""
+    || say "no Claude Code or Codex found here, so only the commands are set up. Another agent program: https://github.com/$REPO/blob/main/docs/set-up-your-agent.md"
 
 # 5. Self-test: the test address must be known here (the nodes have synced), then one mail to it.
 [ -z "$START" ] || TEST=0   # nobody to mail yet
@@ -336,7 +351,7 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     say "self-test: mail to $TEST_TO stored and on its way"
 fi
 
-[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: $CMD send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
-other=bob; [ "$NAME" != bob ] || other=alice
-[ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints)"
+[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
+other=biscuit; [ "$NAME" != biscuit ] || other=moss
+[ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints for their computer)"
 printf 'done: you are %s\n' "$NAME"
