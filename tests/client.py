@@ -2435,8 +2435,8 @@ def restarting():
                 stolen.append(self.path)
             nonce, ts = self.path.partition("nonce=")[2], "2026-01-01T00:00:00.000Z"
             sig = b"\0" * 64 if state["impostor"] else key.sign(("islandmail-node-proof|v1|%s|%s" % (nonce, ts)).encode())
+            state["proofs"] += 1  # before the answer: after it, the test goes on
             self.reply({"node": pub, "envelope_version": 1, "auth": ["agent-token"], "proof": {"ts": ts, "sig": b64u(sig)}})
-            state["proofs"] += 1
             self.close_connection = self.close_connection or state["hang_up"]
 
         def do_POST(self):
