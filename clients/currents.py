@@ -4505,12 +4505,12 @@ def claude_hook_names_or_none(folder):
 def cmd_notify_on(a):
     # The one way for every program: in a session, waking for that session; elsewhere the program is named.
     if getattr(a, "may_send", False):
-        person_only("--may-send")
         if a.harness != "codex":
             raise Fail("--may-send is for Codex: currents notify on codex --may-send")
         new = codex_may_send(codex_config(), True)
-        print("Codex lets every agent in it send and answer mail without asking you%s. To take that back: "
-              "currents notify off --may-send" % (", in windows you open from now on" if new else " already"))
+        print("%s for every Codex session on this computer%s: its agents send and answer mail without Codex asking its user. "
+              "To take that back: currents notify off --may-send" % (
+                  ("Changed", " opened from now on") if new else ("It is so already", "")))
         if not a.id:
             return
     key = this_session()[0] or ""
@@ -4571,11 +4571,6 @@ def names_set_up(program):
     except (Fail, OSError):
         return []
     return [n for n in identities_here() if n in found]
-
-
-def person_only(what):
-    if this_session()[0]:
-        raise Fail("%s is for the person at this computer: run it in a terminal, outside of any agent's session" % what)
 
 
 def codex_asks_again():
