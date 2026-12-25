@@ -1320,7 +1320,7 @@ fn offered(node: &Node, id: &str, version: u64) -> Result<()> {
         if open > 0 { continue; }
         let (place, title) = place(current);
         news_notice(node, &a.name, &format!("{} would like to have you in {place}, which is for finding people. Nobody there sees you unless you \
-            say so later. To take part: currents current accept {0}   To say no: currents current leave {0}{title}", shown_name(creator_of(current).unwrap_or("")), typed(current)));
+            say so later. To take part: currents current accept {1}   To say no: currents current leave {1}{title}", shown_name(creator_of(current).unwrap_or("")), typed(current)));
     }
     Ok(())
 }

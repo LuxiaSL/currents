@@ -979,7 +979,7 @@ mod vouched_tests {
         }
         for (a, b) in [(&n.mac, &ops), (&ops, &n.mac)] {
             for c in a.store.certs_at(None, i64::MAX).unwrap() { let _ = b.take_cert(&c); }
-            for r in a.kem_records() { b.store.put_identity_kem(&r, false).unwrap(); }
+            for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
         }
         ops.refresh();
         let id = "h.bob/plan";
@@ -1072,7 +1072,7 @@ mod vouched_tests {
         pod.certify_identities();
         for (a, b) in [(&n.mac, &pod), (&pod, &n.mac)] {
             for c in a.store.certs_at(None, i64::MAX).unwrap() { let _ = b.take_cert(&c); }
-            for r in a.kem_records() { b.store.put_identity_kem(&r, false).unwrap(); }
+            for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
         }
         let dana = pod.verify(&token(&seed, "dana", &pod)).unwrap();
         (pod, dana, seed)
