@@ -556,14 +556,8 @@ impl Node {
         self.hybrid_key.read().unwrap().as_ref().filter(|k| k.epoch == epoch).cloned()
     }
 
-    /// The signed ML-KEM key records this node answers sync `certs` with: its identity's, every agent identity's it
-    /// holds, then the ones it has from peers. Each is signed by its own identity, so passing them on needs no trust,
-    /// and a writer gets the key of a reader whose node it does not sync with (a vouched agent's home) through the
-    /// nodes between them.
-    ///
-    /// `of`: only of these keys.
-    pub fn kem_records(&self, of: Option<&HashSet<PublicKey>>) -> Vec<currents_core::kem::IdentityKem> {
-        let wanted = |k: &PublicKey| of.is_none_or(|of| of.contains(k));
+    /// The ML-KEM records of this node's identity and of every agent identity it holds.
+    fn own_kem_records(&self) -> Vec<currents_core::kem::IdentityKem> {
         let bound = self.bound_network(&self.members.read().unwrap());
         let view = self.kel_view();
         let held = self.held();
@@ -577,11 +571,30 @@ impl Node {
                 let at = (seed.public(), hybrid, bound.clone());
                 let record = issued.remove(&at).or_else(|| in_use.get(&at).cloned())
                     .unwrap_or_else(|| currents_core::kem::IdentityKem::issue(seed, hybrid, bound.as_deref()));
-                if wanted(&at.0) { out.push(record.clone()); }
+                out.push(record.clone());
                 in_use.insert(at, record);
             }
             *issued = in_use;
         }
+        out
+    }
+
+    /// A digest of all that decides which key records a peer with use for those of `keys` is given.
+    pub(crate) fn records_at(&self, keys: &HashSet<PublicKey>, epoch: i64) -> crate::key_records::Id {
+        crate::key_records::id(&(self.store.key_records_version(), epoch, crate::key_records::known(keys), self.hybrid_key_in_use(),
+                                 self.own_kem_records()))
+    }
+
+    /// The signed ML-KEM key records this node answers sync `certs` with: its identity's, every agent identity's it
+    /// holds, then the ones it has from peers. Each is signed by its own identity, so passing them on needs no trust,
+    /// and a writer gets the key of a reader whose node it does not sync with (a vouched agent's home) through the
+    /// nodes between them.
+    ///
+    /// `of`: only of these keys.
+    pub fn kem_records(&self, of: Option<&HashSet<PublicKey>>) -> Vec<currents_core::kem::IdentityKem> {
+        let wanted = |k: &PublicKey| of.is_none_or(|of| of.contains(k));
+        let mut out = self.own_kem_records();
+        out.retain(|r| parse_key(&r.key).is_ok_and(|k| wanted(&k)));
         let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
         let mut known: Vec<String> = self.known_identities().iter().filter(|k| wanted(k)).map(fmt_key).filter(|k| !seen.contains(k)).collect();
         known.sort();
@@ -873,6 +886,7 @@ impl Node {
             *members = list.clone();
             self.publish(accepted);
         }
+        self.keys_given.lock().unwrap().keep_only(|k| list.is_node(k));
         self.rebind();
         self.note_guests();
         for m in &list.members {
@@ -2176,7 +2190,7 @@ impl Node {
         let scope = scoped.then(|| {
             // Its node's key and the keys of the agents it is home to: what mail sealed to it is wrapped to.
             let keys: Vec<String> = std::iter::once(fmt_key(peer))
-                .chain(self.agents().iter().filter(|a| a.homes.contains(peer)).map(|a| fmt_key(&a.key))).collect();
+                .chain(self.roster.read().unwrap().iter().filter(|a| a.homes.contains(peer)).map(|a| fmt_key(&a.key))).collect();
             crate::store::Served::scope_for(&fmt_key(peer), &keys)
         });
         crate::store::Served { scope, ..self.served() }
