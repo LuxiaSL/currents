@@ -4593,11 +4593,11 @@ def opencode_here():
     return bool(opencode_ours() or env_var("SESSION_PID") or any(waiter_pid(n, "opencode") for n in identities_here()))
 
 
-def opencode_changed(plugin, config):
+def opencode_changed(plugin, config, removing=False):
     # Somebody's changes to our plugin file aren't lost when it is rewritten or removed: they stay beside it, under a name that
     # OpenCode doesn't load. Returns a line that says so, or None. Its config has the hash of what we wrote.
-    if os.path.islink(plugin):
-        return None  # only the link goes
+    if removing and os.path.islink(plugin):
+        return None  # only the link goes; writing goes through it, into the file it leads to
     with open(plugin, "rb") as f:
         code = f.read()
     try:
@@ -4662,7 +4662,7 @@ def remove_opencode(name):
     plugin, config, skill = opencode_paths()
     if not opencode_ours() or name and read_settings(config, need_hooks=False).get("name") != name:
         return []
-    kept = opencode_changed(plugin, config)
+    kept = opencode_changed(plugin, config, removing=True)
     for f in (plugin, config):
         if os.path.lexists(f):
             os.unlink(f)
@@ -4982,6 +4982,9 @@ def cmd_notify_off(a):
             sys.stderr.write("currents: left the OpenCode plugin alone: %s\n" % e)
         for line in left:
             print(line)
+        name = main_name()
+        if left and name and name not in names:  # its config didn't say whose it was: a later join leaves it off, too
+            notify_off(name, everybody=True)
         if not names and not left:
             print("notifications are on for no name here")
         return

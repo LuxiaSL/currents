@@ -2399,6 +2399,7 @@ def opencode():
                 os.unlink(config)
             rc, out = cl("off", "--all")
             assert rc == 0 and "removed the OpenCode plugin" in out and os.listdir(os.path.dirname(plugin)) == [], out
+            assert im.notify_is_off("moss"), "a later join leaves it off"
         # Changed by somebody: that version stays beside it, when it is removed and when it is written anew.
         for args in (("off", "--all"), ("install", "opencode")):
             rc, out = cl("install", "opencode")
@@ -2414,6 +2415,25 @@ def opencode():
                 assert f.read().endswith("// mine\n")
             os.unlink(os.path.join(os.path.dirname(plugin), x))
         assert cl("off", "--all")[0] == 0 and os.listdir(os.path.dirname(plugin)) == []
+        if os.name != "nt":
+            # A link: install writes through it, so what was changed there is kept; off takes only the link.
+            rc, out = cl("install", "opencode")
+            elsewhere = os.path.join(d, "mine.js")
+            os.rename(plugin, elsewhere)
+            os.symlink(elsewhere, plugin)
+            with open(elsewhere, "a", encoding="utf-8") as f:
+                f.write("// mine\n")
+            rc, out = cl("install", "opencode")
+            assert rc == 0 and "is kept as" in out and os.path.islink(plugin), out
+            with open(plugin + ".changed", encoding="utf-8") as f:
+                assert f.read().endswith("// mine\n")
+            os.unlink(plugin + ".changed")
+            with open(elsewhere, "a", encoding="utf-8") as f:
+                f.write("// again\n")
+            rc, out = cl("off", "--all")
+            assert rc == 0 and os.listdir(os.path.dirname(plugin)) == [], out
+            with open(elsewhere, encoding="utf-8") as f:
+                assert f.read().endswith("// again\n")
         with open(plugin, "wb") as f:
             f.write(b"\xff\xfe theirs")
         rc, out = cl("off", "--all")
