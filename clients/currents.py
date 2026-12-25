@@ -897,9 +897,10 @@ def change_trust(path, change):
             _node_info.pop(MAIL, None)
             trust["seq"] = max(int(trust.get("seq") or 0), int(node_info().get("members_seq") or 0)) + 1
             with open(path, "rb") as f:
-                if f.read() == raw:
-                    write_private(path, json.dumps(trust, indent=1))
-                    break
+                same = f.read() == raw
+            if same:  # closed by now: Windows replaces no file that is open, here either
+                write_private(path, json.dumps(trust, indent=1))
+                break
         time.sleep(0.1)
     else:
         raise Fail("the trust file %s keeps changing, so it was left as it is; try again" % path)
@@ -1427,7 +1428,10 @@ def http_error(e):
             msg = json.loads(e.read(8192)).get("error") or e.reason
         except (ValueError, AttributeError, HTTPException):
             msg = e.reason
-    return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, msg))
+    # One line of ours; what the node puts below it (another computer's words) stays quoted.
+    first, *more = _BREAKS.split(str(msg))
+    return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, _one_line(first))
+                + "".join("\n> " + _one_line(l.removeprefix("> ")) for l in more if l.strip()))
 
 
 def http(method, url, body=None, headers=None, raw=False, timeout=60):
@@ -1684,13 +1688,15 @@ _NOT_HEADER = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
-# Characters nobody sees: anywhere, and (in writing that needs them elsewhere) between two ASCII characters.
-_UNSEEN = re.compile("[\u00ad\u115f\u1160\u17b4\u17b5\u180e\u200b\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0\U000e0000-\U000e007f]"
-                     "|(?<=[ -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[ -~])")
+# Characters nobody sees: some go anywhere; those that some writing and emoji need go between two ASCII characters, once
+# the others are gone. The node does the same (node.rs one_line).
+_UNSEEN = re.compile("[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u200b\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0"
+                     "\U000e0000-\U000e007f\U000e0100-\U000e01ef]")
+_JOINERS = re.compile("(?<=[ -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[ -~])")
 
 
 def _one_line(s):
-    return _UNSEEN.sub("", _BIDI.sub("", _NOT_HEADER.sub(" ", str(s))))
+    return _JOINERS.sub("", _UNSEEN.sub("", _BIDI.sub("", _NOT_HEADER.sub(" ", str(s)))))
 
 
 # Names from outside. A line of the mailbox's own holds only a plain one: letters, digits and . _ @ / : + # * - without
@@ -1726,18 +1732,12 @@ def where_of(m):
     return titled("current", named_current(m)) if named_current(m) else titled("thread", m.get("thread", ""))
 
 
-def check_new_thread(ident, name):
-    # A new thread gets a plain name; one that is there already is written to under whatever name it has.
-    if is_plain(name) or api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"thread": name, "latest": 1}))["messages"]:
-        return
-    raise Fail("nothing was sent: a new thread's name is up to 100 of A-Z a-z 0-9 . _ @ / : + # * - without spaces, for "
-               "example garden-plan. To answer in an older thread: currents reply ID TEXT")
-
-
 # Tags that programs around a model use for their own words. In a notice, which such a program puts into the
 # conversation itself, their "<" is shown as "[<]". The stored letter stays as it is (get --json).
 _HARNESS = re.compile(r"[<\uff1c\ufe64](?=\s*/?\s*(?:\||[a-z][a-z0-9]*[-_:][a-z]|(?:system|user|assistant|human|developer|channel|"
-                      r"invoke|instructions?|function|tool|thinking|result|output)(?:[\s/>|]|$)))", re.I)
+                      r"invoke|instructions?|function|tool|thinking|result|output)(?:[\s/>|]|$)))".replace(
+                          r"[\s", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000").replace(
+                          r"\s*", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*"), re.I | re.A)
 
 
 def _notice_line(s):
@@ -1911,8 +1911,6 @@ def cmd_send(a):
         return current_post(ident, dm_id(ident["name"], a.to), text, a.file)
     if mode == "private":
         check_known(ident, [n for n in a.to.replace(",", " ").split() if not n.endswith(".") and _addr(n) not in ("all", "*") and "@" not in n])
-    if a.thread:
-        check_new_thread(ident, a.thread)
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
     print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
@@ -2155,8 +2153,8 @@ def legacy_post(ident, to, thread, text, files, mode, current=None, reply_to=Non
 def ago(ts):
     try:
         t = datetime.datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
-    except ValueError:
-        return ts
+    except (TypeError, ValueError):
+        return "?"
     s = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds()
     if s < 45:
         return "just now"
@@ -2299,7 +2297,17 @@ def read_invite(exe, invite):
         why = (lines or ["invite refused"])[-1].strip().removeprefix("Error: ")
         raise Fail(why + (". Ask whoever invited you for a new one" if "expired" in why else
                           ". Copy the whole invite again, from im1 to its last letter"))
-    return json.loads(p.stdout)
+    inv = json.loads(p.stdout)
+    check_invite_words(inv)
+    return inv
+
+
+def check_invite_words(inv):
+    # The inviter chose these, and join prints them in lines of its own. An older node binary doesn't check them.
+    who, current = inv.get("from"), named_current(inv)
+    if (who and not (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", who) and not who.endswith("."))) \
+            or (current and not is_plain(current)) or not all(re.fullmatch(r"[!-~]+", r) for r in inv.get("relay") or []):
+        raise Fail("this invite holds words where a name belongs, so nothing was set up. Ask whoever invited you for a new one")
 
 
 def node_up():
@@ -2831,6 +2839,12 @@ def autostart_after(a, config):
         sys.stderr.write("currents: %s\n" % set_autostart(config, a.keep_proxy_password, a.bin))
 
 
+def join_refusal(said):
+    # The inviting node's words stand on a quoted line. An older node of ours puts them in its own line.
+    ours, refused, why = said.partition("the inviting node refused: ")
+    return ours + refused.rstrip() + "\n> " + _one_line(why)[:300] if refused else said
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
     inv = read_invite(node_exe(a), a.invite)
@@ -2865,16 +2879,16 @@ def cmd_join(a):
         out = owner_step("join", config, a.invite.strip(), {"invite": a.invite.strip(), "wait_s": a.wait},
                          timeout=a.wait + 45)
     except Fail as e:
-        raise Fail(str(e).removeprefix("503 /api/joins: ")) from None
+        raise Fail(join_refusal(str(e).removeprefix("503 /api/joins: "))) from None
     finally:
         waiting.cancel()
     n = out["inviter"]
-    notes = ["this node now trusts node %r (%s, names %s); trust file seq %d"
-             % (n["name"], n["key"], ", ".join(n["names"]) or "none", out["seq"])]
+    notes = ["this node now trusts node %s (%s, names %s); trust file seq %d"
+             % (_name(n["name"]), _name(n["key"]), _names(n["names"]) or "none", out["seq"])]
     if out["added_name"]:
         notes.append("this node may now certify %s" % ", ".join(out["names"]))
     if out["relay"].get("suggested"):
-        urls = " ".join(out["relay"]["suggested"])
+        urls = " ".join(map(_one_line, out["relay"]["suggested"]))
         notes.append("relay: the inviter suggests relays %s; this host keeps its own (add them to the trust file's "
                      "\"relays\" to use them)" % urls)
     if "n0" in out["relay"]["invite"] and "n0" not in out["relay"]["node"]:
@@ -2904,7 +2918,7 @@ def cmd_join(a):
         set_main_name(ident["name"])
     names = ", ".join(out["names"])
     url = "CURRENTS_URL=%s " % MAIL if MAIL != "http://127.0.0.1:8787" else ""
-    who = out["from"] or "THEIR-AGENT"
+    who = _name(out["from"]) if out["from"] else "THEIR-AGENT"
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
     if fresh:
@@ -2916,7 +2930,7 @@ def cmd_join(a):
         print(out["reply"])
         join_notify(a, ident)
         return
-    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (named_current(out), who)
+    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (_name(named_current(out)), who)
                                        if named_current(out) else ""))
     if out["from"] and ident:
         # One line in the inviter's inbox. Their agent's key reaches this node within seconds of the join.
@@ -2942,11 +2956,11 @@ def other_network(ident, network):
 def cmd_accept(a):
     out = owner_step("accept", a.config, a.reply.strip(), {"reply": a.reply.strip()})
     name = out["name"]
-    print("this node now trusts node %r (%s) for exactly %s%s; trust file seq %d"
-          % (out["node"]["name"], out["node"]["key"], name.replace(",", ", "),
+    print("this node now trusts node %s (%s) for exactly %s%s; trust file seq %d"
+          % (_name(out["node"]["name"]), _name(out["node"]["key"]), _names(name),
              " (scoped: only mail with those names)" if out.get("scoped") else "", out["seq"]))
     if named_current(out):
-        print("this node adds them to %s once their agent's key arrives" % named_current(out))
+        print("this node adds them to %s once their agent's key arrives" % _name(named_current(out)))
 
 
 def complete_joins(ident):
@@ -2966,8 +2980,6 @@ def cmd_current_send(a):
     asked = message(ident, a.reply_to) if a.reply_to else None
     # An answer to an open letter of that thread is for the same readers.
     everybody = a.open or bool(asked and asked.get("mode") == "members" and asked["thread"] == a.name.strip())
-    if everybody and not asked:
-        check_new_thread(ident, a.name.strip())
     current_post(ident, current_id(ident, a.name, post="open" if everybody else "private"), text, a.file,
                  reply_to=asked and asked["env"], everybody=everybody)
 
@@ -2995,7 +3007,7 @@ def show_current_header(ident, info):
     label = current_label(ident, info["id"])
     title = "" if info["id"].startswith("dm:") or is_plain(label) else "\n> current: " + _one_line(label)
     line = "%s · %s · %s: %s" % ("a current with the name quoted below" if title else label, _name(kind), who,
-                                 ", ".join(map(_name, info.get("members") or [])) or "none") + title
+                                 _names(info.get("members") or []) or "none") + title
     if info.get("topic"):
         line += "\n> topic: " + _one_line(info["topic"])
         hint = current_wake_hint(info["topic"])
@@ -3398,13 +3410,27 @@ def cmd_get(a):
         show(m)
 
 
+# Endings a saved attachment may keep; every other goes, and md becomes txt. The node (node.rs, ui.html) has the same list.
+SAVED_AS = "png|jpg|jpeg|gif|webp|pdf|txt|log|csv|tsv|json|zip|gz|tgz|tar|xz|7z|docx|xlsx|pptx|odt|ods|mp3|m4a|wav|ogg|flac|mp4|mov|webm"
+
+
+def saved_name(stem, name):
+    # The name a file from somebody else is saved under: ours, for theirs could be CLAUDE.md, .mcp.json or .envrc, which
+    # programs here read as instructions.
+    ending = re.search(r"\.([A-Za-z0-9]+)\Z", name or "")
+    ending = ending.group(1).lower() if ending else ""
+    ending = "txt" if ending in ("md", "markdown") else ending if ending in SAVED_AS.split("|") else ""
+    return "currents-" + stem + ("." + ending if ending else "")
+
+
 def cmd_download(a):
     ident = load_identity(a.as_)
     # A file's content hash, or a message id (any unique prefix) with ":N" or ":NAME" when it has several attachments.
-    ref, name = a.file_id, None
+    ref, name, stem = a.file_id, None, a.file_id[:12]
     if not re.fullmatch(r"[a-f0-9]{64}", ref):
         mid, _, pick = ref.partition(":")
-        files = message(ident, mid).get("files") or []
+        m = message(ident, mid)
+        files = m.get("files") or []
         if pick:
             chosen = [f for i, f in enumerate(files, 1) if pick == str(i) or pick == f["name"]]
         else:
@@ -3412,11 +3438,17 @@ def cmd_download(a):
         if len(chosen) != 1:
             raise Fail("message %s has %d attachments%s" % (mid, len(files), "; name one:\n" + "\n".join(
                 "%s:%d\n> %s" % (mid, i, _one_line(f["name"])) for i, f in enumerate(files, 1)) if files else ""))
-        ref, name = chosen[0]["id"], os.path.basename(_one_line(chosen[0]["name"])) or None
+        ref, name = chosen[0]["id"], chosen[0]["name"]
+        stem = "%s-%d" % (re.sub(r"[^A-Za-z0-9]", "", str(m.get("id") or mid))[:8], [f is chosen[0] for f in files].index(True) + 1)
     data = api(ident, "GET", "/api/files/%s?download=1" % ref, raw=True, timeout=300)
-    out = a.o or name or ref
-    write_private(out, data, create=True, create_dirs=False)
+    out = a.o or saved_name(stem, name)
+    try:
+        write_private(out, data, create=True, create_dirs=False)
+    except FileExistsError:
+        raise Fail("%s is there already, so nothing was saved; choose another name with -o" % out) from None
     print("saved %d bytes to %s" % (len(data), out))
+    if name:
+        print("> file: " + _one_line(name))
 
 
 def stream_messages(response):
@@ -7043,7 +7075,7 @@ def main():
     p = command(sub, "get", cmd_get, "id", help="one message, by any unique prefix of its id")
     p.add_argument("--json", action="store_true")
     p = command(sub, "download", cmd_download, "file_id", help="an attachment: its content hash, or MESSAGE_ID[:N|:NAME]")
-    p.add_argument("-o")
+    p.add_argument("-o", metavar="FILE", help="save it as FILE, never over one that is there (default: currents-MESSAGE_ID-N, here)")
     live = sub.add_parser("live", help="live connections: open, join, close; alone it lists yours")
     live.set_defaults(fn=cmd_live)
     lsub = live.add_subparsers(dest="live_cmd")
