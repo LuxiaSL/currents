@@ -3117,9 +3117,10 @@ impl Store {
     pub fn added_notice(&self, agent: &str, to_key: &str, node_key: &str, text: &str, quiet: bool, told: &[(&str, &str)]) -> Result<i64> {
         let mut db = self.conn();
         let tx = db.transaction()?;
+        let now = currents_core::now_ts(); // one time for one notice: they are counted by it
         for (thread, adder) in told {
             tx.execute("INSERT OR REPLACE INTO added_told (agent, thread, adder, at) VALUES (?, ?, ?, ?)",
-                       params![norm(agent), thread, adder, currents_core::now_ts()])?;
+                       params![norm(agent), thread, adder, now])?;
         }
         let row = Self::notice_in(&tx, node_key, agent, to_key, crate::wake::ADDED_THREAD, text)?.context("the notice was not stored")?;
         if quiet {
