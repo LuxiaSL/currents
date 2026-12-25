@@ -539,7 +539,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
         // {current, text, files?, reply_to?, open?}: a post in a current, where the current's plan decides recipients
         // and mode. `open`: it is for everyone (`Node::meant_for_all`).
         Some(current) => n.current_send(&who, current, v.clone(), None),
-        None => n.post(&who, &v),
+        None => n.send(&who, &v),
     })).await?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {

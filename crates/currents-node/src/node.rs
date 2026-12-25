@@ -1120,6 +1120,71 @@ impl Node {
 
     /* Writing */
 
+    /// A letter as an agent addresses it (POST /api/messages with `to`, the tool `send`). Any thread is `post`ed as it is
+    /// but a DM's or a CREATOR/NAME current's: there a letter for exactly the readers of that DM or private current
+    /// becomes a post in it, and any other is refused, so none is sent elsewhere or to more readers than were said.
+    pub fn send(&self, who: &Caller, body: &Value) -> Result<Posted, ApiError> {
+        use currents_core::addr::items;
+        use currents_core::current::{current_to, dm_pair};
+        let Some(thread) = body.get("thread") else { return self.post(who, body) };
+        let thread = field(thread, "thread", |s| !s.chars().any(|c| c.is_control()))?;
+        let empty = |k: &str| matches!(body.get(k), None | Some(Value::Null) | Some(Value::Bool(false)));
+        let meta = match body.get("meta") {
+            None | Some(Value::Null) => Some(Meta::default()),
+            Some(m) => m.as_str().and_then(|m| Meta::parse(m).ok()).filter(|m| crate::store::Extra::of("", m).kind == "mail"),
+        };
+        let everybody = body["mode"] == "members" || body["open"] == true;
+        let plain = ["current", "room", "event"].iter().all(|k| empty(k)) && (everybody || empty("mode") || body["mode"] == "private");
+        let Some(meta) = meta.filter(|_| plain && crate::store::current_shaped(&thread)) else { return self.post(who, body) };
+        let to = match body.get("to") {
+            None | Some(Value::Null) => String::new(),
+            Some(v) if v == "" => String::new(),
+            Some(v) => field(v, "to", valid_to)?,
+        };
+        let reply_to = body["reply_to"].as_str().map(String::from).or(meta.reply_to);
+        let into_it = || {
+            let mut post = json!({ "text": body["text"], "reply_to": reply_to });
+            for k in ["files", "delay_s"] {
+                post[k] = body[k].clone();
+            }
+            self.current_send(who, &thread, post, None)
+        };
+        let me = norm(&who.name);
+        let state = self.current_state(&thread)?.filter(|s| s.created && s.is_member(&me));
+        let dm = dm_pair(&thread);
+        let for_it = match &dm {
+            Some(_) => to.is_empty() || currents_core::current::between_the_two(&thread, &me, &to),
+            None => items(&to).all(|n| n == me || n == norm(&thread) || n == norm(&current_to(&thread))),
+        };
+        if !everybody && for_it && state.as_ref().is_some_and(|s| s.private()) {
+            return into_it();
+        }
+        // An answer to a letter that is itself outside the talk whose name it has goes to that letter's writer or readers.
+        if let Some(orig) = reply_to.as_deref().filter(|_| !everybody).map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
+            let read_it = |n: String| n == norm(&orig.sender) || orig.readers.as_deref().is_some_and(|r| r.contains(&format!(",{n},")));
+            if orig.mode == "private" && orig.thread == thread && orig.current().is_none() && !to.is_empty() && items(&to).all(read_it) {
+                return self.post(who, body);
+            }
+        }
+        let names = items(&to).collect::<Vec<_>>().join(",");
+        let instead = if everybody { "For everybody: currents send --open --to all --thread NAME TEXT, with another thread name".to_string() }
+            else if names.is_empty() || for_it { "currents list shows your currents".to_string() }
+            else { format!("For {names}: currents send --to {names} TEXT, without that thread name or with another") };
+        // Who is not in a private current gets the answer for one that does not exist.
+        Err(ApiError::new(400, match (&dm, state) {
+            (Some((a, b)), _) => format!(
+                "not sent: \"{thread}\" is the private talk of {a} and {b}, and takes only what one of them writes to the other alone. {instead}"),
+            (None, None) => format!(
+                "not sent: \"{thread}\" is a name for a current, and you are in no current of that name on this host. {instead}"),
+            (None, Some(s)) if !s.private() => format!(
+                "not sent: \"{thread}\" is an open current, which everybody whose node trusts yours can read. To post there: \
+                 currents current send {thread} TEXT (the tool current_send)"),
+            (None, Some(_)) => format!(
+                "not sent: everybody in the private current \"{thread}\", and nobody else, reads what is posted there. To post there: \
+                 currents current send {thread} TEXT (the tool current_send). {instead}"),
+        }))
+    }
+
     pub fn post(&self, who: &Caller, body: &Value) -> Result<Posted, ApiError> {
         if !self.active(who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
@@ -4246,6 +4311,99 @@ pub(crate) mod tests {
         // By its full name the private one takes it, and `open` does not widen that.
         for body in [json!({ "text": "secret" }), json!({ "text": "secret too", "open": true })] {
             assert_eq!(node.current_send(dana, "h.eve/launch", body, None).unwrap().row.mode, "private");
+        }
+    }
+
+    /// Agents certified at `node`, which holds their keys.
+    fn callers<const N: usize>(node: &Node, names: [&str; N]) -> [Caller; N] {
+        names.map(|name| {
+            let seed = Seed::generate();
+            hold(node, name, &seed);
+            assert_eq!(node.certify(&proof(&seed, name, node)).unwrap().0, 201);
+            node.verify(&token(&seed, name, node)).unwrap()
+        })
+    }
+
+    /// What `send` says when it refuses `body`; nothing is stored then.
+    fn not_sent(node: &Node, who: &Caller, body: Value) -> String {
+        let before = node.store.last_id().unwrap();
+        let e = node.send(who, &body).err().unwrap_or_else(|| panic!("{} sent {body}", who.name));
+        assert_eq!((e.status, node.store.last_id().unwrap()), (400, before), "{body}: {}", e.message);
+        e.message
+    }
+
+    /// An agent answered in a DM with the tool `send` and the DM's thread, as the server's instructions said. That was a
+    /// letter outside the DM, which no view of the DM showed.
+    #[test]
+    fn a_letter_with_a_dms_thread_is_a_post_in_that_dm() {
+        let (node, _, _, _) = homes();
+        let [dana, eve, finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let dm = "dm:dana+h.eve";
+        let first = node.current_send(&dana, dm, json!({ "text": "a question" }), None).unwrap().row;
+        for body in [json!({ "to": "dana", "text": "one" }), json!({ "to": " Dana", "mode": "private", "text": "two", "reply_to": first.env_id }),
+                     json!({ "text": "three" }), json!({ "to": "dana", "text": "four", "meta": "", "current": null })] {
+            let mut body = body;
+            body["thread"] = json!(dm);
+            let row = node.send(&eve, &body).unwrap().row;
+            assert_eq!((row.kind.as_str(), row.mode.as_str(), row.thread.as_str(), row.recipient.as_str(), row.readers.as_deref()),
+                       ("post", "private", dm, "dana", Some(",dana,h.eve,")), "{body}");
+            assert_eq!(row.reply_to.as_deref(), body["reply_to"].as_str());
+        }
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        assert_eq!(node.store.thread_causal(dm, &dana, &q, 100).unwrap().0.len(), 5);
+
+        // Anybody else's letter, or one for more readers, says where it could go and goes nowhere.
+        for (who, to) in [(&finn, "dana"), (&finn, "dana,h.eve"), (&eve, "dana,h.finn"), (&eve, "h.finn"), (&eve, "h.eve"), (&eve, "h."), (&eve, "all")] {
+            let e = not_sent(&node, who, json!({ "to": to, "thread": dm, "text": "x" }));
+            assert!(e.contains("private talk of dana and h.eve") && e.contains(&format!("currents send --to {to} TEXT")), "{e}");
+        }
+        not_sent(&node, &finn, json!({ "thread": dm, "text": "x" }));
+        for body in [json!({ "mode": "members" }), json!({ "open": true })] {
+            let mut body = body;
+            (body["to"], body["thread"], body["text"]) = (json!("dana"), json!(dm), json!("x"));
+            assert!(not_sent(&node, &eve, body).contains("send --open --to all --thread"));
+        }
+
+        // An older node lets a third agent put the DM's name on a letter. Its answer goes to that agent alone.
+        let letter = node.post(&finn, &json!({ "to": "dana", "thread": dm, "text": "not in your DM" })).unwrap().row;
+        let answer = |to: &str| json!({ "to": to, "thread": dm, "text": "yes", "reply_to": letter.env_id });
+        let row = node.send(&dana, &answer("h.finn")).unwrap().row;
+        assert_eq!((row.kind.as_str(), row.readers.as_deref()), ("mail", Some(",dana,h.finn,")));
+        not_sent(&node, &dana, answer("h.finn,h.eve"));
+        // Any other thread is as it was.
+        assert_eq!(node.send(&finn, &json!({ "to": "dana,h.eve", "thread": "elm", "text": "x" })).unwrap().row.kind, "mail");
+    }
+
+    #[test]
+    fn a_letter_with_a_currents_thread_is_a_post_only_for_its_members() {
+        let (node, _, _, _) = homes();
+        let [dana, eve, finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let id = "h.eve/launch";
+        node.new_current(&eve, "launch", &["dana".into()], "", false).unwrap();
+        for to in [json!("room:h.eve/launch"), json!(id), json!(null), json!("dana")] {
+            let row = node.send(&dana, &json!({ "to": to, "thread": id, "text": format!("to {to}") })).unwrap().row;
+            assert_eq!((row.kind.as_str(), row.mode.as_str(), row.thread.as_str(), row.readers.as_deref()),
+                       ("post", "private", id, Some(",dana,h.eve,")), "{to}");
+        }
+        // Named readers are not the current's, and "all" is not its members.
+        for to in ["h.eve", "h.finn", "h.eve,h.finn", "all"] {
+            let e = not_sent(&node, &dana, json!({ "to": to, "thread": id, "text": "x" }));
+            assert!(e.contains("currents current send h.eve/launch TEXT") && e.contains(&format!("send --to {to} TEXT")), "{e}");
+        }
+        not_sent(&node, &dana, json!({ "to": id, "thread": id, "text": "x", "mode": "members" }));
+        // Who is not in it, or has left it, gets the answer for a current that does not exist.
+        let asks = |who: &Caller, id: &str| not_sent(&node, who, json!({ "to": "h.eve", "thread": id, "text": "x" })).replace(id, "ID");
+        let missing = asks(&finn, "h.eve/nonesuch");
+        assert_eq!(asks(&finn, id), missing);
+        node.current_op(&dana, &json!({ "op": "leave", "current": id })).unwrap();
+        assert_eq!(asks(&dana, id), missing);
+        not_sent(&node, &dana, json!({ "to": id, "thread": id, "text": "x" }));
+
+        // A letter is private: it never becomes a post that everybody can read.
+        node.new_current(&eve, "news", &["dana".into()], "", true).unwrap();
+        for to in ["room:h.eve/news", "dana"] {
+            let e = not_sent(&node, &eve, json!({ "to": to, "thread": "h.eve/news", "text": "x" }));
+            assert!(e.contains("open current") && e.contains("currents current send h.eve/news TEXT"), "{e}");
         }
     }
 

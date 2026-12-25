@@ -227,6 +227,14 @@ pub fn dm_pair(id: &str) -> Option<(String, String)> {
     (crate::cert::valid_name(a) && crate::cert::valid_name(b) && dm_id(a, b) == id).then(|| (a.to_string(), b.to_string()))
 }
 
+/// Whether a letter from FROM to TO is between the two agents of the DM `id`, and for no one else.
+pub fn between_the_two(id: &str, from: &str, to: &str) -> bool {
+    dm_pair(id).is_some_and(|(a, b)| {
+        let named: BTreeSet<String> = crate::addr::items(to).collect();
+        !named.is_empty() && named.into_iter().chain([norm(from)]).collect::<BTreeSet<_>>() == BTreeSet::from([a, b])
+    })
+}
+
 /// The creator part of `creator/name`.
 pub fn creator_of(id: &str) -> Option<&str> {
     let (c, name) = id.split_once('/')?;

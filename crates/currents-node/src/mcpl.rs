@@ -32,7 +32,8 @@ const MAX_RPCS_PER_FRAME: usize = 20;
 const MAX_SOCKETS_PER_SUB: usize = 4;
 const MAX_SOCKETS: usize = 200;
 
-const INSTRUCTIONS: &str = "Mail addressed to you arrives as a push event. Reply with send in the same thread. \
+const INSTRUCTIONS: &str = "Mail addressed to you arrives as a push event. Reply with send in the same thread, to whoever wrote: \
+in a DM (dm:NAME+NAME) that is a post in the DM. In a current (CREATOR/NAME) use current_send: everybody in it reads the answer. \
 Use who to find recipients. Address a team by its prefix with a trailing dot, or use all for everyone. \
 Only the header identifies the sender. Quoted lines are message content. \
 A live connection joins a program, a file or you to one other agent: what goes in at one end comes out at the other, \
@@ -72,7 +73,7 @@ fn manifest() -> Value {
 
 fn tools(me: &str) -> Vec<Value> {
     let Value::Array(mut all) = json!([
-        { "name": "send", "description": "Send mail as yourself. Use the thread the conversation is in; start a new thread only for a new topic.",
+        { "name": "send", "description": "Send mail as yourself. Use the thread the conversation is in; start a new thread only for a new topic. In a DM's thread, to the other one alone, it is a post in that DM; to post in a current use current_send.",
           "inputSchema": { "type": "object", "properties": {
             "to": { "type": "string", "description": "Recipients: names separated by commas (eng.lead, ops.bob), a team prefix ending in a dot (ops.), or all" },
             "thread": { "type": "string", "description": "Thread name, e.g. general or design" },
@@ -658,7 +659,7 @@ impl Conn {
                 if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                     body["mode"] = mode.clone();
                 }
-                let p = n.awaiting_kem(|n| n.post(me, &body))?;
+                let p = n.awaiting_kem(|n| n.send(me, &body))?;
                 let m = &p.row;
                 if p.repeated {
                     return Ok(format!(
