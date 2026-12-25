@@ -4422,6 +4422,15 @@ def claude_hook_names_or_none(folder):
 
 def cmd_notify_on(a):
     # The one way for every program: in a session, waking for that session; elsewhere the program is named.
+    if getattr(a, "may_send", False):
+        person_only("--may-send")
+        if a.harness != "codex":
+            raise Fail("--may-send is for Codex: currents notify on codex --may-send")
+        new = codex_may_send(codex_config(), True)
+        print("Codex lets every agent in it send and answer mail without asking you%s. To take that back: "
+              "currents notify off --may-send" % (", in windows you open from now on" if new else " already"))
+        if not a.id:
+            return
     key = this_session()[0] or ""
     program, sid = a.harness or key.partition(":")[0], a.id
     if not program:
@@ -4482,8 +4491,28 @@ def names_set_up(program):
     return [n for n in identities_here() if n in found]
 
 
+def person_only(what):
+    if this_session()[0]:
+        raise Fail("%s is for the person at this computer: run it in a terminal, outside of any agent's session" % what)
+
+
+def codex_asks_again():
+    # Takes back what `notify on codex --may-send` or Codex's own "Always allow" wrote.
+    if codex_may_send(codex_config(), False):
+        print("Codex asks you again before an agent sends or answers mail, in windows you open from now on")
+        return True
+
+
 def cmd_notify_off(a):
+    if getattr(a, "may_send", False):
+        if not codex_asks_again():
+            print("Codex asks you before an agent sends or answers mail, as it did")
+        return
     if a.all:
+        try:
+            codex_asks_again()
+        except Fail as e:
+            sys.stderr.write("currents: %s\n" % e)
         state = notify_state()
         names = {n for program in ("claude-code", "antigravity", "pi") for n in names_set_up(program)}
         names |= {n for n in identities_here() if n in notify_on(state) or n in state.get("attached", {})}
@@ -5357,6 +5386,46 @@ def codex_tools_out(path):
                    "[mcp_servers.islandmail] from before the new name" % (path, e)) from None
 
 
+CODEX_ASKS = ("Codex asks you before an agent sends or answers mail. To let it answer while you're away, choose Always allow the "
+              "first time it asks, or run: currents notify on codex --may-send")
+
+
+def codex_sends(path):
+    # Whether Codex lets an agent send and answer without asking its user, by the config.toml at PATH.
+    try:
+        text = read_raw(path) or ""
+    except (OSError, ValueError):
+        return False
+    return all(re.search(CODEX_APPROVAL % (tool, "approve"), text) for tool in ("send", "reply"))
+
+
+def codex_may_send(path, on):
+    # Lets an agent in Codex send and answer without a question, or takes that back: two tables of our own part of
+    # config.toml, as Codex writes them after "Always allow". Every other byte stays. False when it was so already.
+    def tables(name):
+        return "".join('\n[mcp_servers.%s.tools.%s]\napproval_mode = "approve"\n' % (name, t) for t in ("send", "reply"))
+    name = "currents"
+    try:
+        text = read_raw(path) or ""
+        base = re.sub(CODEX_APPROVAL % ("send|reply", "approve"), "", text)
+        server = re.search(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)\]", text)
+        if not server and on:
+            raise ValueError("the mail tools are not in it (currents mcp --add puts them in)")
+        if codex_sends(path) if on else base == text:
+            return False
+        new = base
+        if on:
+            name = server.group(1)
+            if re.search(r"(?m)^[ \t]*\[mcp_servers\.%s\.tools\.(send|reply)\]" % name, base):
+                raise ValueError("it has other settings for these tools")
+            new = base + ("" if base.endswith("\n") else "\n") + tables(name).replace("\n", "\r\n" if "\r\n" in base else "\n")
+            toml_value(new)
+        write_text(path, new, newline="")
+        return True
+    except (OSError, ValueError) as e:
+        raise Fail("%s was left as it is: %s. By hand, %s:\n%s" % (path, e, "add at its end" if on else "take out", tables(name))) from None
+
+
 def claude_tools_in(claude, folder):
     # The mail tools into Claude Code's config folder FOLDER, by its own command. False when they are there already.
     env = dict(os.environ)
@@ -5407,6 +5476,8 @@ def set_up_tools():
         add("Codex", codex_tools_in, config)
     if done:
         sys.stderr.write("currents: mail tools for: %s; start its sessions anew to load them\n" % ", ".join(done))
+    if any(d.startswith("Codex") for d in done) and not codex_sends(config):
+        sys.stderr.write("currents: %s\n" % CODEX_ASKS)
     return here
 
 
@@ -6235,6 +6306,8 @@ def cmd_notify_status(a):
         print("%s, %s: %s%s" % (_one_line(name), what, state, (" (%s)" if wakes else ": %s") % _one_line(why) if why else ""))
         if do:
             print("    to do: " + _one_line(do))
+    if any(key.startswith("codex:") for _, key in rows) and not codex_sends(codex_config()):
+        print(CODEX_ASKS)
     if not rows:
         print("No session here has a name yet. A session gets one when it first uses mail.")
 
@@ -7287,6 +7360,7 @@ def main():
                                    "antigravity or pi)")
     p.add_argument("harness", nargs="?", choices=("claude-code", "codex", "antigravity", "pi"))  # a.program is what follows `--`
     p.add_argument("id", nargs="?", metavar="THREAD", help="codex: the thread's ID")
+    p.add_argument("--may-send", action="store_true", help="codex: let every agent in it send and answer mail without asking you")
     p.set_defaults(fn=cmd_notify_on)
     p = nsub.add_parser("status", help="each session here: whether new mail wakes it, and if not, why and what to do")
     p.set_defaults(fn=cmd_notify_status)
@@ -7315,6 +7389,7 @@ def main():
     p.set_defaults(fn=cmd_notify_wake)
     p = nsub.add_parser("off", help="opt out: remove the hooks and stay off")
     p.add_argument("--all", action="store_true", help="for every name on this computer, whatever sessions run (to uninstall)")
+    p.add_argument("--may-send", action="store_true", help="only this: Codex asks you again before an agent sends or answers mail")
     p.set_defaults(fn=cmd_notify_off)
     p = nsub.add_parser("current", aliases=["room"], help="your wake setting per current: all, mentions, off, or default (the current's hint)")
     p.add_argument("current", nargs="?", metavar="NAME")

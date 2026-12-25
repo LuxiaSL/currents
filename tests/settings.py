@@ -17,6 +17,7 @@ import sys
 import alone  # noqa: F401  a home of the tests' own
 from two_nodes import check, client_module, report, suite_args
 
+T = "01a25dcd-a1e5-75c1-a484-ed97acb445f4"
 STOP = '{"type": "command", "command": "say done"}'
 GROUP = '{ "hooks": [ %s ] }' % STOP
 FILES = {
@@ -302,6 +303,31 @@ def main():
         write(toml, "a = 1\n" + before + added + after + '\n[b]\nc = 2\n')
         rc, out = remove()
         check("Codex: tools that were allowed for good, %s, go too" % what, rc == 0 and load(toml) == b"a = 1\n\n[b]\nc = 2\n", (out, load(toml)))
+
+    # `notify on codex --may-send`: two tables of ours, for send and reply only, and back.
+    outside = {k: v for k, v in env.items() if k not in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")}
+
+    def may(word, **more):
+        p = subprocess.run([sys.executable, a.currents, "notify", word] + ["codex"] * (word == "on") + ["--may-send"], capture_output=True,
+                           text=True, timeout=60, env=dict(outside, **more))
+        return p.returncode, p.stdout + p.stderr
+    for what, text in (("alone", added), ("between others", "a = 1\n" + added + "\n[b]\nc = 2"), ("Windows line ends", added.replace("\n", "\r\n"))):
+        write(toml, text)
+        rc, out = may("on")
+        now = load(toml).decode()
+        check("--may-send, %s: allows send and reply, nothing else" % what, rc == 0 and now.startswith(text)
+              and [w for w in ("send", "reply", "read") if "[mcp_servers.currents.tools.%s]" % w in now] == ["send", "reply"]
+              and now.count("approve") == 2, (out, now))
+        check("  once", may("on")[0] == 0 and load(toml) == now.encode())
+        rc, out = may("off")
+        check("  and back", rc == 0 and load(toml).decode() == text + "\n" * (not text.endswith("\n")), (out, load(toml)))
+    rc, out = may("on", CLAUDE_CODE_SESSION_ID=T)
+    check("an agent can't allow it to itself", rc == 1 and "in a terminal" in out and "approve" not in load(toml).decode(), out)
+    rc, out = may("on", CODEX_THREAD_ID=T)
+    check("  in Codex neither", rc == 1 and "in a terminal" in out and "approve" not in load(toml).decode(), out)
+    write(toml, "a = 1\n")
+    rc, out = may("on")
+    check("without the mail tools it says so", rc == 1 and "mcp --add" in out and load(toml) == b"a = 1\n", out)
 
     # And in: `mcp --add` for join.sh, and from join and start on Windows.
     programs = os.path.join(work, "programs")  # a `claude` that writes down how it was started
