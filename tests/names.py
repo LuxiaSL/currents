@@ -315,6 +315,44 @@ def main():
         p = seven.hook("UserPromptSubmit")
         check("that letter is there when the session is resumed", "> kept" in p.communicate(timeout=30)[0].replace("\\n", "\n"))
 
+        # Two windows, each waiting for mail. One does /clear twice (new session, same process), then the other is closed.
+        eight, nine = Claude(), Claude()
+        check("two windows: the first is alice", me(eight.tools) == "alice", me(eight.tools))
+        ok, text = nine.tools.call("set_name", name="cleared")
+        check("the second alice.cleared", ok and me(nine.tools) == "alice.cleared", text)
+        settle(eight, "alice")
+        settle(nine, "alice.cleared")
+        w10, before = eight.hook("Stop"), [nine.hook("Stop")]
+        time.sleep(4)
+        for turn in ("once", "twice"):
+            nine.opens(str(uuid.uuid4()))
+            before.append(nine.hook("SessionStart", source="clear"))
+            time.sleep(4)
+            check("cleared %s, it has its name" % turn, me(nine.tools) == "alice.cleared", me(nine.tools))
+        now = before.pop()
+        eight.close()
+        got, _ = wait_for(lambda: all(w.poll() is not None for w in before), timeout=40)
+        check("the waiters of the emptied sessions end", got and all(w.returncode == 0 for w in before), [w.poll() for w in before])
+        with open(os.path.join(folder("a"), "sessions.json")) as f:
+            held = json.load(f)["names"]["alice"]["session"]
+        check("the closed window's name stays its own", held == "claude-code:" + eight.sid, held)
+        ok, text = seven.tools.call("send", to="alice", text="for the closed window")
+        check("a letter goes to the closed window's name", ok, text)
+        time.sleep(20)
+        check("it wakes nobody, the cleared window neither", now.poll() is None and all(w.poll() == 0 for w in before + [w10]),
+              [w.poll() for w in before + [now, w10]])
+        ok, text = seven.tools.call("send", to="alice.cleared", text="for the cleared window")
+        got, _ = wait_for(lambda: now.poll() is not None, timeout=30)
+        err = now.stderr.read() if got else ""
+        check("which its own mail wakes", ok and got and now.returncode == 2 and "for alice.cleared:" in err and "> for the cleared window" in err
+              and "closed window" not in err, err or text)
+        ten = Claude(eight.sid)
+        check("the closed window's session, resumed, has its name again", me(ten.tools) == "alice", me(ten.tools))
+        out = ten.hook("UserPromptSubmit").communicate(timeout=30)[0]
+        check("and its letter", "> for the closed window" in out.replace("\\n", "\n"), out)
+        nine.close()
+        ten.close()
+
         # The other computer. Its node knew names under alice from the invite; bob's own second session is new to alice's.
         ok, text = again.tools.call("whoami")
         check("alice.tests hears of nothing left to do", ok and "currents allow" not in text, text)
