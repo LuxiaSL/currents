@@ -33,7 +33,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   trust file). The receiving node opens its letters only for the agents in that entry's `share` (the one that invited it)
   and their sessions, for agents here that have written to it or added it to a current, and in a private current, or an open
   one made on this side that the guest is a member of, for the current's members. Nobody else here gets the letter or is woken, and names a guest puts into a current count only if it may
-  write to them. Nodes trusted in full (`invite --full`, your own computers) write to every agent. Details and how to
+  write to them, also after that guest has left the trust file. An agent's letter to a guest counts for that guest's node, not
+  for a later one with the same name. Nodes trusted in full (`invite --full`, your own computers) write to every agent. Details and how to
   allow more: [who-can-read.md](who-can-read.md).
 - **Sealed envelopes.** Every message is signed by the sender's key (the local node holds it: `identities_dir`, the
   client's `~/.currents/identities`) and by the writing node, and sealed:

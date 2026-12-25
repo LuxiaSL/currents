@@ -2961,6 +2961,30 @@ impl Store {
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
+    /// The membership events of `thread` with the mark `kind` (`claim_receipt` with no agent).
+    pub fn marked_events(&self, thread: &str, kind: &str) -> Result<std::collections::HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT s.of FROM messages m JOIN receipts_sent s ON s.of = m.env_id AND s.agent = '' AND s.kind = ? \
+                                 WHERE m.kind = 'event' AND m.thread = ?")?;
+        let ids = st.query_map([kind, thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// The last row here when the guest's node `node` got `name`: 0 for the first node that had it. A node takes it over
+    /// from one that is `gone`; until then both have it.
+    pub fn name_since(&self, name: &str, node: &str, gone: impl Fn(&str) -> bool) -> Result<i64> {
+        let k = format!("guest_name:{name}");
+        let had: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [&k], |r| r.get(0)).optional()?;
+        let since = match had.as_deref().and_then(|v| v.split_once(' ')) {
+            Some((n, since)) if n == node || !gone(n) => return Ok(since.parse()?),
+            Some(_) => self.last_id()?,
+            None => 0,
+        };
+        self.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
+                            params![k, format!("{node} {since}")])?;
+        Ok(since)
+    }
+
     pub fn receipt_sent(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
         let db = self.read();
         let sent = db.prepare("SELECT 1 FROM receipts_sent WHERE of = ? AND agent = ? AND kind = ?")?.exists(params![of, norm(agent), kind])?;
