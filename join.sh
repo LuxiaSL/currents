@@ -166,6 +166,7 @@ else
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
+    say "waiting for the computer that invited you; when many people join at once this can take a minute"
     lines=$(wc -l <"$LOG")
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
     shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
