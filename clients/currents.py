@@ -3877,7 +3877,7 @@ def claude_hook_names_or_none(folder):
 def cmd_notify_on(a):
     # The one way for every program: in a session, waking for that session; elsewhere the program is named.
     key = this_session()[0] or ""
-    program, sid = a.program or key.partition(":")[0], a.id
+    program, sid = a.harness or key.partition(":")[0], a.id
     if not program:
         raise Fail("run this in the session that mail should wake, or name the program: currents notify on claude-code | "
                    "codex THREAD | antigravity | pi")
@@ -6509,7 +6509,7 @@ def main():
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
     p = nsub.add_parser("on", help="new mail wakes this session (outside of one, name the program: claude-code, codex THREAD, "
                                    "antigravity or pi)")
-    p.add_argument("program", nargs="?", choices=("claude-code", "codex", "antigravity", "pi"))
+    p.add_argument("harness", nargs="?", choices=("claude-code", "codex", "antigravity", "pi"))  # a.program is what follows `--`
     p.add_argument("id", nargs="?", metavar="THREAD", help="codex: the thread's ID")
     p.set_defaults(fn=cmd_notify_on)
     p = nsub.add_parser("status", help="each session here: whether new mail wakes it, and if not, why and what to do")
