@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Mistakes that must not cost anything: a word for a private current never goes to everybody; a key the node may have
+certified is kept; two who change the trust file at once both count; a running session's name isn't taken from it
+unnoticed; and a settings file that belongs to somebody else stays theirs.
+
+  python3 tests/mistakes.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+"""
+import json
+import os
+import socket
+import stat
+import threading
+
+import alone  # noqa: F401  a home of the tests' own
+from names import Tools
+from two_nodes import check, client_env, client_module, free_port, report, run, run_client, suite_args, wait_for
+
+
+def settings(im, work):
+    # What notify writes into: somebody's own settings, perhaps a link into their collection of them.
+    home = os.path.join(work, "settings")
+    os.makedirs(os.path.join(home, "mine"))
+    os.makedirs(os.path.join(home, "claude"))
+    real, path = os.path.join(home, "mine", "claude.json"), os.path.join(home, "claude", "settings.json")
+    theirs = {"model": "opus", "greeting": "sch\u00f6ne Gr\u00fc\u00dfe \U0001f389", "list": [1, 2, 3],
+              "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}, "zz": {"b": 1, "a": 2}}
+
+    def load(p):
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+
+    def write(p, text):
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+    before = json.dumps(theirs, indent=4, ensure_ascii=False)
+    write(real, before)
+    linked = True
+    try:
+        os.symlink(real, path)
+    except OSError:  # Windows without the right to make links
+        linked, real = False, path
+        write(path, before)
+    im.claude_dirs = lambda: [os.path.dirname(path)]
+    im.claude_dir = lambda: os.path.dirname(path)
+    im.start_cursor = lambda *_: None
+    im.load_identity = lambda *_, **__: {"name": "alice"}
+    os.environ["ANTIGRAVITY_CONFIG_DIR"] = os.path.join(home, "antigravity")
+    _, _, _, told = im.install_claude_code({"name": "alice"})
+    now = json.loads(load(real))
+    check("a link stays a link, and the file it leads to is named", not linked or os.path.islink(path) and os.path.realpath(real) in told, told)
+    check("only our entries are added", {k: v for k, v in now.items() if k != "hooks"} == {k: v for k, v in theirs.items() if k != "hooks"}
+          and now["hooks"]["Stop"][0] == theirs["hooks"]["Stop"][0] and set(now["hooks"]) == set(im.NOTIFY_EVENTS) and list(now)[:3] == list(theirs)[:3], now)
+    check("letters beyond ASCII stay as they were typed", "sch\u00f6ne Gr\u00fc\u00dfe \U0001f389" in load(real), load(real))
+    check("nothing is left beside the file", os.listdir(os.path.dirname(real)) == [os.path.basename(real)] or not linked, os.listdir(os.path.dirname(real)))
+    was = load(real)
+    im.install_claude_code({"name": "alice"})
+    check("a second time changes nothing", load(real) == was)
+    im.notify_off("alice")
+    check("off gives the file back byte for byte", load(real) == before and (not linked or os.path.islink(path)), load(real))
+    write(real, '{"odd": "\\ud83c"}')
+    im.install_claude_code({"name": "alice"})
+    check("half a character doesn't stop it", json.loads(load(real))["odd"] == "\ud83c")
+    write(real, before)
+    if os.name != "nt" and os.getuid():
+        for what, p, mode in (("the file", real, 0o444), ("its folder", os.path.dirname(real), 0o555)):
+            was = stat.S_IMODE(os.stat(p).st_mode)
+            os.chmod(p, mode)
+            try:
+                im.install_claude_code({"name": "alice"})
+                said = ""
+            except im.Fail as e:
+                said = str(e)
+            finally:
+                os.chmod(p, was)
+            check("%s can't be written: nothing changes, and the piece to add is shown" % what, load(real) == before and "left as it is" in said
+                  and '"UserPromptSubmit"' in said and "notify hook" in said, said)
+    if linked:
+        os.unlink(path)
+        os.symlink(os.path.join(home, "gone", "claude.json"), path)
+        try:
+            im.install_claude_code({"name": "alice"})
+            said = ""
+        except im.Fail as e:
+            said = str(e)
+        check("a link that leads nowhere is left alone", os.path.islink(path) and "left as it is" in said and not os.path.exists(os.path.join(home, "gone")), said)
+
+
+def main():
+    a, work = suite_args("currents")
+    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in "ab"}
+    folder = {h: os.path.join(work, h, "client") for h in "ab"}
+    envs = {h: client_env(folder[h], ports[h][0], CLAUDE_CONFIG_DIR=os.path.join(work, h, "claude"), HOME=os.environ["HOME"]) for h in "ab"}
+    tools = []
+
+    def cl(host, *args, **more):
+        return run_client(a.currents, dict(envs[host], **more), *args, timeout=150)
+
+    def sent(host, thread, name):  # the texts of a thread as NAME sees them
+        rc, out = cl(host, "--as", name, "read", "--thread", thread, "--peek", "--json", "--latest", "50")
+        return [m["text"] for m in json.loads(out)] if rc == 0 else out
+    try:
+        def on(h):
+            return "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % ports[h][0], "--listen", "127.0.0.1:%d" % ports[h][1]
+        rc, out = cl("a", "start", "alice", "--no-relay", *on("a"))
+        check("alice's computer", rc == 0, out)
+        out = cl("a", "invite", "--name", "bob")[1]
+        rc, out = cl("b", "join", next(line for line in out.splitlines() if line.startswith("im1")), *on("b"))
+        check("bob's computer", rc == 0, out)
+
+        # bob is in alice/launch and leaves "alice/" out.
+        wait_for(lambda: any(line.startswith("bob ") for line in cl("a", "who")[1].splitlines()), timeout=60, every=1)
+        rc, out = cl("a", "current", "new", "launch", "@bob")
+        check("alice makes a private current with bob", rc == 0, out)
+        wait_for(lambda: "alice/launch" in cl("b", "list")[1], timeout=60, every=1)
+        rc, out = cl("b", "current", "send", "launch", "the secret word")
+        check("a private current's bare name: nothing is sent, and the current is named", rc != 0 and "nothing was sent" in out
+              and "current send alice/launch" in out, out)
+        check("no open thread began", sent("b", "launch", "bob") == [], sent("b", "launch", "bob"))
+        rc, out = cl("b", "current", "send", "alice/launch", "among us")
+        check("by its full name: sent, and it says for whom", rc == 0 and ", private, for alice" in out, out)
+        rc, out = cl("b", "current", "read", "launch")
+        check("reading the bare name opens alice/launch", rc == 0 and "among us" in out, out)
+        rc, out = cl("a", "current", "send", "launch", "from its maker")
+        check("alice's own current by its bare name: private", rc == 0 and "alice/launch, private" in out, out)
+        cl("b", "current", "new", "launch", "@alice")
+        rc, out = cl("b", "current", "send", "launch", "which?")
+        check("two of that name: it asks which", rc != 0 and "alice/launch" in out and "bob/launch" in out and "nothing was sent" in out, out)
+        rc, out = cl("b", "current", "send", "party", "hello all")
+        check("no such current: it doesn't begin an open thread", rc != 0 and "current send --open party" in out, out)
+        rc, out = cl("b", "current", "send", "--open", "party", "hello all")
+        check("with --open: sent, and it says that everybody can read it", rc == 0 and "everybody whose node trusts yours can read it" in out, out)
+        mid = out.split()[1]
+        rc, out = cl("b", "current", "send", "party", "more", "--reply-to", mid)
+        check("an answer to an open letter needs no --open", rc == 0 and "It is open" in out, out)
+
+        # Somebody who is let in and has never been here.
+        trust = os.path.join(folder["a"], "node", "members.json")
+        seed = os.path.join(work, "biscuit.seed")
+        im = client_module()
+
+        def let_in(names, key):
+            with open(trust, encoding="utf-8") as f:
+                t = json.load(f)
+            t["seq"] += 1
+            t["nodes"].append({"name": names[0], "key": key, "addrs": [], "names": names})
+            im.write_private(trust, json.dumps(t))
+        let_in(["biscuit"], run(a.bin, "keygen", seed))
+        rc, out = cl("a", "send", "--to", "biscuit", "are you there?")
+        check("let in, but off so far: said so, not that nobody has that name", rc != 0 and "let in but hasn't been here yet" in out
+              and "nothing was sent" in out, out)
+        rc, out = cl("a", "send", "--to", "biscuti", "typing mistake")
+        check("a name nobody has is still told so", rc != 0 and "nobody named biscuti" in out, out)
+
+        # Two change the trust file at once: the second change is made on top of the first.
+        im.DIR, im.MAIL = folder["a"], "http://127.0.0.1:%d" % ports["a"][0]
+        real, late = im.node_info, []
+
+        def meanwhile():  # somebody else writes between reading and writing
+            if not late:
+                late.append(1)
+                let_in(["pickle"], run(a.bin, "keygen", os.path.join(work, "pickle.seed")))
+            return real()
+        im.node_info = meanwhile
+        im.change_trust(trust, lambda t, me: me.__setitem__("names", me["names"] + ["extra."]))
+        im.node_info = real
+        with open(trust, encoding="utf-8") as f:
+            names = [e for n in json.load(f)["nodes"] for e in n["names"]]
+        check("nobody who was just let in is lost", "pickle" in names and "extra." in names and "biscuit" in names, names)
+        ts = [threading.Thread(target=im.change_trust, args=(trust, lambda t, me, i=i: me.__setitem__("names", me["names"] + ["n%d." % i]))) for i in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        with open(trust, encoding="utf-8") as f:
+            names = [e for n in json.load(f)["nodes"] for e in n["names"]]
+        check("four at once: all four count", all("n%d." % i in names for i in range(4)), names)
+
+        # A name that a running session holds.
+        one, two = (Tools(a.currents, dict(envs["a"], CURRENTS_SESSION="other:" + s), work, client="other") for s in "12")
+        tools += [one, two]
+        ok, text = one.call("whoami")
+        check("a session is alice", ok and "You are alice in" in text, text)
+        for args in (("send", "--to", "bob", "as if alice"), ("read", "--to-me"), ("current", "send", "alice/launch", "as if alice")):
+            rc, out = cl("a", *args)
+            check("a terminal may not %s under it" % args[0], rc != 0 and "in use by a session" in out and "--take" in out, out)
+        check("nothing went out", "as if alice" not in sent("b", "dm:alice+bob", "bob"))
+        rc, out = cl("a", "who")
+        check("who, which takes nothing from anybody, works", rc == 0 and "bob" in out, out)
+        rc, out = cl("a", "--take", "send", "--to", "bob", "meant so")
+        check("with --take it is sent", rc == 0 and "posted" in out, out)
+        ok, text = one.call("who")
+        check("the session hears when and what, once", "at a terminal of this computer used your name alice with --take: currents send" in text
+              and "--take" not in one.call("who")[1], text)
+        check("and still has its name", "You are alice in" in one.call("whoami")[1])
+        rc, out = cl("a", "--as", "alice", "send", "--to", "bob", "hi", CURRENTS_SESSION="other:2")
+        check("another session may not either", rc != 0 and "in use" in out, out)
+        rc, out = cl("a", "--take", "name", "alice", CURRENTS_SESSION="other:2")
+        check("unless it says --take: then the name is its own", rc == 0 and "You are alice now" in out, out)
+        text = one.call("whoami")[1]
+        check("the one that had it hears so, and has another name", "took your name alice with --take" in text and "You are alice in" not in text, text)
+
+        # The node's answer to a new name: only a refusal takes the key back.
+        for code, stays in ((500, True), (502, True), (503, True), (400, False), (403, False), (409, False)):
+            name = "alice.c%d" % code
+            was, im.certify = im.certify, lambda ident, code=code: (_ for _ in ()).throw(im.Fail("%d the node's words" % code))
+            try:
+                im._load_identity(name)
+            except im.Fail:
+                pass
+            finally:
+                im.certify = was
+            check("%d %s the new key" % (code, "keeps" if stays else "takes back"), os.path.exists(im.ident_path(name)) == stays)
+        check("a kept key is certified on the next use", cl("a", "--as", "alice.c503", "whoami")[0] == 0)
+    finally:
+        for t in tools:
+            t.end()
+        for h in "ab":
+            try:
+                with open(os.path.join(folder[h], "node", "node.pid")) as f:
+                    os.kill(int(f.read()), 15)
+            except (OSError, ValueError):
+                pass
+    settings(client_module(), work)
+    report(work)
+
+
+if __name__ == "__main__":
+    main()
