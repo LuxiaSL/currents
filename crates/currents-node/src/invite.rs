@@ -366,17 +366,13 @@ fn invited(db: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
 /// invite is for a computer of one's own (FULL), like one of its sessions ("moss.tests").
 fn looks_like<'a>(others: &'a [String], name: &str, full: bool) -> Option<(&'a str, String)> {
     let skeleton = currents_core::addr::skeleton;
-    if let Some(h) = others.iter().find(|h| overlaps(&skeleton(h), &skeleton(name))) {
+    if let Some(h) = others.iter().find(|h| cert::overlaps(&skeleton(h), &skeleton(name))) {
         return Some((h, format!("{name} looks like {h}")));
     }
     let under = |h: &str, n: &str| !h.ends_with('.') && cert::entry_covers(&format!("{h}."), n);
     others.iter().find(|h| under(&skeleton(h), &skeleton(name)) && !(full && under(h, name)))
         .map(|h| (h.as_str(), format!("{name} looks like a session of {h}'s")))
-}
-
-/// Whether two namespace entries can cover a common name (an exact name, or a prefix ending in '.').
-fn overlaps(a: &str, b: &str) -> bool {
-    cert::entry_covers(a, b) || cert::entry_covers(b, a) || currents_core::addr::norm(a) == currents_core::addr::norm(b)
+        .or_else(|| others.iter().find(|h| cert::mistaken(h, name)).map(|h| (h.as_str(), format!("{name} looks like {h}"))))
 }
 
 /// An inviting node signs its own `names` into the invite. Trusting them as given would let it certify (impersonate,
@@ -387,7 +383,7 @@ fn claims_held(list: &MemberList, inviter: &NodeEntry) -> Option<String> {
         if let Some(m) = list.members.iter().find(|m| cert::entry_covers(e, &m.name)) {
             return Some(format!("{e} (it covers {}, pinned in this trust file)", m.name));
         }
-        if let Some(n) = list.nodes.iter().find(|n| n.key != inviter.key && n.names.iter().any(|x| overlaps(e, x))) {
+        if let Some(n) = list.nodes.iter().find(|n| n.key != inviter.key && n.names.iter().any(|x| cert::overlaps(e, x))) {
             return Some(format!("{e} (node {:?} holds it here)", n.name));
         }
     }
@@ -406,18 +402,6 @@ fn beside(list: &MemberList, inv: &Invite, is: impl Fn(&str, &str) -> bool) -> V
         .filter_map(|e| here.iter().find(|h| is(e, h)).map(|h| (e.clone(), h.clone()))).collect()
 }
 
-/// Whether `a` is written like `b`, or like one of its sessions or the other way round, and isn't.
-fn mistaken(a: &str, b: &str) -> bool {
-    let (x, y) = (currents_core::addr::skeleton(a), currents_core::addr::skeleton(b));
-    (overlaps(&x, &y) || family(&x, &y)) && !overlaps(a, b) && !family(a, b)
-}
-
-/// Whether one of two names is a session of the other: "moss.tests" and "moss".
-fn family(a: &str, b: &str) -> bool {
-    let under = |h: &str, n: &str| !h.ends_with('.') && cert::entry_covers(&format!("{h}."), n);
-    under(a, b) || under(b, a)
-}
-
 /// The invited names, unless the inviting node claims one of them itself, or one is held here by another node, or
 /// the inviting node claims a name held here, or one that is easily mistaken for such a name and is not in `meant`.
 fn check_join(list: &MemberList, inv: &Invite, me: &str, meant: &[String]) -> Result<Vec<String>, ApiError> {
@@ -434,7 +418,7 @@ fn check_join(list: &MemberList, inv: &Invite, me: &str, meant: &[String]) -> Re
         Some(c) => return Err(ApiError::new(409, format!("the inviting node claims a name held here: {c}"))),
         None => {}
     }
-    if let Some((new, old)) = beside(list, inv, mistaken).into_iter().find(|(new, _)| !meant.iter().any(|m| currents_core::addr::same(m, new))) {
+    if let Some((new, old)) = beside(list, inv, cert::mistaken).into_iter().find(|(new, _)| !meant.iter().any(|m| currents_core::addr::same(m, new))) {
         let whose = if names.iter().any(|n| *n == old) { "the name you would get" } else { "which is here already" };
         return Err(ApiError::new(409, format!("this invite is from {new}, which looks like {old}, {whose}: letters from the two would be hard to \
             tell apart. Nothing was changed. If you know who {new} is and want both: currents join INVITE --lookalike {new}")));
@@ -699,7 +683,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         // through relays of the inviter's choosing. Those it lacks are suggested.
         let fresh = list.nodes.iter().all(|n| n.key == me);
         names = check_join(list, &inv, me, &meant)?;
-        related = beside(list, &inv, family);
+        related = beside(list, &inv, cert::family);
         let mine = list.nodes.iter_mut().find(|n| n.key == me).expect("own entry");
         for n in &names {
             if !mine.covers(n) {
@@ -1359,7 +1343,7 @@ pub(crate) mod tests {
         };
         let on = |names: &[&str]| node_on([7u8; 32], names);
         let seq = |j: &Node| j.members.read().unwrap().seq;
-        for (mine, theirs) in [("moss", "m0ss"), ("moss.", "m0ss.x"), ("moss", "m0ss.tests"), ("n.bob", "n-bob")] {
+        for (mine, theirs) in [("moss", "m0ss"), ("moss.", "m0ss.x"), ("moss", "m0ss.tests"), ("moss", "m0ss."), ("n.bob", "n-bob")] {
             let (a, j) = (on(&[theirs]), on(&[mine]));
             let inv = week(&a, "guest");
             for alike in ["", "fern", mine] {
@@ -1386,6 +1370,10 @@ pub(crate) mod tests {
         // One family of names passes, and is said.
         let v = ask(&on(&["moss"]), &week(&on(&["moss.tests"]), "guest"), "").unwrap();
         assert_eq!(v["related"], json!([["moss.tests", "moss"]]));
+        let v = ask(&on(&["moss"]), &week(&on(&["moss."]), "guest"), "").unwrap();
+        assert_eq!(v["related"], json!([["moss.", "moss"]]), "it can bring moss.tests later");
+        // Where only the sessions have a name, the inviting side refuses as well.
+        assert!(issue(&on(&["moss."]), "m0ss", "", "", 0, "").unwrap_err().message.contains("m0ss looks like moss."));
         assert_eq!(ask(&on(&["moss"]), &week(&on(&["mossy"]), "guest"), "").unwrap()["related"], json!([]));
     }
 
