@@ -658,17 +658,22 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             r.encryption_key = node.encryption_key_in_use();
             r.hybrid_key = node.hybrid_key_in_use();
             let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
+            let mut at = Default::default();
             if let Some(scope) = &scope {
                 // Of the public keys, those it has use for.
                 let keys = node.keys_for(peer, scope)?;
-                r.kems = node.kem_records(Some(&keys));
-                let nodes: Vec<String> = keys.iter().map(currents_core::keys::fmt_key).collect();
-                r.hybrid_keys = node.store.peer_hybrid_keys(&nodes, epoch)?;
-                r.hybrid_keys.truncate(MAX_HYBRID_KEYS);
+                at = node.records_at(&keys, epoch);
+                if node.keys_given.lock().unwrap().has_all(peer, since.as_deref(), &at) {
+                    r.hybrid_key = None;
+                    r.keys_mark = since.clone();
+                } else {
+                    r.kems = node.kem_records(Some(&keys));
+                    let nodes: Vec<String> = keys.iter().map(currents_core::keys::fmt_key).collect();
+                    r.hybrid_keys = node.store.peer_hybrid_keys(&nodes, epoch)?;
+                    r.hybrid_keys.truncate(MAX_HYBRID_KEYS);
+                }
                 // Only the certificates of its own and its shared names, and their revocations; no key event logs.
-                let (certs, revocations, _) = node.store.sync_trust(None, 1 << 20)?;
-                r.certs = certs.into_iter().filter(|c| scope.may_know(&c.name)).take(crate::store::MAX_SYNC_CERTS).collect();
-                r.revocations = revocations.into_iter().filter(|v| scope.may_know(&v.name)).collect();
+                (r.certs, r.revocations) = node.store.trust_of(|name| scope.may_know(name))?;
             } else {
                 r.kems = node.kem_records(None);
                 r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
@@ -676,12 +681,13 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
                 let (kel, last, more) = node.store.kel_page(0)?;
                 (r.kel, r.kel_more) = (kel, more.then_some(last));
             }
-            let itself = currents_core::keys::fmt_key(peer);
-            r.kems.retain(|k| k.key != itself);
-            r.hybrid_keys.retain(|k| k.node != itself);
-            let mut given = node.keys_given.lock().unwrap();
-            given.keep_only(|k| node.members.read().unwrap().is_node(k));
-            r.keys_mark = Some(given.leave_new(peer, since.as_deref(), &mut r.hybrid_key, &mut r.hybrid_keys, &mut r.kems));
+            if r.keys_mark.is_none() {
+                let itself = currents_core::keys::fmt_key(peer);
+                r.kems.retain(|k| k.key != itself);
+                r.hybrid_keys.retain(|k| k.node != itself);
+                let mut given = node.keys_given.lock().unwrap();
+                r.keys_mark = Some(given.leave_new(peer, since.as_deref(), at, &mut r.hybrid_key, &mut r.hybrid_keys, &mut r.kems));
+            }
         }
         Req::Kel { after } => if scope.is_none() {
             let (kel, last, more) = node.store.kel_page(after)?;
@@ -1192,6 +1198,11 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             failed = true;
         }
     }
+    let before = had.and_then(|h| h.unknown);
+    let mark = trust.keys_mark.clone().filter(|m| m.len() <= 64);
+    if trust.hybrid_keys.is_empty() && trust.kems.is_empty() {
+        return mark.filter(|_| !failed).map(|mark| Had { mark, unknown: before });
+    }
     // Every six-hour record before any identity's: `Node::wrap_targets` relies on this order, so that a message written
     // meanwhile does not go to a node's long-lived key.
     let members = node.members.read().unwrap().clone();
@@ -1229,8 +1240,7 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             failed = true;
         }
     }
-    let before = had.and_then(|h| h.unknown);
-    let mark = trust.keys_mark.clone().filter(|m| !failed && m.len() <= 64)?;
+    let mark = mark.filter(|_| !failed)?;
     Some(Had { mark, unknown: before.or_else(|| unknown.then(|| key_records::known(&whom(known, &member_nodes)))) })
 }
 
@@ -2887,6 +2897,34 @@ mod tests {
         *mac.keys_given.lock().unwrap() = Default::default();
         let (ask, again, _) = trust_from(&mac, &pod, &mut keys);
         assert!(matches!(ask, Req::CertsSince { .. }) && again.kems.iter().any(|k| k.key == fmt_key(&mac.me())));
+    }
+
+    /// The same for a guest, whose answer is told to be the old one without reading any record.
+    #[test]
+    fn a_guest_gets_only_the_key_records_it_lacks() {
+        use currents_core::node_key::{NodeHybridKey, ROTATION_MS};
+        let (mac, pod, _ops, _) = crate::node::tests::sealed_net();
+        mac.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = currents_core::now_millis().div_euclid(ROTATION_MS);
+        let mut keys = None;
+        assert!(records(&trust_from(&mac, &pod, &mut keys).1) >= 2);
+        trust_from(&mac, &pod, &mut keys);
+        for _ in 0..2 {
+            let (ask, idle, _) = trust_from(&mac, &pod, &mut keys);
+            assert!(matches!(ask, Req::CertsSince { .. }) && records(&idle) == 0 && idle.keys_mark.is_some());
+            assert!(idle.certs.iter().any(|c| c.name == "h.bob"), "the certificates come as before");
+        }
+        // This node's next six-hour key, and an agent the guest may now write to.
+        *mac.hybrid_key.write().unwrap() = Some(NodeHybridKey::issue(&mac.seed, &network, epoch, &Seed::generate()));
+        let (r, _) = asked(&mac, &pod, &Req::CertsSince { mark: keys.clone().unwrap().mark });
+        assert_eq!((records(&r), r.hybrid_key.is_some()), (1, true));
+        let new = Seed::generate();
+        mac.opts.identities.write().unwrap().push(("h.bob.tests".into(), new.clone()));
+        mac.certify_identities();
+        let (r, _) = asked(&mac, &pod, &Req::CertsSince { mark: r.keys_mark.unwrap() });
+        assert_eq!(r.kems.iter().map(|k| k.key.clone()).collect::<Vec<_>>(), [fmt_key(&new.public())]);
+        assert_eq!(records(&asked(&mac, &pod, &Req::CertsSince { mark: r.keys_mark.unwrap() }).0), 0);
     }
 
     /// Builds up to 0.5.2 ask `certs` and know neither the new question nor the mark.

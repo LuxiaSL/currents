@@ -10,35 +10,41 @@ use currents_core::kem::IdentityKem;
 use currents_core::keys::PublicKey;
 use currents_core::node_key::NodeHybridKey;
 
-type Id = [u8; 16];
+pub type Id = [u8; 16];
 
-fn id(record: &impl serde::Serialize) -> Id {
+pub fn id(record: &impl serde::Serialize) -> Id {
     let hash = blake3::hash(&serde_json::to_vec(record).expect("a key record is JSON"));
     hash.as_bytes()[..16].try_into().expect("16 of 32 bytes")
 }
 
-/// At the node that answers, by peer: the mark of its last answer and the records it stands for, sorted. In memory only.
+/// At the node that answers, by peer: the mark of its last answer, the records it stands for, sorted, and a digest of all
+/// that decides which those are (`Node::records_at`). In memory only.
 #[derive(Default)]
-pub struct Given(HashMap<PublicKey, (String, Vec<Id>)>);
+pub struct Given(HashMap<PublicKey, (String, Vec<Id>, Id)>);
 
 impl Given {
+    /// Whether `peer`, which names the mark `since`, has all there is `at` this digest: then nothing need be read.
+    pub fn has_all(&self, peer: &PublicKey, since: Option<&str>, at: &Id) -> bool {
+        self.0.get(peer).is_some_and(|(mark, _, then)| since == Some(mark) && then == at)
+    }
+
     /// Leaves in the lists what `peer`, which names the mark `since`, was not given yet. Returns the new mark.
-    pub fn leave_new(&mut self, peer: &PublicKey, since: Option<&str>, own: &mut Option<NodeHybridKey>,
+    pub fn leave_new(&mut self, peer: &PublicKey, since: Option<&str>, at: Id, own: &mut Option<NodeHybridKey>,
                      nodes: &mut Vec<NodeHybridKey>, identities: &mut Vec<IdentityKem>) -> String {
         let mut ids: Vec<Id> = own.iter().chain(nodes.iter()).map(id).chain(identities.iter().map(id)).collect();
         ids.sort_unstable();
         let had = self.0.get(peer);
-        if let Some((_, had)) = had.filter(|(mark, _)| since == Some(mark)) {
+        if let Some((_, had, _)) = had.filter(|(mark, ..)| since == Some(mark)) {
             let new = |i: Id| had.binary_search(&i).is_err();
             own.take_if(|r| !new(id(r)));
             nodes.retain(|r| new(id(r)));
             identities.retain(|r| new(id(r)));
         }
-        if let Some((mark, _)) = had.filter(|(_, had)| *had == ids) {
-            return mark.clone();
-        }
-        let mark = currents_core::b64u(&currents_core::random_bytes::<12>());
-        self.0.insert(*peer, (mark.clone(), ids));
+        let mark = match had.filter(|(_, had, _)| *had == ids) {
+            Some((mark, ..)) => mark.clone(),
+            None => currents_core::b64u(&currents_core::random_bytes::<12>()),
+        };
+        self.0.insert(*peer, (mark.clone(), ids, at));
         mark
     }
 
