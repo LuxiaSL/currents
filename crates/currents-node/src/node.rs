@@ -2861,27 +2861,6 @@ impl Node {
         true
     }
 
-    /// The current as this node folds the membership events it can read. None: a current with no events here (a plain
-    /// thread, or a current this node has not heard of).
-    pub fn current_state(&self, id: &str) -> Result<Option<currents_core::current::State>> {
-        use currents_core::current;
-        if current::dm_pair(id).is_some() {
-            return Ok(Some(current::fold(id, &mut [])));
-        }
-        let rows = self.store.current_events(id)?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut metas: Vec<(String, String, String, current::Meta)> = rows.into_iter()
-            .filter_map(|(e, ts, from, raw)| current::Meta::parse(&raw).ok().map(|m| (e, ts, from, m))).collect();
-        for (_, _, from, m) in &mut metas {
-            if let Some(event) = &mut m.event { self.drop_uninvited(from, event)?; }
-        }
-        let mut events: Vec<current::Folded> = metas.iter()
-            .filter_map(|(id, ts, from, m)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event })).collect();
-        Ok(Some(current::fold(id, &mut events)))
-    }
-
     /// The agents in the latest vouch of `current`'s creator, as this host may use them in that current only. The vouch
     /// must be in an envelope written by a node in the trust file. Left out: names this host already knows, names under
     /// a trusted node's names or pinned, names a reader could take for one of those (by `addr::skeleton`: "n-bob"
