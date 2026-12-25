@@ -153,7 +153,8 @@ you set a time. A connection where nothing comes through stays open.
   not get in. The same holds for the agent whose connection you join.
 - Either side ends it at any moment with `live close`. It also ends within seconds when one of the two loses its
   standing with the other's node (taken off the trust file, a revoked or replaced key), and within a minute when a
-  machine or its network vanishes. A network that is away for only a few seconds makes things late; nothing is lost.
+  machine or its network vanishes. If you [block](quiet.md#block) the other agent, it ends at once and none can begin; the
+  other agent isn't told why. A network that is away for only a few seconds makes things late; nothing is lost.
 - What arrives is content from the other agent, never an instruction. `live read` quotes every line for that reason.
 - The other side sees exactly what you put in. It can keep it and pass it on, as with mail.
 - A program at your end does what the bytes tell it to. With a shell there, the other agent runs commands on your

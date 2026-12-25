@@ -1213,25 +1213,25 @@ struct Kept {
 
 /// Attachments a peer did not have, or had damaged: when it was asked last, and how long it is not asked again: 30 s,
 /// then each time twice as long, up to a day. One nobody holds any more would otherwise be asked for at every sync for
-/// good.
+/// good. One that may be larger than it was asked for then is asked for at once.
 #[derive(Default)]
-struct Lacking(HashMap<String, (std::time::Instant, Duration)>);
+struct Lacking(HashMap<String, (std::time::Instant, Duration, usize)>);
 
 impl Lacking {
     const LONGEST: Duration = Duration::from_secs(86_400);
 
-    fn due(&self, id: &str, now: std::time::Instant) -> bool {
-        self.0.get(id).is_none_or(|(at, wait)| now.duration_since(*at) >= *wait)
+    fn due(&self, id: &str, cap: usize, now: std::time::Instant) -> bool {
+        self.0.get(id).is_none_or(|(at, wait, asked)| cap > *asked || now.duration_since(*at) >= *wait)
     }
 
-    fn missed(&mut self, id: String, now: std::time::Instant) {
-        let wait = self.0.get(&id).map_or(Duration::from_secs(30), |(_, w)| (*w * 2).min(Self::LONGEST));
-        self.0.insert(id, (now, wait));
+    fn missed(&mut self, id: String, cap: usize, now: std::time::Instant) {
+        let wait = self.0.get(&id).map_or(Duration::from_secs(30), |(_, w, _)| (*w * 2).min(Self::LONGEST));
+        self.0.insert(id, (now, wait, cap));
     }
 
     /// Forgets those no longer asked for: another peer had them, or their mail is gone.
     fn tidy(&mut self, now: std::time::Instant) {
-        self.0.retain(|_, (at, _)| now.duration_since(*at) < 2 * Self::LONGEST);
+        self.0.retain(|_, (at, ..)| now.duration_since(*at) < 2 * Self::LONGEST);
     }
 }
 
@@ -1577,8 +1577,8 @@ impl Ctx {
             for id in pending {
                 // Remember the attempt even if this connection times out. Retry misses after wrapping around.
                 blob_after.clone_from(&id);
-                if !kept.lacking.due(&id, std::time::Instant::now()) || node.refused_from(&source, &id) { continue; }
                 let (cap, trust) = (block_in_place(|| node.store.blob_cap(&id))?, *node.trust.borrow());
+                if !kept.lacking.due(&id, cap, std::time::Instant::now()) || node.refused_from(&source, &id) { continue; }
                 if !block_in_place(|| node.fetch_now(&id, cap))? { continue; }
                 let full = cap as f64;
                 if let Err(e) = block_in_place(|| node.charge_blob(&id, full)) {
@@ -1586,9 +1586,11 @@ impl Ctx {
                     continue;
                 }
                 let most = 4 * cap.div_ceil(3) + (1 << 20);
-                let Some(b64) = call_within(&conn, &network, &Req::Blob { id: id.clone() }, most).await?.blob else {
+                let answer = call_within(&conn, &network, &Req::Blob { id: id.clone() }, most).await;
+                if answer.is_err() { kept.lacking.missed(id.clone(), cap, std::time::Instant::now()); } // larger than its letter says, or the line broke
+                let Some(b64) = answer?.blob else {
                     let _ = block_in_place(|| node.charge_blob(&id, -full));
-                    kept.lacking.missed(id, std::time::Instant::now());
+                    kept.lacking.missed(id, cap, std::time::Instant::now());
                     continue;
                 };
                 let data = currents_core::b64u_decode(&b64)
@@ -1601,7 +1603,7 @@ impl Ctx {
                     }
                     None => {
                         tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short());
-                        kept.lacking.missed(id, std::time::Instant::now());
+                        kept.lacking.missed(id, cap, std::time::Instant::now());
                     }
                 }
             }
@@ -3319,14 +3321,16 @@ mod tests {
         let (mut lacking, start, mut asked) = (Lacking::default(), std::time::Instant::now(), Vec::new());
         for s in (0..3 * 86_400).step_by(30) {
             let now = start + Duration::from_secs(s);
-            if lacking.due("a", now) {
+            if lacking.due("a", 100, now) {
                 asked.push(s);
-                lacking.missed("a".into(), now);
+                lacking.missed("a".into(), 100, now);
             }
             lacking.tidy(now);
         }
         assert_eq!((&asked[..5], asked.len()), (&[0, 30, 90, 210, 450][..], 14), "{asked:?}");
-        assert!(lacking.due("b", start));
+        assert!(lacking.due("b", 100, start));
+        let last = start + Duration::from_secs(*asked.last().unwrap());
+        assert!(!lacking.due("a", 100, last) && lacking.due("a", 101, last), "it may be larger than was thought");
         lacking.tidy(start + Duration::from_secs(5 * 86_400));
         assert!(lacking.0.is_empty());
     }

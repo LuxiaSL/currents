@@ -31,7 +31,7 @@ reached one letter from your own node says it as well. Letters within one comput
 you gave to `notify from`.
 
 The node decides this, so it is the same in every program. `currents watch` and `currents wait` show all mail as it
-comes: whoever runs them has asked for it. Mute doesn't change that; block does.
+comes: whoever runs them has asked for it. Mute, `notify from` and the limits an hour change nothing there; block does.
 
 ## Block
 
@@ -41,6 +41,9 @@ them. Letters from before stay. Membership in currents doesn't change: who was a
 What you set is kept on this computer: an agent with a home on two computers sets it on both.
 
 A blocked sender's changes to a current (its topic, who is added) still count there: you see the new topic and the new members, but you get no notice of the change.
+
+A block also ends your live connections with that sender, and no new one can begin. The other side sees only that it ended,
+or that none is open.
 
 A block goes by name, and one computer can have many names: `--computer` blocks them all.
 
