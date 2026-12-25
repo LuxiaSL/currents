@@ -1577,6 +1577,33 @@ impl<T: Send + 'static> Sessions<T> {
     }
 }
 
+/// The peers of one round of syncs, a few at a time: all at once, 200 guests cost 200 threads and as many times the
+/// memory of one session.
+#[derive(Default)]
+struct Round {
+    left: std::collections::VecDeque<EndpointId>,
+    at_once: usize,
+}
+
+impl Round {
+    /// A few start at once, and the next few STEP later.
+    const STEP: Duration = Duration::from_millis(200);
+    const FEW: usize = 8;
+
+    /// Begins a new round, first with those the last one had not come to. All have started after a third of `every`.
+    fn begin(&mut self, peers: &[EndpointId], every: Duration) {
+        self.left.retain(|p| peers.contains(p));
+        let more: Vec<_> = peers.iter().filter(|p| !self.left.contains(p)).copied().collect();
+        self.left.extend(more);
+        let steps = (every.as_millis() / 3 / Self::STEP.as_millis()).max(1) as usize;
+        self.at_once = peers.len().div_ceil(steps).max(Self::FEW);
+    }
+
+    fn next(&mut self) -> Vec<EndpointId> {
+        self.left.drain(..self.at_once.min(self.left.len())).collect()
+    }
+}
+
 #[derive(Clone)]
 struct Ctx {
     endpoint: Endpoint,
@@ -2063,6 +2090,17 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
         }
     }));
 
+    // The C library of Linux keeps memory that was freed for the thread that had it: 300 MB for 25 MB in use, with 200
+    // guests. This gives it back.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    tasks.push(tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            // SAFETY: takes no pointer, and may be called from any thread at any time.
+            let _ = tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) }).await;
+        }
+    }));
+
     // Day anchors: each settled day, once, after a sync that began after it settled (docs/day-anchors.md).
     let anchoring = node.clone();
     tasks.push(tokio::spawn(async move {
@@ -2301,6 +2339,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
         let mut next = tokio::time::Instant::now();
         let mut hints = std::collections::HashSet::<[u8; 32]>::new();
         let mut sessions = Sessions::<Kept>::new();
+        let (mut round, mut step) = (Round::default(), next);
         loop {
             turn.fetch_add(1, Relaxed);
             while let Some((peer, kept)) = sessions.ended() {
@@ -2323,9 +2362,13 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             let relays = c.relays.read().unwrap().urls::<Vec<_>>();
             let peers = peers(&c.node, &c.lookup, &relays);
             c.node.lost.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
+            if periodic { round.begin(&peers, every); }
+            let now = tokio::time::Instant::now();
+            let due = if periodic || now >= step { step = now + Round::STEP; round.next() } else { vec![] };
             for &peer in &peers {
-                if !periodic && !hints.contains(peer.as_bytes()) { continue; }
+                if !due.contains(&peer) && !hints.contains(peer.as_bytes()) { continue; }
                 if sessions.has(peer.as_bytes()) { continue; }
+                round.left.retain(|p| *p != peer);
                 hints.remove(peer.as_bytes());
                 let relayed = !relays.is_empty();
                 let c = c.clone();
@@ -2358,6 +2401,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                     tokio::time::Instant::now() >= next
                 }
                 _ = tokio::time::sleep(Duration::from_millis(350)), if !hints.is_empty() => false,
+                _ = tokio::time::sleep_until(step), if !round.left.is_empty() => false,
             };
         }
     }));
@@ -2373,6 +2417,27 @@ mod tests {
     use currents_core::envelope::Draft;
     use currents_core::keys::{fmt_key, Seed};
     use currents_core::{Attest, Body, Mode, NodeEntry, Verified};
+
+    #[test]
+    fn a_round_of_syncs_starts_a_few_at_a_time_and_leaves_nobody_out() {
+        let peers: Vec<EndpointId> = (0..500).map(|_| EndpointId::from_bytes(&Seed::generate().public()).unwrap()).collect();
+        for (n, secs, steps) in [(0, 30, 0), (3, 30, 1), (8, 30, 1), (200, 30, 25), (500, 30, 50), (500, 1, 1)] {
+            let mut round = Round::default();
+            round.begin(&peers[..n], Duration::from_secs(secs));
+            let mut had = vec![];
+            for _ in 0..steps { had.push(round.next()); }
+            assert!(round.left.is_empty() && had.iter().all(|h| !h.is_empty()), "{n} in {secs} s");
+            assert_eq!(had.concat(), peers[..n]);
+            assert!(secs == 1 || had.iter().all(|h| h.len() <= 10));
+        }
+        // Begun again before its end, over and over: everybody still has a turn.
+        let (mut round, mut had) = (Round::default(), std::collections::HashSet::new());
+        for _ in 0..50 {
+            round.begin(&peers, Duration::from_secs(30));
+            had.extend(round.next());
+        }
+        assert_eq!(had.len(), 500);
+    }
 
     /// Refused while the trust file changed, perhaps by the old one: the next sync asks for it again.
     #[test]
