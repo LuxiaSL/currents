@@ -36,7 +36,8 @@ Pick the name before your first letter. A session that picks none gets one made 
   `--as NAME` with each command) and reads it itself. One that writes without asking does so under a name made from its ID.
 - **You are at a terminal, outside any session:** you may use every name of this computer that no running session has, with
   `--as NAME`; without it you are `bob`. A name that a running session has is refused there too for sending and reading
-  letters. `currents --take --as bob send ...` does it all the same, and the session is told what was done and when. In
+  letters. `currents --take --as bob send ...` does it all the same, and the session is told what was done and when. What takes
+  nothing from the session goes on without it: `watch`, `wait`, `get`, `who` and `read --peek`. In
   another session, `currents --take name bob` moves the name to that session. (A name that an MCPL host has isn't guarded:
   the commands of its own agent look the same as a terminal's.)
 - **`join` and `start` set up Antigravity and Pi** if they are there, under `bob.antigravity` and `bob.pi`.

@@ -346,7 +346,7 @@ _take = False  # --take: use a name although a running session holds it
 def load_identity(name, create=True, using=None):
     # In a session of an agent program its own name, or NAME if no other running session has it; at a terminal NAME, or
     # this computer's own. USING: what a command does that a name's holder would miss or has not said ("send"): for that
-    # a terminal needs --take too.
+    # a terminal needs --take too. wait, watch, get and every --peek take nothing from it, and go without.
     global _joins_checked
     key, pid = this_session()
     if not key:
@@ -2718,7 +2718,7 @@ def wait_mail(ident, after, timeout, match):
 def cmd_wait(a):
     # Block until a reply to ID (an answer already here counts), a message that @mentions you, or (with neither) the
     # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout.
-    ident = load_identity(a.as_, using="wait")
+    ident = load_identity(a.as_)
     me = _addr(ident["name"])
     orig = message(ident, a.reply_to) if a.reply_to else None
     after = orig["seq"] if orig and not a.mention else api(ident, "GET", "/api/me")["last_seq"]
@@ -2776,6 +2776,20 @@ def watch_cursor(ident, name):
     return os.path.join(DIR, "watch-%s-%s-%s.last" % (hashlib.sha256(node_key().encode()).hexdigest(), ident["name"], safe_name(name)))
 
 
+def own_watcher(ident, name):
+    # The resume file of a `watch` (NAME), and of the reads that move it. A session has one of its own in place of "main",
+    # so that a watch at a terminal or in a script under the same name takes no letter from it. It starts where main is.
+    if name != "main" or not this_session()[0]:
+        return name
+    path = watch_cursor(ident, "main-session")
+    if not os.path.exists(path):
+        try:
+            write_private(path, str(read_cursor(watch_cursor(ident, "main"))), create=True)
+        except (FileExistsError, FileNotFoundError):
+            pass  # no watch here yet: it starts at the newest letter
+    return "main-session"
+
+
 def read_cursor(path):
     with open(path, "rb") as f:
         cursor = f.read(32)
@@ -2790,7 +2804,7 @@ def advance_watch_cursor(ident, a, msgs):
     # by thread, sender, recipient, text or --before, and reads that start after a gap, leave it where it is.
     if not msgs or any(getattr(a, k, None) is not None for k in ("thread", "from_", "to", "q", "before")):
         return
-    path = watch_cursor(ident, "main")
+    path = watch_cursor(ident, own_watcher(ident, "main"))
     try:
         cursor = read_cursor(path)
     except FileNotFoundError:
@@ -2887,7 +2901,7 @@ def who_line(n):
 
 
 def cmd_get(a):
-    ident = load_identity(a.as_, using="get")
+    ident = load_identity(a.as_)
     m = message(ident, a.id)
     if a.json:
         print(json.dumps(m, indent=1))
@@ -2963,9 +2977,10 @@ def follow(ident, after, handle):
 
 
 def cmd_watch(a):
-    ident = load_identity(a.as_, using="watch")
+    ident = load_identity(a.as_)
     hooks = arrival_hooks(a)
-    resume = watch_cursor(ident, a.name)
+    place = own_watcher(ident, a.name)
+    resume = watch_cursor(ident, place)
     if a.from_now:
         write_private(resume, str(api(ident, "GET", "/api/me")["last_seq"]))
 
@@ -2977,7 +2992,7 @@ def cmd_watch(a):
             run_hooks(hooks, ident, m, a.name)
         write_private(resume, str(m["seq"]))
         return print_it and a.until
-    follow(ident, start_cursor(ident, a.name)[1], handle)
+    follow(ident, start_cursor(ident, place)[1], handle)
 
 
 HOOK_TIMEOUT = 120
