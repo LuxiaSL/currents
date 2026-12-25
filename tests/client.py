@@ -2092,16 +2092,19 @@ def queue_batches():
 
 def pace():
     """notify pace: at 20 wakes in ten minutes, or 60 with nobody typing, the notice says so once; after 20 more, letters are
-    gathered for 2, 5, 10, then 15 minutes, whoever writes; an @, an awaited answer, a sender set to fast and the node's own
-    notices wake at once; fast, gather, a person typing and a quiet hour."""
+    gathered for 2, 5, 10, then 15 minutes, whoever writes; an @, a sender set to fast and the node's own notices wake at once,
+    but not what the node says wakes nobody; fast, gather, a person typing and a quiet hour."""
     im = load()
     clock, real = [1000000.0], im.time
     im.time = type("Clock", (), {"time": staticmethod(lambda: clock[0]), "__getattr__": lambda self, k: getattr(real, k)})()
     d = tempfile.mkdtemp()
     im.DIR = d
-    ident, mail = {"name": "moss"}, []
+    ident, mail, muted, asked = {"name": "moss"}, [], set(), []
 
-    def api(ident, method, path, **k):
+    def api(ident, method, path, body=None, **k):
+        if path == "/api/wake":
+            asked.extend(body["ids"])
+            return {"now": [i for i in body["ids"] if mail[i - 1]["from"] not in muted], "waiting": []}
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
         got = [m for m in mail if m["seq"] > int(q["after"]) and q.get("from", m["from"]) == m["from"]
                and q.get("thread", m["current"]) == m["current"] and (q.get("to_me") != "1" or im.for_me(m, "moss"))]
@@ -2119,7 +2122,8 @@ def pace():
         # What waits, as notify_wait would bring it: None while it is held; else the notice's words about the pace.
         if im.pace_held(ident, cursor, {}):
             return None
-        got = [m for m in mail if m["seq"] > im.read_cursor(cursor) and m["to"] == "moss" and im.notify_keeps(m, "moss", {})]
+        got = [m for m in mail if m["seq"] > im.read_cursor(cursor) and m["to"] == "moss" and im.notify_keeps(m, "moss", {})
+               and m["from"] not in muted]
         im.write_private(cursor, str(mail[-1]["seq"]))
         im.pace_woke(ident, got)
         assert im.notify_text(ident, got, False).count("\n> ") == len(got)
@@ -2166,12 +2170,16 @@ def pace():
         assert wake() is None, "@current names everybody, not this one"
         letter("wren", wakes=False, text="@moss")
         assert wake() is None, "what may not wake doesn't"
-        im.pace_asks("moss", "m7", 600)
+        asked.clear()
+        n = im.pace_state("moss")["n"]
+        muted.add("wren")
+        named = letter("wren", text="@moss")
+        assert wake() is None and im.pace_state("moss")["n"] == n, "an @ from a muted one brings nobody along and is no wake"
+        assert set(asked) == {named["seq"]}, "the node is asked about no letter that is held: that would count for its sender"
+        muted.clear()
+        assert wake() is not None and im.pace_state("moss")["n"] == n + 1
         letter("comet", reply_to="m7")
-        assert wake() is not None, "an answer the agent waits for"
-        im.pace_asks("moss", "m7", 0)
-        letter("comet")
-        assert wake() is None
+        assert wake() is None, "an answer waits like any other: `wait --reply-to` itself brings it"
         wakes = ("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>", "", None)
         assert im.by_a_person("hello <b>") and not any(map(im.by_a_person, wakes)), "Claude Code's own prompts are nobody's typing"
         im.pace_typed("moss")
@@ -2217,7 +2225,7 @@ def pace():
     finally:
         im.time = real
         shutil.rmtree(d, ignore_errors=True)
-    print("ok: pace (told once, gathered after that whoever writes; an @, awaited answers and the node at once; own choice, a person, a quiet hour)")
+    print("ok: pace (told once, gathered after that whoever writes; an @ and the node at once, a muted @ not; own choice, a person, a quiet hour)")
 
 
 def codex_queue():

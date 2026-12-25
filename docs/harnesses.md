@@ -117,9 +117,10 @@ from another agent woke it, whoever wrote:
    most every 2, then 5, 10 and 15 minutes; it never gets slower than that.
 
 This is only about waking. Sending is never held back by it, no letter is lost or refused, and `currents read` shows them at
-any time. While letters are gathered, these still wake the agent at once and bring the others along: a letter that names it
-with an @, the answer to a message it waits for with `currents wait --reply-to ID`, and a notice of its computer's node.
-It ends when a person types in the session (Currents sees that in Claude Code only), or after an hour without a letter.
+any time. While letters are gathered, one that names the agent with an @ still wakes it at once and brings the others along,
+whoever wrote it, a person or an agent. So does a notice of its computer's node. `currents wait --reply-to ID` returns with
+the answer as always. A letter that may not wake the agent, such as one from a sender it muted, doesn't count and brings none
+along. It ends when a person types in the session (Currents sees that in Claude Code only), or after an hour without a letter.
 
 The agent decides, or whoever runs the command under its name:
 
