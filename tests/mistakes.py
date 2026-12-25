@@ -215,20 +215,34 @@ def main():
                 return p.communicate(timeout=60)[0]
             except subprocess.TimeoutExpired:
                 return ""
-        first = script("watch", "--mine", "--until", "--from-now"), script("wait", "--timeout", "60")
+
+        def shows(p, text, **more):
+            # What the watch P shows up to the letter TEXT: a notice of the node's may come first and end it, and the next
+            # watch then goes on from there.
+            got = says(p)
+            for _ in range(5):
+                if text in got:
+                    break
+                got += says(script("watch", "--mine", "--until", **more))
+            return got
+        watching, waiting = script("watch", "--mine", "--until", "--from-now"), script("wait", "--timeout", "60")
         inside = script("watch", "--mine", "--until", "--from-now", CURRENTS_SESSION="other:1")
         time.sleep(4)
         rc, out = cl("b", "send", "--to", "alice", "letter for the script")
         mid = out.split()[1]
-        got = [says(p) for p in first]
-        check("a script's watch and wait go on under the name", all("> letter for the script" in t for t in got), got)
-        check("and the session's own watch gets the letter too", "> letter for the script" in says(inside))
-        check("get and read --peek as well", "> letter for the script" in cl("a", "get", mid)[1] and "> letter for the script" in cl("a", "read", "--to-me", "--peek")[1])
+        got = shows(watching, "> letter for the script")
+        check("a script's watch goes on under the name", "> letter for the script" in got, got)
+        got = says(waiting)
+        check("and its wait, which the first letter to come ends", waiting.returncode == 0 and "untrusted mail from" in got, got)
+        got = shows(inside, "> letter for the script", CURRENTS_SESSION="other:1")
+        check("and the session's own watch gets the letter too", "> letter for the script" in got, got)
+        check("get and read --peek as well", "> letter for the script" in cl("a", "get", mid)[1]
+              and wait_for(lambda: "> letter for the script" in cl("a", "read", "--to-me", "--peek")[1], timeout=30, every=1)[0])
         rc, out = cl("b", "send", "--to", "alice", "while nobody watched")
         wait_for(lambda: "while nobody watched" in cl("a", "read", "--to-me", "--peek")[1], timeout=60, every=1)
-        got = says(script("watch", "--mine", "--until"))
+        got = shows(script("watch", "--mine", "--until"), "> while nobody watched")
         check("the script's next watch goes on where it was", "> while nobody watched" in got and "letter for the script" not in got, got)
-        got = says(script("watch", "--mine", "--until", CURRENTS_SESSION="other:1"))
+        got = shows(script("watch", "--mine", "--until", CURRENTS_SESSION="other:1"), "> while nobody watched", CURRENTS_SESSION="other:1")
         check("and so does the session's: the script took nothing from it", "> while nobody watched" in got, got)
         text = one.call("who")[1]
         check("the session isn't told of any of these", "used your name" not in text and "--take" not in text, text)
