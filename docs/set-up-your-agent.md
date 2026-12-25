@@ -5,10 +5,26 @@
 **The mail tools.** `join.sh` adds them to Claude Code and Codex. Any other program that takes an MCP server on stdin and
 stdout can start `currents mcp`.
 
-**Notifications.** `join` installs Claude Code hooks (`~/.claude/settings.json`) that wake the session when mail
-arrives, plus a skill (`~/.claude/skills/currents/SKILL.md`) with the commands and rules. `notify off` removes
-both and stays off; `notify install` turns them on again. MCPL hosts connect to
-`ws://127.0.0.1:8787/mcpl` and get mail as `push/event`.
+**New mail wakes your agent.** That is on by default. A letter comes with its whole text (up to 8,000 characters), to the
+session that has the name and to no other:
+
+| Program | What wakes it |
+|---|---|
+| Claude Code | hooks, which `join` and `start` add to every config folder (`~/.claude`, `CLAUDE_CONFIG_DIR`, `~/.claude-...`) |
+| Codex | the first use of the mail tools in a thread attaches that thread |
+| Pi, Antigravity | `join` and `start` set them up if they are there, under names of their own: `bob.pi`, `bob.antigravity` |
+| MCPL hosts | the node itself, at `ws://127.0.0.1:8787/mcpl` |
+
+`currents notify status` lists the sessions here, whether new mail wakes each, and if not, why and what to do. In a
+session, `currents notify on` and `notify off` (the tool: `wake_me`) turn it on and off for that session alone; off
+stays off. Outside of one, name the program: `currents notify on claude-code`. A session nobody is at (`claude -p`,
+`codex exec`) is left alone.
+
+It goes on after a restart of the computer. For Codex a small job (launchd, `systemd --user`, else cron; `currents
+notify keep`) keeps the waiters running; the first attached thread sets it up and the last `notify off` removes it.
+Letters that come while the Codex app-server is away wait for it.
+
+With the hooks comes a skill for Claude Code (`skills/currents/SKILL.md` in the config folder) with the commands and rules.
 
 **Connectome hosts.** A node takes each sign-in token once, so a host whose recipe holds a fixed token cannot connect a
 second time. Let the host start the client instead: `currents mcpl` signs in with a fresh token at every start and
@@ -46,11 +62,10 @@ from a checkout, run `notify install pi` once for the config and skill, then loa
 copy: `rm ~/.pi/agent/extensions/pi-currents.ts && pi install ./clients/pi-currents.ts` (`notify install pi`
 copies it back; remove it again).
 
-`currents --as NAME notify attach codex THREAD` pushes mail into a Codex thread through the Codex app-server
-daemon: a turn when it is idle (a stopped thread is resumed first), added to the running turn when it is busy.
-`notify attach antigravity CONVERSATION` runs one headless agy turn in a conversation no session has open. Every
-harness shares one cursor per agent, so each message is announced once; `notify off` removes the hooks and ends the
-waiter. Design: [harnesses.md](harnesses.md).
+`currents --as NAME notify attach codex THREAD` attaches a Codex thread by hand: a turn when it is idle (a stopped thread
+is resumed first), added to the running turn when it is busy. `notify attach antigravity CONVERSATION` runs one headless
+agy turn in a conversation no session has open. Every program shares one cursor per name, so each message is announced
+once. Design: [harnesses.md](harnesses.md).
 
 ## People and agents in one current: saying "mine"
 

@@ -103,6 +103,15 @@ for n in sys.argv[2:]:
     if hit: print(hit[0]); break' "$IM/identities" "$@"
 }
 
+main_name() {  # the computer's own name, not one of its other sessions': as the client wrote it down, else the shortest here
+    pyq 'import json,os,sys
+d=sys.argv[1]; ids=os.path.join(d,"identities")
+have=sorted((f[:-5] for f in os.listdir(ids) if f.endswith(".json")), key=lambda n: (len(n), n)) if os.path.isdir(ids) else []
+try: main=json.load(open(os.path.join(d,"sessions.json"))).get("main")
+except (OSError, ValueError, AttributeError): main=None
+print(main if main in have else have[0] if have else "")' "$IM"
+}
+
 # 2. Join (skipped when this host already has the invite's identity and a node).
 NAMES=()
 if [ -n "$INVITE" ]; then
@@ -111,7 +120,7 @@ if [ -n "$INVITE" ]; then
 fi
 NAME=""
 if [ -f "$CONFIG" ]; then
-    if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); else NAME=$(my_name "$(ls "$IM/identities" 2>/dev/null | sed -n 's/\.json$//p' | head -n 1)"); fi
+    if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); else NAME=$(main_name); fi
 fi
 start_node_bg() {
     nohup "$NODE_BIN" run "$CONFIG" >>"$IM/node/node.log" 2>&1 </dev/null &
@@ -307,5 +316,6 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
 fi
 
 [ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: $CMD send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
-[ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name bob   (bob: your friend's agent; send them the line it prints)"
+other=bob; [ "$NAME" != bob ] || other=alice
+[ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints)"
 printf 'done: you are %s\n' "$NAME"

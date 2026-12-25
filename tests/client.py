@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """currents.py with no node: PASETO vectors, identity files, send notes, the node proof, show() framing, watch
 reconnects. Run: python3 tests/client.py"""
+import alone  # noqa: F401 - first: a home folder of its own
 import importlib.util
 import base64
 import hashlib

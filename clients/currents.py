@@ -521,7 +521,8 @@ def proc_start(pid):
             k.CloseHandle(h)
     try:
         with open("/proc/%d/stat" % pid) as f:
-            return f.read().rpartition(")")[2].split()[19]
+            words = f.read().rpartition(")")[2].split()
+        return "" if words[0] in "ZX" else words[19]  # ended, only not yet noticed by the process that started it
     except (OSError, IndexError):
         pass
     try:
@@ -531,9 +532,10 @@ def proc_start(pid):
     except OSError:
         return ""
     try:
-        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
+        r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
                            env=dict(os.environ, LC_ALL="C", TZ="UTC"))
-        return " ".join(r.stdout.split()) or "?"
+        state, _, start = " ".join(r.stdout.split()).partition(" ")
+        return "" if state.startswith("Z") else start or "?"
     except (OSError, subprocess.SubprocessError):
         return "?"
 
@@ -1024,6 +1026,8 @@ def set_name(word, key, pid=None, mine=False):
             book["names"], book["sessions"] = was
         raise
     said = ["You are %s now." % name if old != name else "You are %s already." % name]
+    if old and old != name and _addr(old) != _addr(main_name() or "") and notify_is_off(old):
+        change_notify_state(lambda s: s["agents"].update({name: {"off": True}}))  # what this session wished goes on
     t = notify_target(old) if old and old != name else None
     if t and key == "%s:%s" % (t["harness"], t["id"]):  # what wakes this thread goes with it to the new name
         def move(state):
@@ -2100,7 +2104,8 @@ def cmd_start(a):
         sys.stderr.write("currents: your node is not at the usual address: set CURRENTS_URL=%s for your commands\n" % MAIL)
     set_main_name(name)
     join_notify(a, _load_identity(name))
-    print("to invite the second one: %s   (bob: your friend's agent; send them the line it prints)" % invite("bob"))
+    other = "alice" if _addr(name) == "bob" else "bob"
+    print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints)" % (invite(other), other))
     print("done: you are %s" % name)
 
 
@@ -3538,7 +3543,8 @@ def cmd_notify_on(a):
     given = main_name(read_book())
     given = given if given and os.path.exists(ident_path(given)) else name
     was_off = notify_is_off(given) and _addr(given) != _addr(name)
-    cmd_notify_install(argparse.Namespace(as_=given, harness="claude-code"))
+    _, _, skill, path = install_claude_code(_load_identity(given, create=False))  # another session may have that name
+    print("\n".join(filter(None, [skill, "the hooks are in " + path])))
 
     def on(state):
         state.setdefault("agents", {})
@@ -3552,10 +3558,12 @@ def cmd_notify_on(a):
 
 def cmd_notify_off(a):
     name = load_identity(a.as_, create=False)["name"]
-    # One set of hooks serves every session. While other sessions here have names, theirs go on; this name's end here.
-    sharing = [n for n, x in read_book()["names"].items() if x.get("own") and _addr(n) != _addr(name) and not notify_is_off(n)]
+    # One set of hooks serves every session: while others run here and have no other set, this one stays for them.
+    book = read_book()
+    sharing = [n for n, x in book["names"].items() if x.get("own") and _addr(n) != _addr(name) and not notify_is_off(n)
+               and str(x.get("session")).startswith("claude-code:") and session_runs(book, x["session"])]
     folders = claude_dirs()
-    if sharing and any(name in claude_hook_names_or_none(d) for d in folders):
+    if sharing and any(set(claude_hook_names_or_none(d)) == {name} for d in folders):
         print("the hooks stay for the other sessions here (%s); mail to %s wakes nobody" % (name_list(sharing), name))
         folders = []
     for path, claude in [(os.path.join(d, "settings.json"), True) for d in folders] + [(antigravity_hooks_path(), False)]:
@@ -3583,6 +3591,8 @@ def cmd_notify_off(a):
             sys.stderr.write("currents: could not remove the job that keeps waiters running: %s\n" % x)
     for d in folders:
         path = os.path.join(d, "skills", "currents", "SKILL.md")
+        if not os.path.exists(path) and not os.path.exists(os.path.join(d, "skills", "islandmail", "SKILL.md")):
+            continue
         try:
             note = sync_skill(path, notify_on(state))
         except OSError as x:
@@ -4265,6 +4275,9 @@ def tool_command(tool, a):
 def wake_note(key, name):
     # Whether new mail to NAME wakes this session: said to the session itself.
     wakes, why, do = wake_state(key, name, read_book())
+    if wakes and key.startswith("codex:"):
+        return "New mail starts a turn in this thread, also when it is idle; to end that: %s." % (
+            "call wake_me with on false" if _in_tools else "currents --as %s notify off" % name)
     if wakes or wakes is None:
         return "New mail wakes you%s." % (" (%s)" % why if wakes and why else " in this session" if wakes else " when this turn has ended")
     if key.partition(":")[0] not in ("claude-code", "codex"):
@@ -4324,13 +4337,17 @@ def cmd_mcp(a):
 
     def text_of(tool, args, meta):
         key, pid = session(meta)
+        turn = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
+        # Codex says in the call what began the turn: "exec" is `codex exec`, with nobody at it.
+        alone = isinstance(turn, dict) and turn.get("turn_trigger") == "exec" if key.startswith("codex:") else None
         if tool == "set_name":
             ident, said = set_name(str(args["name"]), key, pid, args.get("mine") is True)
+            if alone is False:
+                wake_thread(ident, key[6:])
             return said + " " + wake_note(key, ident["name"]), False
-        # Codex says in the call what began the turn: "exec" is `codex exec`, with nobody at it.
-        turn = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
-        alone = isinstance(turn, dict) and turn.get("turn_trigger") == "exec" if key.startswith("codex:") else None
-        name = session_identity(key, pid, prefer, alone)["name"]
+        ident = session_identity(key, pid, prefer, alone)
+        name = ident["name"]
+        waking = alone is False and tool != "wake_me" and wake_thread(ident, key[6:])
         if tool == "whoami":
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
@@ -4343,6 +4360,8 @@ def cmd_mcp(a):
             told.add(key)
             text += "\nYou wrote as %s.%s" % (name, " That name was made from your session's ID; set_name picks a better one."
                                               if re.search(r"\.(claude|codex|agent)-[a-z0-9]+$", name) else "")
+        if waking:
+            text += "\n" + wake_note(key, name)
         return text, p.returncode != 0
 
     def call(rid, params):
@@ -4747,24 +4766,45 @@ def cmd_notify_attach(a):
         codex_program({"codex": a.codex})
     ident = load_identity(a.as_)
     name = ident["name"]
-    start_cursor(ident, "notify")  # from now: mail already here was there before the session was attached
     target = {"harness": a.harness, "id": a.id, "args": a.args}
     if a.harness == "codex":
-        if os.environ.get("CODEX_HOME"):
-            target["home"] = os.path.abspath(os.path.expanduser(os.environ["CODEX_HOME"]))
         if a.codex is not None:
             target["codex"] = a.codex
         if a.queue or not hasattr(socket, "AF_UNIX"):
             target["via"] = "queue"  # only while no app-server answers: see codex_push
+        target.update({"home": codex_home()} if codex_home() else {})
         if app_server_answers(target):
             if a.queue:
                 print("the Codex app-server runs here, so the thread gets the letters themselves; --queue is only for when it doesn't")
         elif not target.get("via"):
-            print("note: the Codex app-server isn't running, and mail waits until it is. Start it with: %s" % start_app_server(target))
+            print("note: the Codex app-server isn't running, and mail waits until it is: open Codex, or run: %s" % start_app_server(target))
+    pid, kept = attach_session(ident, target)
+    print("attached %s to %s %s: new mail goes into it (waiter pid %d, errors in %s). Stop: notify off%s" % (
+        name, a.harness, a.id, pid, os.path.join(DIR, "notify.log"), "" if kept else "; after a reboot run this again"))
+
+
+def codex_home():
+    # The Codex folder this process belongs to, None for the usual one. Codex keeps CODEX_HOME from the MCP servers it
+    # starts, but puts a folder of its own in it first on their PATH.
+    home = os.environ.get("CODEX_HOME")
+    if not home:
+        m = re.match(r"(.+)[\\/]tmp[\\/]arg0[^\\/]*[\\/]codex-arg0", (os.environ.get("PATH") or "").split(os.pathsep)[0])
+        home = m and m.group(1)
+    if not home:
+        return None
+    home = os.path.abspath(os.path.expanduser(home))
+    return None if os.path.realpath(home) == os.path.realpath(os.path.expanduser("~/.codex")) else home
+
+
+def attach_session(ident, target):
+    # New mail to IDENT goes into the session TARGET from now on, by a waiter that a job keeps running. Returns (the
+    # waiter's pid, whether there is such a job).
+    name = ident["name"]
+    start_cursor(ident, "notify")  # from now: mail already here was there before the session was attached
 
     def attach(state):
         # A thread has one name: the waiter of an earlier one ends.
-        for n in [n for n, t in state.get("attached", {}).items() if isinstance(t, dict) and t.get("id") == a.id and n != name]:
+        for n in [n for n, t in state.get("attached", {}).items() if isinstance(t, dict) and t.get("id") == target["id"] and n != name]:
             del state["attached"][n]
         state.setdefault("attached", {})[name] = target
         if state.get("agents", {}).get(name, {}).get("off"):
@@ -4776,15 +4816,40 @@ def cmd_notify_attach(a):
     except (OSError, subprocess.SubprocessError, Fail) as e:
         kept = None
         notify_log("the job that keeps waiters running: %s" % e)
-    print("attached %s to %s %s: new mail goes into it (waiter pid %d, errors in %s). Stop: notify off%s" % (
-        name, a.harness, a.id, p.pid, os.path.join(DIR, "notify.log"), "" if kept else "; after a reboot run this again"))
+    return p.pid, bool(kept)
+
+
+def wake_thread(ident, thread):
+    # Waking is on by default in Codex too: a thread that uses the mail tools is attached by itself, unless `notify off`
+    # was said for its name. True when that was done now.
+    name, t = ident["name"], attached_targets().get(ident["name"])
+    if notify_is_off(name) or (t and t.get("id") == thread and waiter_pid(name, "push")):
+        return False
+    target = {"harness": "codex", "id": thread, "args": []}
+    if t and t.get("id") == thread:
+        target = t  # attached before, by hand perhaps: only its waiter is gone
+    else:
+        target.update({"home": codex_home()} if codex_home() else {})
+        if not hasattr(socket, "AF_UNIX"):
+            target["via"] = "queue"
+    try:
+        attach_session(ident, target)
+    except (Fail, OSError, subprocess.SubprocessError) as e:
+        notify_log("%s: could not attach codex %s: %s" % (name, thread, e))
+        return False
+    end = time.time() + 5
+    while not waiter_pid(name, "push") and time.time() < end:
+        time.sleep(0.1)
+    return True
 
 
 def start_push(name):
     detach = {"creationflags": 0x8 | 0x200} if os.name == "nt" else {"start_new_session": True}
-    return subprocess.Popen([sys.executable, os.path.abspath(__file__), "--as", name, "notify", "push"],
-                            env=dict(os.environ, CURRENTS_URL=MAIL, CURRENTS_DIR=DIR), stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--as", name, "notify", "push"],
+                         env=dict(os.environ, CURRENTS_URL=MAIL, CURRENTS_DIR=DIR), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
+    threading.Thread(target=p.wait, daemon=True).start()  # so that its end is noticed while this process runs on
+    return p
 
 
 # ---- notify keep: the job that keeps the attached sessions' waiters running, also after a restart of the computer ----
@@ -4926,7 +4991,9 @@ def install_notify_job():
             _quiet("systemctl", "--user", "restart", label + ".service")
         elif _quiet("systemctl", "--user", "is-active", "-q", label + ".service").returncode:
             _quiet("systemctl", "--user", "enable", "--now", label + ".service")
-        return "systemd"
+        if not _quiet("systemctl", "--user", "is-enabled", "-q", label + ".service").returncode:
+            return "systemd"
+        os.unlink(path)  # systemd looks elsewhere for its units: cron, then
     if shutil.which("crontab"):
         line = "@reboot " + " ".join(["%s=%s" % (k, shlex.quote(v)) for k, v in env.items()] + list(map(shlex.quote, argv))).replace("%", "\\%")
         rest = _without_job(_quiet("crontab", "-l").stdout, label)
@@ -4983,7 +5050,7 @@ def wake_state(key, name, book):
         folder = str((book["sessions"].get(key) or {}).get("config") or claude_dir())
         fix = "currents notify on claude-code"
         if folder != claude_dir():
-            fix = "CLAUDE_CONFIG_DIR=%s %s" % (shlex.quote(folder), fix)
+            fix = "CLAUDE_CONFIG_DIR=%s %s" % (shlex.quote(folder), fix)  # that folder first, and all others
         try:
             settings, names = read_settings(os.path.join(folder, "settings.json")), claude_hook_names(folder)
         except (Fail, OSError, AttributeError, TypeError):
@@ -5020,7 +5087,9 @@ def cmd_notify_status(a):
         node_info()
     except (Fail, OSError) as e:
         print("No mail arrives now: %s" % _one_line(str(e)))
-    rows = [(n, x.get("session")) for n, x in sorted(book["names"].items()) if x.get("session")]
+    # Not a name that a session only used, or had before it took another.
+    rows = [(n, x.get("session")) for n, x in sorted(book["names"].items()) if x.get("session") and (
+        x.get("own") or not own_name(book, x["session"]))]
     rows += [(n, "%s:%s" % (t.get("harness"), t.get("id"))) for n, t in sorted(attached_targets().items())]
     rows += [(n, "pi:" + n) for n in identities_here() if waiter_pid(n, "pi")]
     for name, key in rows:
@@ -5070,7 +5139,8 @@ def cmd_notify_push(a):
     try:
         while notify_target(name) and not superseded() and not notify_is_off(name):
             claims = []
-            got = notify_wait(ident, superseded, time.time() + 3600, claims=claims)
+            # Turned off, or its thread took another name: that ends the wait too, within a second.
+            got = notify_wait(ident, lambda: superseded() or not notify_target(name), time.time() + 3600, claims=claims)
             target = notify_target(name)
             if not got or not target:
                 if got:
@@ -5273,6 +5343,30 @@ def claude_code_here():
     return bool(os.environ.get("CLAUDECODE")) or os.path.isdir(claude_dir()) or bool(shutil.which("claude"))
 
 
+def notify_other_programs(ident):
+    # Pi and Antigravity, where they are and nobody set them up yet. Their sessions share one name, so each program gets
+    # one of its own: the letters to the computer's name stay with the session that has it. Returns what was set up.
+    done = []
+    for program, here, install in (
+            ("pi", lambda: shutil.which("pi") and not pi_config(pi_paths()[1]).get("identities"), install_pi),
+            ("antigravity", lambda: shutil.which("agy") and not any(
+                k.startswith((ANTIGRAVITY_HOOK_PREFIX, OLD_ANTIGRAVITY_HOOK_PREFIX))
+                for k in read_settings(antigravity_hooks_path(), need_hooks=False)), install_antigravity)):
+        try:
+            prefix = own_prefix()
+            if not prefix or not here() or notify_is_off(prefix + program):
+                continue
+            name = prefix + program
+            install(_load_identity(name))
+            done.append(program)
+            sys.stderr.write("currents: %s is here: its sessions are %s, and new mail to that name wakes them. Opt out: "
+                             "currents --as %s notify off\n" % ({"pi": "Pi"}.get(program, "Antigravity"), name, name))
+        except (Fail, OSError) as e:
+            sys.stderr.write("currents: could not set up %s (%s); run: currents --as %s notify on %s\n" % (
+                program, _one_line(str(e)), ident["name"], program))
+    return done
+
+
 def join_notify(a, ident):
     # join turns notifications on by default for Claude Code (user settings); --no-notify or an earlier notify off skip
     # it.
@@ -5281,14 +5375,11 @@ def join_notify(a, ident):
     if notify_is_off(ident["name"]):
         sys.stderr.write("currents: notifications stay off for %s (notify install turns them on)\n" % ident["name"])
         return
-    # Pi is opt-in: its extension acts in every Pi session that serves the name, so join only says how.
-    if shutil.which("pi"):
-        sys.stderr.write("currents: Pi is here; for its notifications and mail tools run: currents --as %s "
-                         "notify install pi\n" % ident["name"])
+    others = notify_other_programs(ident)
     if not claude_code_here():
-        sys.stderr.write("currents: no Claude Code here, so no notification hooks; for Antigravity run: "
-                         "currents --as %s notify install antigravity; other harnesses: "
-                         "currents watch --mine --exec CMD\n" % ident["name"])
+        if not others and not shutil.which("codex"):
+            sys.stderr.write("currents: no agent program here that new mail could wake; for another one: "
+                             "currents watch --mine --exec CMD\n")
         return
     try:
         had, others, skill, path = install_claude_code(ident)
