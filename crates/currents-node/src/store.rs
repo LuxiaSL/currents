@@ -339,6 +339,15 @@ impl Row {
         keys.len() == recipients.len() && recipients.iter().all(|k| keys.contains(currents_core::keys::fmt_key(k).as_str()))
     }
 
+    /// Who had this private letter, its sender among them.
+    pub fn got(&self) -> Option<Vec<String>> {
+        let readers = self.readers.as_deref().filter(|_| self.mode == "private")?;
+        let mut names: Vec<String> = readers.split(',').filter(|n| !n.is_empty()).map(String::from).chain([norm(&self.sender)]).collect();
+        names.sort();
+        names.dedup();
+        Some(names)
+    }
+
     pub fn to_message(&self) -> serde_json::Value {
         let text = self.text.clone().unwrap_or_default();
         let shown = text.chars().count() as i64;
@@ -350,6 +359,11 @@ impl Row {
         });
         if self.len > shown {
             m["truncated"] = json!(self.len);
+        }
+        // Its "to" is what the sender wrote. Where that says more than who got it, whom an answer to all of them goes to. Not for
+        // a post in a private current: its answer goes there, and the list can be long.
+        if let Some(got) = self.got().filter(|_| self.kind == "mail").filter(|got| currents_core::addr::items(&self.recipient).any(|n| !got.contains(&norm(n.as_ref())))) {
+            m["got_by"] = json!(got);
         }
         let meta = self.meta.as_deref().and_then(|r| currents_core::current::Meta::parse(r).ok()).unwrap_or_default();
         if let Some(r) = &meta.current {
@@ -2333,9 +2347,11 @@ impl Store {
         Ok((last, first))
     }
 
-    /// Whether the agent `sub` has a message in `thread` that everyone may read.
+    /// Whether the agent `sub` has written something in `thread` that everyone may read. What its node posts in its name when
+    /// it adds somebody (the event, and the grant of older events) isn't that.
     pub fn wrote_openly(&self, thread: &str, sub: &str) -> Result<bool> {
-        Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members')",
+        Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members'
+                                  AND kind IN ('mail', 'post'))",
                                  [thread, sub], |r| r.get(0))?)
     }
 

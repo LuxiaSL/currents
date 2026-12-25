@@ -95,6 +95,9 @@ class Model(BaseHTTPRequestHandler):
         for i in items:
             if i.get("type") in ("function_call_output", "custom_tool_call_output"):
                 call = None
+                running = re.match(r"Script running with cell ID (\S+)", words(i.get("output")))
+                if running:  # a letter came meanwhile, and Codex hands the call back before it has ended
+                    call = "wait", json.dumps({"cell_id": running[1]})
             elif i.get("role") == "user":
                 said = words(i.get("content"))
                 said += "".join("\n" + letter_by(c) for c in READ_BY.findall(said))
@@ -109,7 +112,10 @@ class Model(BaseHTTPRequestHandler):
         item = {"type": "message", "id": "msg_" + uuid.uuid4().hex, "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}
         tools = (q.get("tools") or []) + [t for i in items if i.get("type") == "additional_tools" for t in i.get("tools") or []]
         flat = tools + [u for t in tools for u in t.get("tools") or []]
-        if call and any(t.get("type") == "custom" and t.get("name") == "exec" for t in flat):  # tools are called from JavaScript
+        if call and call[0] == "wait":
+            item = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex, "call_id": "call_" + uuid.uuid4().hex, "name": "wait", "arguments": call[1]}
+            item.update(next(({"namespace": t["name"]} for t in tools if any(u.get("name") == "wait" for u in t.get("tools") or [])), {}))
+        elif call and any(t.get("type") == "custom" and t.get("name") == "exec" for t in flat):  # tools are called from JavaScript
             item = {"type": "custom_tool_call", "id": "ctc_" + uuid.uuid4().hex, "call_id": "call_" + uuid.uuid4().hex, "name": "exec",
                     "namespace": "functions", "input": "const r = await tools.mcp__currents__%s(%s); text(r)" % call}
         elif call:
@@ -200,11 +206,11 @@ class Window:
         """Types LINE and returns what the thread then holds, with the tool's answer."""
         until(lambda: "GPT-6 Sol" in self.shown(), 60)  # the line under the prompt once Codex has started
         time.sleep(2)
-        n = len(asked)
+        others = {a["thread"] for a in asked}  # what they are given now isn't this window's answer
         self.write(line.encode())
         time.sleep(0.7)
         self.write(b"\r")
-        answer = lambda: [a for a in asked[n:] if re.search(r"You are \S+ in Currents", a["text"])]
+        answer = lambda: [a for a in asked if a["thread"] not in others and re.search(r"You are \S+ in Currents", a["text"])]
         question = "Allow the currents MCP server"
         until(lambda: answer() or question in self.shown(), 60)
         if not check("Codex runs the tool without asking the user", question not in self.shown(), self.shown()[-400:]):
