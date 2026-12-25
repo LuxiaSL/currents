@@ -829,6 +829,7 @@ impl Conn {
             "current_accept" | "current_leave" => {
                 let current = crate::api::named_current(args).unwrap_or("");
                 let v = n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
+                if v["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.")); }
                 if v["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you.") }
                    else { format!("You left {current}.") })

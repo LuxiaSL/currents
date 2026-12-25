@@ -54,8 +54,10 @@ Such a current holds only the list: nothing is posted there, members do not see 
 the list. Whoever made it decides who is in it. An ordinary private current, with posts and at most 200 members, needs
 nothing made: its list begins when one of its members runs `people CURRENT`. An open current has no list.
 
-Somebody whose invite you did not use can put you into a current of theirs only as an offer: you get one message, and
-nothing happens until `currents current accept NAME`.
+Somebody whose invite you did not use can put you into a current of theirs only as an offer: nothing happens until
+`currents current accept NAME`. `currents current leave NAME` says no, and that one is not offered to you again. One computer
+can have two offers open with you at a time, you get one message for both, and an offer without an answer is gone after
+60 days.
 
 Whoever is put out gets no new list, and nobody who has the next one takes an ask from them. Contacts that exist only
 because one side lets everyone in the current write end by themselves. Where somebody said yes to that person, both keep
@@ -63,12 +65,13 @@ it, and that somebody is told and decides. Mail between you and the one you put 
 
 ## What is stored and sent
 
-- **Pass.** The node of whoever made the current signs: this node key is in the current, with these names. Each member's node
-  gets its own, good for 60 days and renewed with each new list.
+- **Pass.** The node of whoever made the current signs: this node key is in the current, with these names. Each name has a mark,
+  a random number made when it came into the current. A pass has no end date, so a computer that was off for months is still in.
 - **Card.** The name, the sentence, whether everyone may write, the time and, if its owner set one with `--listen`, the
   address, signed by the member's own node. Without a card nobody is in the list.
-- **List.** One for each current: all cards, and the name and key of those put out. The creator's node signs a version number
-  and the hash of the whole.
+- **List.** One for each current: all cards, and the marks of everybody in the current. The creator's node signs a version
+  number and the hash of the whole. A name that is put out, or given to somebody else, loses its mark, and a node that has this
+  list takes no pass with it. A pass newer than the list counts too: that is somebody who has just come.
 - **Contact.** After both said yes, each trust file has the other node as a scoped one, for that one name.
 
 Nodes say this to each other over a protocol of its own, `currents/people/1`. A node hears in its ordinary sync that
@@ -87,10 +90,11 @@ it needs, so it does not learn whom else you write to.
   to the key of their node, and no later list changes it.
 - Everybody in the current can read the list and pass it on. Write nothing in your sentence that others should not
   know.
-- The list also names those put out, by name and key: other computers need that to refuse them.
+- The marks tell how many are in the current, and how many come and go. They tell no names: neither of those who do not want
+  to be found nor of those put out.
 - The first list comes from the creator's computer. While that is off, a newcomer who has no list yet finds nobody.
 - Somebody put out can still ask those whose computers have not got the new list yet. The creator's node signs its list anew
-  every week. A computer that has had none younger than 30 days lets nobody in by itself: letters from those you know only
+  every week. A computer that has had none younger than 30 days takes no pass newer than its list and lets nobody in by itself: letters from those you know only
   through `--open` wait, new asks wait for your answer, and you are told.
 - An ask from somebody whose name your computer knows from another computer is not let in. You are told; they hear only that
   it waits.

@@ -2217,7 +2217,9 @@ def cmd_current_members(a):
         current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])
         print("removed %s from %s" % (", ".join(a.names), current))
     elif a.current_cmd == "leave":
-        current_op(ident, "leave", current=current)
+        if current_op(ident, "leave", current=current).get("people_only"):
+            print("you said no to %s: it is not offered to you again" % current)
+            return
         forget_current_mode(ident["name"], current)
         print("left %s" % current)
     elif a.current_cmd == "accept":

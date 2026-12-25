@@ -34,7 +34,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   that are not on the trust file: a request for the current's list and an ask to write, each only with a pass that the
   node of the current's creator signed for the key the connection proved. A node enters such a list by itself only if it
   trusts that node in full, as it does the one whose invite it used; from a guest or a contact it is an offer that an
-  agent here accepts or not. A yes from both agents puts the other node on each trust file,
+  agent here accepts or not. The signed list says which passes count, by a random mark for each name. A yes from both agents puts the other node on each trust file,
   scoped, for one name. An agent makes this change for itself with its own token; it needs no node key. Mail from such a
   node counts only between the agents who agreed. A name this host knows, or a look-alike of one, is not let in: the
   agent here is told, the asker hears only that its ask waits. An agent
