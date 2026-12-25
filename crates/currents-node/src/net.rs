@@ -125,6 +125,10 @@ struct Resp {
     /// closes, which cuts those builds off anyway (`Resp::can`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     caps: Vec<String>,
+    /// For `certs`, to a guest's node: its letters that were refused here because it may not write to anyone they were
+    /// for (`guest`). Older nodes skip the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    turned_away: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     receipts: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -625,13 +629,20 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Certs => {
             // A node with receipts off counts as one that sends, reads and fetches none.
             r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied(), currents_core::now_millis());
-            if scope.is_some() { r.caps.push("scoped".into()); }
+            if scope.is_some() {
+                r.caps.push("scoped".into());
+                r.turned_away = node.turned_away(peer);
+            }
             r.encryption_key = node.encryption_key_in_use();
             r.hybrid_key = node.hybrid_key_in_use();
             r.kems = node.kem_records();
             let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
             r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
             if let Some(scope) = &scope {
+                // Of the public keys, those it has use for.
+                let keys = node.keys_for(peer, scope)?;
+                r.kems.retain(|k| parse_key(&k.key).is_ok_and(|k| keys.contains(&k)));
+                r.hybrid_keys.retain(|k| parse_key(&k.node).is_ok_and(|k| keys.contains(&k)));
                 // Only the certificates of its own and its shared names, and their revocations; no key event logs.
                 let (certs, revocations, _) = node.store.sync_trust(None, 1 << 20)?;
                 r.certs = certs.into_iter().filter(|c| scope.may_know(&c.name)).take(crate::store::MAX_SYNC_CERTS).collect();
@@ -1389,7 +1400,12 @@ impl Ctx {
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
-        block_in_place(|| take_keys(node, peer, &network, &trust, now));
+        block_in_place(|| {
+            take_keys(node, peer, &network, &trust, now);
+            if let Err(e) = node.note_turned_away(&trust.turned_away, peer.as_bytes()) {
+                tracing::warn!("telling of letters that were not taken: {e:#}");
+            }
+        });
         if trust.more_trust {
             // Only a peer advertising a truncated list receives this request.
             // The question names the issuer, so a scoped peer is asked about itself alone.

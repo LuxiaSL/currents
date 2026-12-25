@@ -2277,6 +2277,28 @@ impl Store {
         Ok(senders.iter().any(|s| currents_core::addr::same(s, name)))
     }
 
+    /// Whether the agent `sub`, in a row after `after`, wrote a private letter to one of `names` or added one to a
+    /// current; and the last row here. Reads the index, and of the rows only the agent's own.
+    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64) -> Result<(i64, bool)> {
+        let db = self.read();
+        let last: i64 = db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
+        let mut st = db.prepare("SELECT recipient, kind, meta FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? \
+                                 AND sender_sub = ? AND (kind = 'event' OR (mode = 'private' AND kind IN ('mail', 'post')))")?;
+        let mut rows = st.query(params![after, last, sub])?;
+        while let Some(r) = rows.next()? {
+            let (to, kind, meta): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let reaches = |item: &str| crate::guest::names_reach(names, item);
+            let wrote = if kind == "event" {
+                let event = meta.and_then(|m| currents_core::current::Meta::parse(&m).ok()).and_then(|m| m.event);
+                event.is_some_and(|e| e.added().iter().any(|n| reaches(n)))
+            } else {
+                to.split(|c: char| c == ',' || c.is_whitespace()).any(|n| !n.is_empty() && reaches(n))
+            };
+            if wrote { return Ok((last, true)); }
+        }
+        Ok((last, false))
+    }
+
     /// Whether the agent `sub` has a message in `thread` that everyone may read.
     pub fn wrote_openly(&self, thread: &str, sub: &str) -> Result<bool> {
         Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members')",

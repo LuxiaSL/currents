@@ -278,6 +278,8 @@ pub struct Node {
     pub lost: Mutex<HashMap<PublicKey, crate::net::Lost>>,
     /// Row of the key grant that failed last in `retake_grants`.
     grant_failed: std::sync::atomic::AtomicI64,
+    /// Whom the guests' nodes may write to here (`guest`).
+    pub(crate) guests: Mutex<crate::guest::Guests>,
     /// Held while a sync session stores what it fetched (`net::take_in_order`).
     pub storing: Mutex<()>,
     /// Set once the network is up: how `join` dials an inviting node that does not trust this one yet.
@@ -403,6 +405,7 @@ impl Node {
             accepts_pull: Mutex::new(HashSet::new()),
             lost: Mutex::default(),
             grant_failed: Default::default(),
+            guests: Mutex::default(),
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
             live: Mutex::default(),
@@ -756,8 +759,9 @@ impl Node {
 
     /// The sealed header and body of `env` verified against who this host accepted as the sender at the envelope's
     /// time: pins, stored certificates and the one the header carries. A revocation counts against mail when it is at
-    /// or before `cut` (`revocation_cut`). Keeps the carried certificate.
-    fn verify_read(&self, env: &Envelope, o: &Opened, members: &MemberList, cut: i64) -> Result<currents_core::Verified> {
+    /// or before `cut` (`revocation_cut`). Keeps the carried certificate. Of a guest's letter `o` then names only the
+    /// readers here it may write to (`keep_to_invited`).
+    fn verify_read(&self, env: &Envelope, o: &mut Opened, members: &MemberList, cut: i64) -> Result<currents_core::Verified> {
         let h = &o.header;
         let carried = h.attest.cert.as_ref().filter(|c| members.accepts(c) || self.kel_accepts_cert(members, c)).cloned();
         let ts = env.ts_ms();
@@ -771,6 +775,7 @@ impl Node {
         let at = self.kel_agents_at(members, at, &certs, ts, cut);
         let v = env.verify_opened(o, members, &at)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.keep_to_invited(env, o, members)?;
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
         if let Some(c) = &carried {
             if self.store.put_cert(c).unwrap_or(false) {
@@ -1968,7 +1973,7 @@ impl Node {
             let Ok(env) = serde_json::from_str::<Envelope>(&raw) else { continue };
             let Ok(Some(ck)) = env.content_key_by(&keys) else { continue };
             let opened = (!has_text).then(|| env.open_with(&ck).ok()).flatten()
-                .and_then(|o| self.verify_read(&env, &o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
+                .and_then(|mut o| self.verify_read(&env, &mut o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
             match opened {
                 Some((o, v)) => {
                     let (files, _, extra, readers) = opened_fields(&id, &o, &self.reader_agents(&agents))?;
@@ -2044,8 +2049,8 @@ impl Node {
             }
         };
         Ok(match opened {
-            Some(o) => {
-                let v = self.verify_read(env, &o, members, cut)?;
+            Some(mut o) => {
+                let v = self.verify_read(env, &mut o, members, cut)?;
                 Some((o, v))
             }
             None => None,
@@ -2315,6 +2320,7 @@ impl Node {
         let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
         for env_id in due {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
+            if self.told_turned_away(&env_id) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
             let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, &n);
@@ -2459,10 +2465,11 @@ impl Node {
             match scoped {
                 // A scoped node: news only to the agents it may know (its share); the rest never meet it.
                 Some(sc) if !sc.share.iter().any(|e| currents_core::cert::entry_covers(e, &who.name)) => {}
-                Some(_) => out.push((format!("node:{}", n.key), format!(
+                Some(sc) => out.push((format!("node:{}", n.key), format!(
                     "this host now trusts node {} ({}) for its own names only ({}): it gets only mail between those \
-                     names and this host's agents, and your name and key so it can mail you.", shown_name(&n.name),
-                    short_key(&n.key), shown_names(&n.names.join(", "))))),
+                     names and agents here, and your name and key so it can mail you. Here it can write to {}, to \
+                     sessions under that name, and to agents that have written to it.", shown_name(&n.name),
+                    short_key(&n.key), shown_names(&n.names.join(", ")), shown_names(&sc.share.join(", "))))),
                 None => out.push((format!("node:{}", n.key), format!(
                     "this host now trusts node {} ({}): it gets your members (--open) mail, and as every trusted node, \
                      the sealed copies and metadata of the rest.", shown_name(&n.name), short_key(&n.key)))),
@@ -2843,8 +2850,11 @@ impl Node {
         if rows.is_empty() {
             return Ok(None);
         }
-        let metas: Vec<(String, String, String, current::Meta)> = rows.into_iter()
+        let mut metas: Vec<(String, String, String, current::Meta)> = rows.into_iter()
             .filter_map(|(e, ts, from, raw)| current::Meta::parse(&raw).ok().map(|m| (e, ts, from, m))).collect();
+        for (_, _, from, m) in &mut metas {
+            if let Some(event) = &mut m.event { self.drop_uninvited(from, event)?; }
+        }
         let mut events: Vec<current::Folded> = metas.iter()
             .filter_map(|(id, ts, from, m)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event })).collect();
         Ok(Some(current::fold(id, &mut events)))
@@ -3047,14 +3057,14 @@ impl Node {
             let Some(ck) = currents_core::b64u_decode(&item.ck).and_then(|k| <[u8; 32]>::try_from(k).ok()) else { continue };
             // A v2 envelope's key from a v1 grant would undo its post-quantum wrap.
             if env.v > grant.v { continue }
-            let Ok(o) = env.open_with(&ck) else { continue };
+            let Ok(mut o) = env.open_with(&ck) else { continue };
             let Some(private) = grantable(&o, &gh.thread) else { continue };
             if (private && gh.mode != Mode::Private) || env.check_body(&o.header, &o.body).is_err() {
                 continue;
             }
             self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
             if !has_text {
-                let Ok(v) = self.verify_read(&env, &o, &members, self.stored_cut(&env)) else { continue };
+                let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env)) else { continue };
                 let (files, meta, extra, readers) = opened_fields(&item.env, &o, &self.reader_agents(agents))?;
                 self.store.fill_opened(&item.env, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(), &o.body.text,
                                        &files, &extra)?;
@@ -3100,9 +3110,9 @@ impl Node {
         let Some(raw) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { return Ok(()) };
         let Some(ck) = self.store.content_key(&id)? else { return Ok(()) };
         let env: Envelope = serde_json::from_str(&raw)?;
-        let Ok(o) = env.open_with(&ck) else { return Ok(()) };
+        let Ok(mut o) = env.open_with(&ck) else { return Ok(()) };
         let members = self.members.read().unwrap().clone();
-        if self.verify_read(&env, &o, &members, self.stored_cut(&env)).is_err() { return Ok(()) }
+        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env)).is_err() { return Ok(()) }
         let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(()) };
         meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _)))));
         self.apply_grant(&env, &o.header, &meta, &self.agents())
