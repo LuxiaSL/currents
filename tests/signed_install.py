@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,21 +47,38 @@ def read(path):
         return f.read()
 
 
+def link(src, dst):
+    """One copy of the downloaded programs for all the folders."""
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy(src, dst)
+
+
+def replace(path, data):   # a new file: the other folders keep theirs
+    os.remove(path)
+    write(path, data)
+
+
 def folder(name, base=None, without=(), **changed):
     """A release's files, each changed one also in SHA256SUMS, as somebody would who swaps files."""
     d = os.path.join(W, name)
-    shutil.copytree(base, d) if base else os.mkdir(d)
+    shutil.copytree(base, d, copy_function=link) if base else os.mkdir(d)
     for f in without:
         os.remove(os.path.join(d, f))
     for f, data in changed.items():
         f = {"client": "currents.py", "signature": "release.sigstore.json"}[f]
         sums = read(os.path.join(d, "SHA256SUMS")).decode()
-        write(os.path.join(d, "SHA256SUMS"), sums.replace(hashlib.sha256(read(os.path.join(d, f))).hexdigest(), hashlib.sha256(data).hexdigest()).encode())
-        write(os.path.join(d, f), data)
+        replace(os.path.join(d, "SHA256SUMS"), sums.replace(hashlib.sha256(read(os.path.join(d, f))).hexdigest(), hashlib.sha256(data).hexdigest()).encode())
+        replace(os.path.join(d, f), data)
     return d
 
 
 def home(name):
+    """A new home; the one before it goes away, with the programs installed there."""
+    for d in os.listdir(W):
+        if d.startswith("home-"):
+            shutil.rmtree(os.path.join(W, d), ignore_errors=True)
     d = os.path.join(W, "home-" + name)
     os.makedirs(d, exist_ok=True)
     return d
@@ -73,7 +91,9 @@ def everything(d):
 
 def env_of(h, served):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "CLAUDE", "CODEX", "XDG", "PIP", "UV"))}
-    env.update(HOME=h, SERVED=served, PYTHONUTF8="1")
+    tmp = os.path.join(W, "tmp")
+    os.makedirs(tmp, exist_ok=True)
+    env.update(HOME=h, SERVED=served, PYTHONUTF8="1", TMPDIR=tmp, TEMP=tmp, TMP=tmp)
     if WINDOWS:
         env.update(USERPROFILE=h, HOMEDRIVE=os.path.splitdrive(h)[0], HOMEPATH=os.path.splitdrive(h)[1])
     else:   # without uv, Claude Code or Codex: only what a new computer has
@@ -96,7 +116,7 @@ def install(h, served, *options):
 
 
 def refused(what, words, served, *options):
-    h = home(str(len(os.listdir(W))))
+    h = home("refused")
     code, said = install(h, served, *options)
     check("refused: " + what, code != 0 and words in said and "Nothing was changed" in said, said)
     check("  and nothing is left behind", not everything(h), sorted(everything(h))[:20])
@@ -125,8 +145,15 @@ case " $* " in *http_code*) printf 200 ;; esac
 
     right = folder("right")
     for f in FILES + ["install.sh"]:
-        with urllib.request.urlopen("https://github.com/%s/releases/download/%s/%s" % (NAME, TAG, f), timeout=300) as r:
-            write(os.path.join(right, f), r.read())
+        for wait in (5, 20, 60, None):   # GitHub answers 503 now and then
+            try:
+                with urllib.request.urlopen("https://github.com/%s/releases/download/%s/%s" % (NAME, TAG, f), timeout=300) as r:
+                    write(os.path.join(right, f), r.read())
+                break
+            except OSError:
+                if wait is None:
+                    raise
+                time.sleep(wait)
     shutil.copy(os.path.join(REPO, "tests", "data", TAG + ".sigstore.json"), os.path.join(right, "release.sigstore.json"))
     client = read(os.path.join(right, "currents.py"))
     swapped = folder("swapped", right, client=client + b"\n# changed\n")
@@ -151,13 +178,30 @@ case " $* " in *http_code*) printf 200 ;; esac
     refused("an old version with a swapped file and no signature", "was published with", folder("both", swapped, without=["release.sigstore.json"]), "--tag", TAG)
     refused("another version's files and signature", "v9.9.9 is not installed: its signature is for %s, not for v9.9.9" % TAG, right, "--tag", "v9.9.9")
     refused("a version without a signature", "v9.9.9 is not installed: it has no signature", unsigned, "--tag", "v9.9.9")
-    refused("a signature that isn't one", "its signature can't be checked", broken, "--tag", TAG)
+    refused("a signature that isn't one", "its signature can't be checked: release.sigstore.json is broken", broken, "--tag", TAG)
     refused("a folder with a swapped file", "is not the file that was signed", "", "--from", swapped)
     refused("a folder that is another version", "not for v9.9.9", "", "--from", right, "--tag", "v9.9.9")
 
+    refused("a trial version that was never signed", "v0.3.3 is not installed", "", "--tag", "v0.3.3")
+
+    h = home("newer")
+    there = os.path.join(h, ".local", "bin", "currents-node" + (".exe" if WINDOWS else ""))
+    os.makedirs(os.path.dirname(there))
+    if WINDOWS:
+        subprocess.run(["powershell", "-NoProfile", "-Command", "Add-Type -OutputType ConsoleApplication -OutputAssembly '%s' -TypeDefinition "
+                        "'public class P { public static void Main() { System.Console.WriteLine(\"\"\"currents-node 9.10.0\"\"\"); } }'" % there], check=True)
+    else:
+        write(there, b"#!/bin/sh\necho currents-node 9.10.0\n")
+        os.chmod(there, 0o755)
+    before = everything(h)
+    code, said = install(h, "")
+    check("refused: a newest release that is older than what is here", code != 0 and "v9.10.0 is here, and the newest release is said to be v" in said
+          and "Nothing was changed" in said, said)
+    check("  and nothing is changed", everything(h) == before)
+
     if not WINDOWS:
         joins(right, swapped)
-    print("%d failed; %s" % (len(failed), W))
+    print("%d failed" % len(failed))
     return 1 if failed else 0
 
 
@@ -166,7 +210,7 @@ def joins(right, swapped):
     script = read(os.path.join(REPO, "join.sh")).decode()
     ours = read(os.path.join(REPO, "install.sh"))
     for d in (right, swapped):
-        write(os.path.join(d, "install.sh"), ours)
+        replace(os.path.join(d, "install.sh"), ours)
     stamp = script.replace('RELEASE="" INSTALL_SHA256=""', "RELEASE=%s INSTALL_SHA256=%s" % (TAG, hashlib.sha256(ours).hexdigest()))
     check("join.sh has the line that the release job fills in", stamp != script)
 
@@ -181,7 +225,7 @@ def joins(right, swapped):
     assert port != 8787
     start = ["--start", "alice", "--no-service", "--no-test", "--api", "127.0.0.1:%d" % port]
     other = folder("other", right)
-    write(os.path.join(other, "install.sh"), ours + b"\n")
+    replace(os.path.join(other, "install.sh"), ours + b"\n")
     for what, served, text, words in (
             ("another install.sh", other, stamp, "is not the one this join.sh came with"),
             ("a swapped file", swapped, stamp, "is not the file that was signed. Nothing was changed"),
@@ -195,13 +239,23 @@ def joins(right, swapped):
     h = home("join")
     try:
         code, said = join(h, right, stamp, *start)
-        check("join.sh installs with a right signature, and says so",
-              code == 0 and "currents: signature is right: built by %s from %s" % (NAME, TAG) in said and said.strip().endswith("done: you are alice"), said)
+        # What comes after is for a program as new as join.sh, which stops at this older one and says so.
+        check("join.sh installs with a right signature, and says so", "currents: signature is right: built by %s from %s" % (NAME, TAG) in said
+              and os.path.exists(os.path.join(h, ".local", "bin", "currents-node")) and (code == 0 or "is older than this script" in said), said)
     finally:
         pid = os.path.join(h, ".currents", "node", "node.pid")
         if os.path.exists(pid):
-            os.kill(int(read(pid)), signal.SIGTERM)
+            pid = int(read(pid))
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(100):   # until it has ended, or its folder can't go
+                if subprocess.run(["ps", "-p", str(pid)], stdout=subprocess.DEVNULL).returncode:
+                    break
+                time.sleep(0.2)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))   # stopped: tidy up as well
+    try:
+        sys.exit(main())
+    finally:
+        shutil.rmtree(W, ignore_errors=True)

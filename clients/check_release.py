@@ -29,6 +29,11 @@ IDS = {"SauersML/currents": ("1427634154", "123714540")}
 
 # Sigstore's public instance, from https://github.com/sigstore/root-signing/blob/main/targets/trusted_root.json: its two
 # certificates, the key of the log of certificates and the key of the log of signatures (Rekor).
+# When Sigstore changes one, releases signed with the new one are refused here ("not from Sigstore", "another log") until
+# it's added. Two things notice that before anybody who installs: .github/workflows/audit.yml compares these with
+# Sigstore's list once a day, and build.yml lets this check decide before it drafts a release. New installs then get the
+# new roots with the new install.sh. An updater that uses the check already installed needs a release in between: signed
+# with the old roots, bringing the new ones. Who misses that release runs install.sh from the web again.
 ROOTS = {
     "root": (
         "MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO/4wCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2"
@@ -311,8 +316,8 @@ def main():
         return 0
     except Refused as e:
         print(e)
-    except Exception as e:   # whatever is odd about the file: not proven, so refused
-        print("its signature can't be checked (%s: %s)" % (type(e).__name__, " ".join(str(e).split())[:200]))
+    except Exception:   # whatever is odd about the file: not proven, so refused
+        print("its signature can't be checked: %s is broken or not a signature" % BUNDLE)
     return 1
 
 
