@@ -1474,6 +1474,9 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
         at = urllib.parse.urlsplit(url).netloc
         refused = isinstance(e.reason, ConnectionRefusedError)
         raise Fail("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
+    except TimeoutError as e:
+        # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
+        raise TimeoutError("%s did not answer within %d s" % (urllib.parse.urlsplit(url).netloc, timeout)) from e
 
 
 def not_running(at):
@@ -2337,11 +2340,12 @@ def check_invite_words(inv):
         raise Fail("this invite holds words where a name belongs, so nothing was set up. Ask whoever invited you for a new one")
 
 
-def node_up():
+def node_up(wait=10):
+    # One that takes the connection and says nothing for WAIT seconds, as on a busy computer just after its start, isn't up.
     try:
-        http("GET", MAIL + "/api/node", timeout=2)
+        http("GET", MAIL + "/api/node", timeout=wait)
         return True
-    except Fail:
+    except (Fail, OSError):
         return False
 
 
@@ -2418,8 +2422,9 @@ def first_run(config, inv, a):
     proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **kw)
     with open(os.path.join(folder, "node.pid"), "w") as f:
         f.write("%d\n" % proc.pid)
-    for _ in range(150):
-        if node_up():
+    until = time.monotonic() + 60
+    while time.monotonic() < until:
+        if node_up(5):
             break
         if proc.poll() is not None:
             with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
@@ -2431,7 +2436,7 @@ def first_run(config, inv, a):
                           os.path.join(folder, "node.log")))
         time.sleep(0.2)
     else:
-        raise Fail("the node did not answer within 30 s; see %s" % os.path.join(folder, "node.log"))
+        raise Fail("the node did not answer within a minute; see %s" % os.path.join(folder, "node.log"))
     sys.stderr.write("currents: new node %s in %s (network %s, relay %s); started it (pid %d, log node.log). "
                      "If it doesn't run, for example after a reboot, start it with: %s\n"
                      % (key, folder, inv["network"], json.dumps(inv["relay"]), proc.pid, as_typed(exe, "run", config)))
