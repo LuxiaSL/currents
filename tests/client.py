@@ -2242,6 +2242,96 @@ def slow_start():
     print("ok: a node that answers late at its start is waited for")
 
 
+def restarting():
+    """A command waits for a node this computer knows while its address refuses: the node proves its key again before it gets
+    a token, what went out is not sent twice, and an address never seen before is not waited for."""
+    im = load()
+    key = Ed25519PrivateKey.generate()
+    b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
+    posts, state = [], {"impostor": False, "cut": False}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            nonce, ts = self.path.partition("nonce=")[2], "2026-01-01T00:00:00.000Z"
+            sig = b"\0" * 64 if state["impostor"] else key.sign(("islandmail-node-proof|v1|%s|%s" % (nonce, ts)).encode())
+            self.reply({"node": pub, "envelope_version": 1, "auth": ["agent-token"], "proof": {"ts": ts, "sig": b64u(sig)}})
+
+        def do_POST(self):
+            posts.append(self.rfile.read(int(self.headers["Content-Length"])))
+            if state["cut"]:
+                self.close_connection = True
+                return
+            self.reply({"ok": True})
+
+        def reply(self, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    servers = []
+
+    def up(after=0.0, **now):
+        def go():
+            time.sleep(after)
+            state.update(now)
+            servers.append(http.server.ThreadingHTTPServer(("127.0.0.1", port), H))
+            servers[-1].serve_forever(0.05)
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        until = time.monotonic() + 10
+        while not after and not servers and time.monotonic() < until:
+            time.sleep(0.02)
+
+    def down():
+        while servers:
+            s = servers.pop()
+            s.shutdown()
+            s.server_close()
+
+    def fails(kind=im.Fail):
+        t = time.monotonic()
+        try:
+            im.api(ident, "POST", "/api/messages", {"text": "hi"})
+        except kind as e:
+            return str(e), time.monotonic() - t
+        raise AssertionError("no failure")
+
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR, im.MAIL, im.REFUSED_WAIT = d, "http://127.0.0.1:%d" % port, 30
+        said, took = fails()
+        assert "cannot reach" in said and took < 15, (said, took)  # never seen: no wait
+        up()
+        assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == 1, posts
+        down()
+        up(after=1.0)
+        assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == 2, posts
+        down()
+        up(after=1.0, impostor=True)  # another program took the address meanwhile
+        said, _ = fails()
+        assert "does not prove" in said and len(posts) == 2, (said, posts)
+        down()
+        up(impostor=False, cut=True)
+        im._node_info.clear()
+        fails((im.Fail, OSError))
+        assert len(posts) == 3, posts  # it went out, so nobody sends it again
+        down()
+        im._node_info.clear()
+        im.REFUSED_WAIT = 0.6
+        said, took = fails()
+        assert "cannot reach" in said and took >= 0.6, (said, took)
+    print("ok: a command waits for a node that restarts, and sends nothing twice")
+
+
 def pace():
     """notify pace: at 20 wakes in ten minutes, or 60 with nobody typing, the notice says so once; after 20 more, letters are
     gathered for 2, 5, 10, then 15 minutes, whoever writes; an @, a sender set to fast and the node's own notices wake at once,
@@ -2470,6 +2560,7 @@ if __name__ == "__main__":
     codex_queue()
     pace()
     slow_start()
+    restarting()
     queue_batches()
     remove_computer()
     wake_currents()

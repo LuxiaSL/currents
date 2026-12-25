@@ -1483,10 +1483,30 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
         _node_info.clear()
         at = urllib.parse.urlsplit(url).netloc
         refused = isinstance(e.reason, ConnectionRefusedError)
-        raise Fail("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
+        raise (Refused if refused else Fail)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
     except TimeoutError as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
         raise TimeoutError("%s did not answer within %d s" % (urllib.parse.urlsplit(url).netloc, timeout)) from e
+
+
+class Refused(Fail):
+    """Nothing listens at the node's address, so nothing of the request went out."""
+
+
+REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for
+
+
+def when_back(ask):
+    # What ASK gets from the node. A node this computer has had before may be restarting: while its address refuses, ASK
+    # runs again, for REFUSED_WAIT seconds. Only then: a request that went out is never sent twice.
+    until = time.monotonic() + REFUSED_WAIT
+    while True:
+        try:
+            return ask()
+        except Refused:
+            if time.monotonic() >= until or MAIL not in known_nodes():
+                raise
+        time.sleep(0.25)
 
 
 def not_running(at):
@@ -1595,7 +1615,7 @@ def node_info():
     # while the node is down cannot sign, so the client stops. Checked once per process.
     if MAIL not in _node_info:
         nonce = b64u(os.urandom(24))
-        info = http("GET", MAIL + "/api/node?nonce=" + nonce)
+        info = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce))
         if info.get("envelope_version") not in (1, 2) or "agent-token" not in info.get("auth", []):
             raise Fail("node must support envelope version 1 and agent tokens")
         key, proof = info.get("node"), info.get("proof") or {}
@@ -1630,10 +1650,12 @@ def token_for(ident, ttl=REQUEST_TTL):
 
 
 def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
-    for attempt in (0, 1):
+    def ask():  # the token anew each time: after a refusal the node proves its key again before it gets one
         h = {"Authorization": "Bearer " + token_for(ident), **(headers or {})}
+        return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
+    for attempt in (0, 1):
         try:
-            return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
+            return when_back(ask)
         except Fail as e:
             try:
                 again = not attempt and certify_missing(ident, e)
@@ -7634,7 +7656,7 @@ def cmd_identity_show(a):
 
 
 def main():
-    global MAIL, _take
+    global MAIL, _take, REFUSED_WAIT
     # Pipes are UTF-8 everywhere (the views of currents use · and ↳; Pi's tools pipe text in); a Windows pipe would
     # otherwise be cp1252 and fail.
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -8022,6 +8044,8 @@ def main():
     a = ap.parse_args(argv)
     a.program = program
     _take = a.take
+    # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.
+    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl") else 10
     try:
         MAIL = checked_node_url(MAIL)
         own_node()
