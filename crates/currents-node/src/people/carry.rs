@@ -1,5 +1,5 @@
-//! Letters between two contacts whose computers are not on together: left sealed with others of their community, as asks
-//! are (`Left`), and fetched by the reader's node when it is on. With a letter go its small attachments; receipts go back
+//! Letters between two contacts whose computers are not on together: left sealed with others in a current they share, as
+//! asks are (`Left`), and fetched by the reader's node when it is on. With a letter go its small attachments; receipts go back
 //! the same way. The reader's node takes such a letter exactly as from a sync with the writer's node, so the same rules
 //! decide whether it counts. An ask and a yes bring the keys (`Keys`) a first letter needs.
 
@@ -81,7 +81,7 @@ pub fn take_keys(node: &Node, from: &str, keys: &Keys) -> Result<()> {
 /// What one contact's node has not got yet, as far as is known here.
 pub struct Load {
     to: NodeEntry,
-    community: String,
+    grp: String,
     pub(super) letters: Vec<String>,
     pub(super) receipts: Vec<HeldReceipt>,
 }
@@ -122,11 +122,11 @@ pub fn owed(node: &Node, age: i64) -> Result<Vec<Load>> {
     for (key, (letters, receipts, new)) in all {
         if letters.is_empty() && !new { continue; }
         let Some(to) = list.nodes.iter().find(|n| n.key == key).cloned() else { continue };
-        let of = |id: &str| community(&db, id).ok().flatten().is_some();
-        let mut st = db.prepare_cached("SELECT DISTINCT community FROM people_contacts WHERE node = ? ORDER BY since DESC")?;
+        let of = |id: &str| group(&db, id).ok().flatten().is_some();
+        let mut st = db.prepare_cached("SELECT DISTINCT grp FROM people_contacts WHERE node = ? ORDER BY since DESC")?;
         let ids = st.query_map([&key], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-        let Some(community) = ids.into_iter().find(|i| of(i)) else { continue };
-        out.push(Load { to, community, letters, receipts: if new { receipts } else { vec![] } });
+        let Some(grp) = ids.into_iter().find(|i| of(i)) else { continue };
+        out.push(Load { to, grp, letters, receipts: if new { receipts } else { vec![] } });
     }
     Ok(out)
 }
@@ -185,7 +185,7 @@ pub async fn carry(node: &Arc<Node>, load: Load, every: Duration) {
         })).await;
         let done = match packed {
             Ok(Some((call, large))) => {
-                let held = leave_word(node, &load.community, &key, format!("letter {id}"), call).await > 0;
+                let held = leave_word(node, &load.grp, &key, format!("letter {id}"), call).await > 0;
                 if held && !large.is_empty() { tell_large(node, &key, id, large).await; }
                 marks(vec![id.clone()], held.then(|| now_millis() + AGAIN_MS), held).await
             }
@@ -205,8 +205,49 @@ pub async fn carry(node: &Arc<Node>, load: Load, every: Duration) {
         Ok(call_of(n, None, What::Carried(Carried { keys, receipts: list, ..Default::default() })))
     }).await;
     if let Ok(call) = call {
-        let held = leave_word(node, &load.community, &key, "receipts".into(), call).await > 0;
+        let held = leave_word(node, &load.grp, &key, "receipts".into(), call).await > 0;
         let _ = marks(receipts, held.then(|| now_millis() + AGAIN_MS), held).await;
+    }
+}
+
+/// Letters left with others for one node that have arrived there.
+pub struct Arrived {
+    to: String,
+    grp: Option<String>,
+    pub(super) letters: Vec<String>,
+}
+
+pub fn arrived(node: &Node) -> Result<Vec<Arrived>> {
+    let db = node.store.read();
+    let mut st = db.prepare_cached("SELECT c.node, c.what FROM people_carried c WHERE c.at > 0
+        AND EXISTS (SELECT 1 FROM receipts r WHERE r.of = c.what AND r.node = c.node) LIMIT 500")?;
+    let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (to, id) = row?;
+        all.entry(to).or_default().push(id);
+    }
+    let mut st = db.prepare_cached("SELECT DISTINCT grp FROM people_contacts WHERE node = ? ORDER BY since DESC")?;
+    let mut out = Vec::new();
+    for (to, letters) in all {
+        let ids = st.query_map([&to], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        out.push(Arrived { grp: ids.into_iter().find(|i| group(&db, i).ok().flatten().is_some()), to, letters });
+    }
+    Ok(out)
+}
+
+/// Asks those who keep the copies to drop them. Once: whoever is off just then drops them after 14 days.
+pub async fn forget(node: &Arc<Node>, a: Arrived) {
+    let r = blocking(node, move |n| {
+        for id in &a.letters { n.store.conn().execute("DELETE FROM people_carried WHERE node = ? AND what = ?", [&a.to, id])?; }
+        let c = match &a.grp { Some(g) => group(&n.store.read(), g)?, None => None };
+        let Some(c) = c else { return Ok((vec![], vec![])) };
+        let slots = a.letters.iter().map(|id| slot_of(n, &format!("letter {id}"))).collect();
+        let pass = my_pass(n, &n.store.read(), &c);
+        Ok((call_of(n, pass, What::Forget { to: a.to.clone(), slots }), holders(n, &c.id, &a.to)?))
+    }).await;
+    match r {
+        Ok((call, to)) => for h in to { let _ = say(node, &h, call.clone(), Duration::from_secs(5)).await; },
+        Err(e) => tracing::warn!("people: {}", e.message),
     }
 }
 
@@ -221,7 +262,7 @@ async fn tell_large(node: &Arc<Node>, to: &str, id: &str, large: Vec<String>) {
         notice(n, &row.sender, &if large.is_empty() {
             format!("Your message {short} to {whom} is too large to wait with others while the other computer is off. It goes when both computers are on.")
         } else {
-            format!("Your message {short} to {whom} waits, sealed, with others of the community, as the other computer is off. Too large for that, so \
+            format!("Your message {short} to {whom} waits, sealed, with others in a current you share, as the other computer is off. Too large for that, so \
                 still only on your computer: {}. That goes when both computers are on.", large.join(", "))
         });
         Ok(())

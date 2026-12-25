@@ -325,13 +325,11 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
     let _ = db.execute("ALTER TABLE join_invites ADD COLUMN revoked_ms INTEGER", []);
     // 1: the joining node is trusted in full (invite --full); 0, the default: for its invited names only (scoped).
     let _ = db.execute("ALTER TABLE join_invites ADD COLUMN full INTEGER NOT NULL DEFAULT 0", []);
-    // 1: whoever joins with it is in this node's community too (people.rs).
-    let _ = db.execute("ALTER TABLE join_invites ADD COLUMN community INTEGER NOT NULL DEFAULT 0", []);
     Ok(())
 }
 
 /// The domain of what the host owner signs with the node key to ask for one step (`currents_core::statement` over
-/// action, node key, ts, arg): action is invite, join, accept, invites, revoke, vouch or people.
+/// action, node key, ts, arg): action is invite, join, accept, invites, revoke or vouch.
 pub const OPERATOR: &str = currents_core::wire::OPERATOR;
 
 pub(crate) fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Result<(), ApiError> {
@@ -501,10 +499,9 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let current = crate::api::named_current(body).unwrap_or("");
     let ttl = body.get("ttl_s").and_then(|v| v.as_i64()).unwrap_or(0);
     let full = body.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
-    let community = body.get("community").and_then(|v| v.as_bool()).unwrap_or(false);
-    operator(node, body, "invite", &format!("{name}|{current}|{from}|{ttl}|{for_key}{}{}", if full { "|full" } else { "" }, if community { "|community" } else { "" }))?;
-    if community && crate::people::own_title(node)?.is_none() {
-        return Err(ApiError::new(409, "this computer has no community yet: currents people start TITLE"));
+    operator(node, body, "invite", &format!("{name}|{current}|{from}|{ttl}|{for_key}{}", if full { "|full" } else { "" }))?;
+    if crate::people::only_list(node, current)?.is_some_and(|l| currents_core::people::home_of(&l) != fmt_key(&node.seed.public())) {
+        return Err(ApiError::new(409, "no invite was made: only whoever made this current brings others into it"));
     }
     let names = split_names(name).map_err(|e| ApiError::new(400, format!("--name: {e}")))?;
     let name = &names.join(",");
@@ -547,11 +544,11 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         from: (!from.is_empty()).then(|| from.into()), current: (!current.is_empty()).then(|| current.into()), exp: exp_s as i64 * 1000,
     };
     let s = encode_invite(&inv, node);
-    node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full, community) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                              rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64, community as i64])?;
+    node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64])?;
     // Whoever uses it dials this node, which may have had no network until now.
     node.net_wake.notify_one();
-    Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full, "community": community }))
+    Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full }))
 }
 
 /// Whether NAMES still fit into `current` beside its members and everybody with an open invite into it. A current this
@@ -623,6 +620,7 @@ pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
 pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Value, ApiError> {
     let full = matches!(&outcome, Outcome::Answered(v) if v["current_full"] == true);
     let current = plan.inv.current.as_deref().filter(|_| !full).map(safe_current);
+    let people = match &outcome { Outcome::Answered(v) if v["people"].is_object() => Some(v["people"].clone()), _ => None };
     let (joined, why) = match outcome {
         Outcome::Answered(v) if v["ok"] == true => (true, None),
         Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused:\n> {}",
@@ -662,6 +660,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         }
         Ok(())
     })?;
+    if let (Some(people), Some(c)) = (&people, inv.current.as_deref()) { crate::people::from_inviter(node, &inv.node.key, c, people); }
     // Whoever uses an invite into a current wants to be in it.
     for name in inv.current.iter().flat_map(|_| &names) {
         node.set_accepted(name, inv.current.as_deref().unwrap_or(""))?;
@@ -670,7 +669,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         "joined": joined, "unreachable": why, "reply": if joined { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
         "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
-        "name": inv.name, "names": names, "added_name": added_name, "current": current, "room": current,
+        "name": inv.name, "names": names, "added_name": added_name, "people_only": people.is_some(), "current": current, "room": current,
         "relay": { "invite": inv.relay, "node": crate::net::relay_entries(&list, &node.opts.relay), "suggested": suggested },
     }))
 }
@@ -747,10 +746,9 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         let n = db.execute("UPDATE join_invites SET spent_by = ?, spent_ms = ? WHERE nonce = ? AND spent_by IS NULL",
                            rusqlite::params![r.node.key, now_millis(), nonce]).map_err(anyhow::Error::from)?;
         if n != 1 { return Err(ApiError::new(409, "this invite was already used")); }
-        let community: bool = db.query_row("SELECT community FROM join_invites WHERE nonce = ?", [&nonce], |x| x.get(0)).map_err(anyhow::Error::from)?;
         // An invite is wider than a contact: whatever people.rs had agreed with this node no longer limits it.
         db.execute("DELETE FROM people_nodes WHERE node = ?", [&r.node.key]).map_err(anyhow::Error::from)?;
-        if community { crate::people::admit(node, db, &r.node.key)?; }
+        crate::people::joined(node, db, &current, &names, &r.node.key)?;
         row = Some((current, from));
         Ok(())
     })?;
@@ -765,7 +763,7 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     Ok(json!({ "ok": true, "name": name, "current": (!current.is_empty()).then_some(&current),
                "room": (!current.is_empty()).then_some(&current), "from": (!from.is_empty()).then_some(from),
                "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped,
-               "current_full": full }))
+               "current_full": full, "people": crate::people::for_newcomer(node, &current, &r.node.key) }))
 }
 
 
@@ -874,6 +872,11 @@ pub fn complete_held(node: &Node) {
     static FAILED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
     for (nonce, names, current, from) in rows {
         if FAILED.lock().unwrap().as_ref().is_some_and(|f| f.contains(&nonce)) { continue; }
+        if crate::people::only_list(node, &current).is_ok_and(|l| l.is_some()) {
+            // In it since the join (`people::joined`).
+            let _ = joined_seen(node, &from, &nonce);
+            continue;
+        }
         let agents = node.agents();
         let names: Vec<String> = names.split(',').map(String::from).collect();
         if !names.iter().all(|n| currents_core::members::named(&agents, n).next().is_some()) { continue; }

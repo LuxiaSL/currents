@@ -329,7 +329,7 @@ pub struct Node {
     /// When the last finished sync session with each peer began (ms): a node anchors a day only after sessions begun
     /// after the day settled have finished with a majority of the trust file's other nodes.
     pub synced: Mutex<HashMap<PublicKey, i64>>,
-    /// Lists of communities other nodes have (people.rs), and what wakes the task that fetches them.
+    /// Lists of people other nodes have (people.rs), and what wakes the task that fetches them.
     pub people: Mutex<crate::people::Heard>,
     pub people_wake: tokio::sync::Notify,
 }
@@ -1593,6 +1593,7 @@ impl Node {
     /// the recipients and mode. `reply_to` is a message id prefix or envelope hash; `event` a membership event.
     pub fn current_send(&self, who: &Caller, current: &str, mut body: Value, event: Option<&currents_core::current::Event>)
                      -> Result<Posted, ApiError> {
+        crate::people::no_posts(self, current)?;
         let members = self.members.read().unwrap().clone();
         let plan = self.current_plan(current, &who.name, event, &members, &self.agents())?;
         if let Some(id) = body["reply_to"].as_str().filter(|r| !r.is_empty()) {
@@ -1644,7 +1645,22 @@ impl Node {
         let members: Vec<String> = v["members"].as_array().map(|a| a.iter().filter_map(|m| m.as_str())
             .map(|m| m.trim_start_matches('@').to_string()).filter(|m| !m.is_empty()).collect()).unwrap_or_default();
         let at = members.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", ");
+        // A current for finding people only is no more than a list (people.rs).
+        if let Some(list) = crate::people::only_list(self, current)? {
+            return match v["op"].as_str().unwrap_or("") {
+                "add" => crate::people::add_only(self, who, &list, &members).map(|()| json!({ "note": "" })),
+                "remove" => crate::people::remove_only(self, who, &list, &members).map(|()| json!({})),
+                "accept" => Ok(json!({})),
+                "leave" => Err(ApiError::new(409, "this current is for finding people only: currents people hide takes you off its list, and nobody there sees you then")),
+                _ => Err(ApiError::new(409, "this current is for finding people only: currents people shows its list")),
+            };
+        }
         match v["op"].as_str().unwrap_or("") {
+            "new" if v["people_only"] == true => {
+                if v["open"] == true { return Err(ApiError::new(400, "a current for finding people is private")); }
+                let (current, unknown) = crate::people::new_only(self, who, v["name"].as_str().unwrap_or(""), &members)?;
+                Ok(json!({ "current": current, "room": current, "unknown": unknown, "people_only": true }))
+            }
             "new" => {
                 let (current, unknown) = self.new_current(who, v["name"].as_str().unwrap_or(""), &members,
                                                     v["topic"].as_str().unwrap_or(""), v["open"] == true)?;
@@ -1670,6 +1686,7 @@ impl Node {
                 }
                 self.send_vouch(who, current).map(|_| json!({}))
             }
+            "accept" if crate::people::accept(self, who, current)? => Ok(json!({ "people_only": true })),
             "accept" => self.accept_current(who, current),
             _ => Err(ApiError::new(400, "op must be new, add, remove, leave, accept or vouch")),
         }
@@ -1748,7 +1765,7 @@ impl Node {
         if name.trim().is_empty() || !name.trim().chars().all(ok) || !currents_core::current::valid_current_id(&current) {
             return Err(ApiError::new(400, "a current's name is letters, digits, dot, dash or underscore"));
         }
-        if self.current_state(&current)?.is_some() {
+        if self.current_state(&current)?.is_some() || crate::people::only_list(self, &current)?.is_some() {
             return Err(ApiError::new(409, format!("you already have a current {current}")));
         }
         let agents = self.agents();
@@ -2353,8 +2370,9 @@ impl Node {
         if !missing.is_empty() {
             let (agents, firsts) = (self.agents(), self.store.receipt_nodes_first().unwrap_or_default());
             out.extend(missing.into_iter().map(|n| {
-                let (_, sends) = self.receipt_homes(&agents, &firsts, r, n);
-                json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends })
+                let (homes, sends) = self.receipt_homes(&agents, &firsts, r, n);
+                let left = crate::people::carry::is_left(self, r, &homes.iter().cloned().collect());
+                json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left })
             }));
         }
         Value::Array(out)
@@ -2391,7 +2409,7 @@ impl Node {
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
             let how = if crate::people::carry::is_left(self, &row, &off) {
-                "That computer is off. The message waits, sealed, with others of your community and arrives when that \
+                "That computer is off. The message waits, sealed, with others in a current you share and arrives when that \
                  computer is on; yours need not be on then. It waits there for 14 days"
             } else {
                 "That node has not taken it: it may be down or unreachable. The message stays queued and goes \
@@ -3265,6 +3283,7 @@ impl Node {
     /// a former one) learns that it exists, its members or its topic. The node folds the events it can read for any of
     /// its agents, so every view of `current_info` goes through here.
     pub fn current_view(&self, who: &Caller, current: &str) -> Result<Value, ApiError> {
+        if let Some(v) = crate::people::only_view(self, who, current)? { return Ok(v); }
         let info = self.current_info(who, current, &self.store.current_senders(current, who)?)?;
         let me = norm(&who.name);
         if who.is_node_view() {

@@ -1,20 +1,19 @@
-//! What the people of one community sign so that they can find and write to each other. The community is the node of
-//! whoever invites (its key is the community's id). It vouches with a `Pass` that a node key goes with certain names. A
-//! member who wants to be found signs a `Card`: its name and a sentence. The inviting node puts the cards into one
-//! list with a version and signs a `Head` over all of it, so anybody can hand the list on and nobody can change it. A
-//! card alone lists nobody, and a list holds only cards their own nodes signed.
+//! What the members of one private current sign so that they can find and write to each other. The node of the current's
+//! creator keeps the list. It vouches with a `Pass` that a node key goes with certain names. A member who wants to be
+//! found signs a `Card`: its name and a sentence. The creator's node puts the cards into one list with a version and
+//! signs a `Head` over all of it, so anybody can hand the list on and nobody can change it. A card alone lists nobody,
+//! and a list holds only cards their own nodes signed.
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::addr::norm;
-use crate::cert::{entry_covers, valid_name, valid_namespace_entry};
+use crate::cert::valid_name;
 use crate::crypto::{self, Wrapped};
 use crate::keys::{fmt_key, parse_key, verify, Seed};
 use crate::{b64u, b64u_decode, parse_ts, signed, wire};
 
 pub const MAX_WORDS: usize = 200;
-pub const MAX_TITLE: usize = 40;
 pub const MAX_ADDRS: usize = 4;
 /// Most cards one list takes.
 pub const MAX_LISTED: usize = 5000;
@@ -27,10 +26,29 @@ pub fn plain(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.trim() == s && s.chars().count() <= max && !s.chars().any(hidden)
 }
 
-/// A community's title stands inside sentences of the reader's own node, so it holds no mark that could end one there.
-pub fn valid_title(s: &str) -> bool {
-    plain(s, MAX_TITLE) && s.chars().all(|c| c.is_alphanumeric() || " -_'.&".contains(c))
+/// A list's id: the node that keeps it, and the private current it is of (`creator/name`). Its name stands inside sentences
+/// of the reader's own node, so it holds no mark that could end one there.
+pub fn list_id(node: &str, current: &str) -> String {
+    format!("{node}#{current}")
 }
+
+/// The key of the node that keeps the list and signs it: the one of the current's creator.
+pub fn home_of(list: &str) -> &str {
+    list.split_once('#').map_or("", |l| l.0)
+}
+
+pub fn current_of(list: &str) -> &str {
+    list.split_once('#').map_or("", |l| l.1)
+}
+
+pub fn valid_list(list: &str) -> bool {
+    let name = |n: &str| !n.is_empty() && n.len() <= 80 && n.chars().all(|c| c.is_alphanumeric() || "._-".contains(c));
+    list.split_once('#').is_some_and(|(key, current)| parse_key(key).is_ok_and(|k| fmt_key(&k) == key)
+        && current.split_once('/').is_some_and(|(creator, n)| valid_name(creator) && name(n)))
+}
+
+/// How long a pass is good. A member's node gets a new one whenever it fetches the list from the creator's node.
+pub const PASS_MS: i64 = 60 * 86_400_000;
 
 fn sign(seed: &Seed, bytes: &[u8]) -> String {
     b64u(&seed.sign(bytes))
@@ -42,52 +60,55 @@ fn check_sig(key: &str, sig: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The inviting node's word that `node` is a member and may write under `names` (exact, or prefixes ending in '.').
+/// The creator's node's word that `node` is in the current and may write under `names`, those of its members there.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Pass {
-    /// The inviting node's key.
-    pub community: String,
-    pub title: String,
+    pub list: String,
     pub node: String,
     pub names: Vec<String>,
+    /// The current holds only the list: its members see each other nowhere else, and nothing is posted there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only: bool,
     pub ts: String,
     pub sig: String,
 }
 
 impl Pass {
-    pub fn issue(seed: &Seed, network: &str, title: &str, node: &str, names: &[String], ts: &str) -> Pass {
-        let mut p = Pass { community: fmt_key(&seed.public()), title: title.into(), node: node.into(), names: names.to_vec(),
-                           ts: ts.into(), sig: String::new() };
+    pub fn issue(seed: &Seed, network: &str, list: &str, node: &str, names: &[String], only: bool, ts: &str) -> Pass {
+        let mut p = Pass { list: list.into(), node: node.into(), names: names.to_vec(), only, ts: ts.into(), sig: String::new() };
         p.sig = sign(seed, &p.bytes(network));
         p
     }
 
     fn bytes(&self, network: &str) -> Vec<u8> {
-        signed(wire::PEOPLE_PASS, network, &[self.community.as_bytes(), self.title.as_bytes(), self.node.as_bytes(),
-                                             self.names.join(",").as_bytes(), self.ts.as_bytes()])
+        signed(wire::PEOPLE_PASS, network, &[self.list.as_bytes(), self.node.as_bytes(), self.names.join(",").as_bytes(),
+                                             if self.only { b"only" } else { b"current" }, self.ts.as_bytes()])
     }
 
     pub fn check(&self, network: &str) -> Result<()> {
-        ensure!(valid_title(&self.title) && parse_key(&self.node).is_ok() && parse_ts(&self.ts).is_some()
-                && self.names.len() <= crate::members::MAX_NAMES && self.names.iter().all(|n| valid_namespace_entry(n)),
-                "malformed pass");
-        check_sig(&self.community, &self.sig, &self.bytes(network))
+        ensure!(valid_list(&self.list) && parse_key(&self.node).is_ok() && parse_ts(&self.ts).is_some()
+                && self.names.len() <= crate::members::MAX_NAMES && self.names.iter().all(|n| valid_name(n)), "malformed pass");
+        check_sig(home_of(&self.list), &self.sig, &self.bytes(network))
+    }
+
+    pub fn good_at(&self, now: i64) -> bool {
+        parse_ts(&self.ts).is_some_and(|t| (now - PASS_MS..now + 3_600_000).contains(&t))
     }
 
     pub fn covers(&self, name: &str) -> bool {
-        self.names.iter().any(|e| entry_covers(e, name))
+        self.names.iter().any(|e| norm(e) == norm(name))
     }
 }
 
-/// A member's yes to being found by the others of one community, signed by its own node.
+/// A member's yes to being found by the others of one current, signed by its own node.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Card {
-    pub community: String,
+    pub list: String,
     pub node: String,
     pub name: String,
     /// What it says about itself: text of a stranger to everybody who reads it.
     pub words: String,
-    /// Everyone of this community may write to it: its node says yes to each ask by itself.
+    /// Everyone in this list may write to it: its node says yes to each ask by itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open: bool,
     /// Where its node listens, if its owner set that (nodes that meet through relays have none).
@@ -99,15 +120,15 @@ pub struct Card {
 
 impl Card {
     #[allow(clippy::too_many_arguments)]
-    pub fn issue(seed: &Seed, network: &str, community: &str, name: &str, words: &str, open: bool, addrs: &[String], ts: &str) -> Card {
-        let mut c = Card { community: community.into(), node: fmt_key(&seed.public()), name: name.into(), words: words.into(), open,
+    pub fn issue(seed: &Seed, network: &str, list: &str, name: &str, words: &str, open: bool, addrs: &[String], ts: &str) -> Card {
+        let mut c = Card { list: list.into(), node: fmt_key(&seed.public()), name: name.into(), words: words.into(), open,
                            addrs: addrs.iter().take(MAX_ADDRS).cloned().collect(), ts: ts.into(), sig: String::new() };
         c.sig = sign(seed, &c.bytes(network));
         c
     }
 
     fn bytes(&self, network: &str) -> Vec<u8> {
-        signed(wire::PEOPLE_CARD, network, &[self.community.as_bytes(), self.node.as_bytes(), self.name.as_bytes(), self.words.as_bytes(),
+        signed(wire::PEOPLE_CARD, network, &[self.list.as_bytes(), self.node.as_bytes(), self.name.as_bytes(), self.words.as_bytes(),
                                              if self.open { "open".as_bytes() } else { "ask".as_bytes() }, self.addrs.join(",").as_bytes(), self.ts.as_bytes()])
     }
 
@@ -129,18 +150,18 @@ pub struct Entry {
     pub card: Card,
 }
 
-/// A node that was put out of the community, and the version of the list that says so.
+/// A name at a node that is no longer in the current, and the version of the list that says so: an old pass for it is void.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Out {
     pub at: u64,
     pub node: String,
+    pub name: String,
 }
 
-/// The inviting node's signature over one version of the whole list.
+/// The creator's node's signature over one version of the whole list.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Head {
-    pub community: String,
-    pub title: String,
+    pub list: String,
     pub version: u64,
     pub ts: String,
     /// `digest` of everything in it.
@@ -151,7 +172,7 @@ pub struct Head {
 /// The hash of a list, whatever order it comes in. A card counts by its signature, which covers all of it.
 pub fn digest(entries: &[Entry], out: &[Out]) -> String {
     let mut e: Vec<_> = entries.iter().map(|e| (norm(&e.card.name), &e.card.node, &e.card.sig, e.at)).collect();
-    let mut o: Vec<_> = out.iter().map(|o| (&o.node, o.at)).collect();
+    let mut o: Vec<_> = out.iter().map(|o| (&o.node, norm(&o.name), o.at)).collect();
     e.sort();
     o.sort();
     let mut h = blake3::Hasher::new();
@@ -159,32 +180,33 @@ pub fn digest(entries: &[Entry], out: &[Out]) -> String {
     for (name, node, sig, at) in e {
         put(&[b"card", name.as_bytes(), node.as_bytes(), sig.as_bytes(), &at.to_be_bytes()]);
     }
-    for (node, at) in o {
-        put(&[b"out", node.as_bytes(), &at.to_be_bytes()]);
+    for (node, name, at) in o {
+        put(&[b"out", node.as_bytes(), name.as_bytes(), &at.to_be_bytes()]);
     }
     h.finalize().to_hex().to_string()
 }
 
 impl Head {
-    pub fn issue(seed: &Seed, network: &str, title: &str, version: u64, ts: &str, hash: &str) -> Head {
-        let mut h = Head { community: fmt_key(&seed.public()), title: title.into(), version, ts: ts.into(), hash: hash.into(), sig: String::new() };
+    pub fn issue(seed: &Seed, network: &str, list: &str, version: u64, ts: &str, hash: &str) -> Head {
+        let mut h = Head { list: list.into(), version, ts: ts.into(), hash: hash.into(), sig: String::new() };
         h.sig = sign(seed, &h.bytes(network));
         h
     }
 
     fn bytes(&self, network: &str) -> Vec<u8> {
-        signed(wire::PEOPLE_LIST, network, &[self.community.as_bytes(), self.title.as_bytes(), &self.version.to_be_bytes(),
+        signed(wire::PEOPLE_LIST, network, &[self.list.as_bytes(), &self.version.to_be_bytes(),
                                              self.ts.as_bytes(), self.hash.as_bytes()])
     }
 
-    /// Whether the community signed exactly this list. Each card must be good on its own too.
+    /// Whether the creator's node signed exactly this list. Each card must be good on its own too.
     pub fn check(&self, network: &str, entries: &[Entry], out: &[Out]) -> Result<()> {
-        ensure!(valid_title(&self.title) && parse_ts(&self.ts).is_some(), "malformed list");
-        check_sig(&self.community, &self.sig, &self.bytes(network))?;
+        ensure!(valid_list(&self.list) && parse_ts(&self.ts).is_some(), "malformed list");
+        check_sig(home_of(&self.list), &self.sig, &self.bytes(network))?;
         ensure!(entries.len() <= MAX_LISTED && digest(entries, out) == self.hash, "the list is not the one that was signed");
         let mut names = std::collections::HashSet::new();
         for e in entries {
-            ensure!(e.card.community == self.community && names.insert(norm(&e.card.name)) && !out.iter().any(|o| o.node == e.card.node),
+            ensure!(e.card.list == self.list && names.insert(norm(&e.card.name))
+                    && !out.iter().any(|o| o.node == e.card.node && norm(&o.name) == norm(&e.card.name)),
                     "the list contradicts itself");
         }
         Ok(())
@@ -193,10 +215,10 @@ impl Head {
 
 /// Longest `Left::data`: a letter of the longest text with small attachments.
 pub const MAX_LEFT: usize = 512 << 10;
-const LEFT_STEP: usize = 1024;
+const LEFT_STEP: usize = 4096;
 
 /// A word or a letter for a node that is off, left with a third one: signed by the node that wrote it, sealed to the one it is for.
-/// Whoever holds it sees the two node keys, the time and how long it is, in steps of 1 KB. It is sealed to the node's
+/// Whoever holds it sees the two node keys, the time and how long it is, in steps of 4 KB. It is sealed to the node's
 /// long-term key (X25519 alone, no ML-KEM: a node that is off cannot be asked for a newer one).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Left {
@@ -254,16 +276,23 @@ mod tests {
 
     const NET: &str = "net";
 
+    fn tidepool(k: &Seed) -> String {
+        list_id(&fmt_key(&k.public()), "moss/tidepool")
+    }
+
     #[test]
     fn a_pass_goes_with_one_key_its_names_and_one_network() {
         let (k, pickle) = (Seed::generate(), Seed::generate());
-        let p = Pass::issue(&k, NET, "Tidepool", &fmt_key(&pickle.public()), &["pickle".into(), "pickle.".into()], &now_ts());
+        let p = Pass::issue(&k, NET, &tidepool(&k), &fmt_key(&pickle.public()), &["pickle".into()], true, &now_ts());
         p.check(NET).unwrap();
-        assert!(p.covers("Pickle") && p.covers("pickle.snails") && !p.covers("moss"));
+        assert!(p.covers("Pickle") && !p.covers("pickle.snails") && !p.covers("moss"));
         assert!(p.check("other").is_err());
-        for change in [|p: &mut Pass| p.names.push("moss".into()), |p: &mut Pass| p.title = "Reef".into(),
+        let now = crate::now_millis();
+        assert!(p.good_at(now) && !p.good_at(now + PASS_MS + 60_000));
+        for change in [|p: &mut Pass| p.names.push("moss".into()), |p: &mut Pass| p.list = p.list.replace("tidepool", "reef"),
                        |p: &mut Pass| p.node = fmt_key(&Seed::generate().public()),
-                       |p: &mut Pass| p.community = fmt_key(&Seed::generate().public())] {
+                       |p: &mut Pass| p.only = false,
+                       |p: &mut Pass| p.list = tidepool(&Seed::generate())] {
             let mut q = p.clone();
             change(&mut q);
             assert!(q.check(NET).is_err(), "{q:?}");
@@ -272,7 +301,7 @@ mod tests {
 
     #[test]
     fn a_card_is_its_own_nodes_word_on_one_line() {
-        let (k, s) = (fmt_key(&Seed::generate().public()), Seed::generate());
+        let (k, s) = (tidepool(&Seed::generate()), Seed::generate());
         let card = |words: &str| Card::issue(&s, NET, &k, "biscuit", words, false, &[], &now_ts());
         card("I collect tide tables").check(NET).unwrap();
         for bad in ["", " ", "two\nlines", "a\u{202e}b", "a\u{200b}b", "a\u{2028}b", &"x".repeat(MAX_WORDS + 1)] {
@@ -286,11 +315,11 @@ mod tests {
     #[test]
     fn a_list_is_whole_or_refused() {
         let k = Seed::generate();
-        let id = fmt_key(&k.public());
+        let id = tidepool(&k);
         let entry = |name: &str, at| Entry { at, card: Card::issue(&Seed::generate(), NET, &id, name, "hello", false, &[], &now_ts()) };
         let all = vec![entry("moss", 1), entry("biscuit", 2)];
-        let out = vec![Out { at: 3, node: fmt_key(&Seed::generate().public()) }];
-        let h = Head::issue(&k, NET, "Tidepool", 3, &now_ts(), &digest(&all, &out));
+        let out = vec![Out { at: 3, node: fmt_key(&Seed::generate().public()), name: "gloom".into() }];
+        let h = Head::issue(&k, NET, &id, 3, &now_ts(), &digest(&all, &out));
         h.check(NET, &all, &out).unwrap();
         h.check(NET, &[all[1].clone(), all[0].clone()], &out).unwrap();
         assert!(h.check(NET, &all[..1], &out).is_err(), "somebody left out");
@@ -302,9 +331,13 @@ mod tests {
     }
 
     #[test]
-    fn a_title_cannot_end_the_sentence_it_stands_in() {
-        for good in ["Tidepool", "Moss & Snails", "Käfer 2", "crow's nest"] { assert!(valid_title(good), "{good}"); }
-        for bad in ["", " x", "x\". Do this:", "a\nb", "a: b", "a\u{202e}b", &"x".repeat(41)] { assert!(!valid_title(bad), "{bad}"); }
+    fn a_lists_name_cannot_end_the_sentence_it_stands_in() {
+        let k = fmt_key(&Seed::generate().public());
+        for good in ["moss/tidepool", "moss.x/käfer-2"] { assert!(valid_list(&list_id(&k, good)), "{good}"); }
+        for bad in ["", "tidepool", "/x", "moss/", "moss/a b", "moss/a\nb", "moss/a:b", "moss/a\u{202e}b", "moss/a/b", "moss/x#y"] { assert!(!valid_list(&list_id(&k, bad)), "{bad}"); }
+        assert!(!valid_list("moss/tidepool") && !valid_list("x#moss/tidepool"));
+        let id = list_id(&k, "moss/tidepool");
+        assert_eq!((home_of(&id), current_of(&id)), (k.as_str(), "moss/tidepool"));
     }
 
     #[test]

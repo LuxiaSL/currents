@@ -29,7 +29,7 @@ use crate::node::{Node, OneCopy};
 pub const SYNC_ALPN: &[u8] = currents_core::versions::SYNC;
 /// The one protocol a key that is not on the trust file may use: present a reply to this node's invite (invite.rs).
 pub const JOIN_ALPN: &[u8] = currents_core::wire::JOIN_ALPN;
-/// The other one: finding people of a community this node is in, and asking them (people.rs).
+/// The other one: finding people of a current this node is in, and asking them (people.rs).
 pub const PEOPLE_ALPN: &[u8] = currents_core::wire::PEOPLE_ALPN;
 const MAX_GOSSIP: usize = 1 << 20;
 /// HyParView neighbour slots. iroh-gossip's default of 5 is below our networks' node counts, and every periodic join
@@ -142,7 +142,7 @@ struct Resp {
     /// For `receipts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held: Vec<crate::store::HeldReceipt>,
-    /// For `certs`: the lists of communities this node has that the peer is in too, and their versions (people.rs).
+    /// For `certs`: the lists of people this node has that the peer is in too, and their versions (people.rs).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     people: BTreeMap<String, u64>,
     /// For `receipts`: filler bringing every answer to RECEIPTS_ANSWER bytes.
@@ -468,11 +468,13 @@ struct PeopleProto {
     /// Keys on the trust file, and all others: strangers cannot take the places of those known here.
     known: Arc<tokio::sync::Semaphore>,
     others: Arc<tokio::sync::Semaphore>,
+    /// Those with a pass who leave something here.
+    vouched: Arc<tokio::sync::Semaphore>,
 }
 
 impl PeopleProto {
     fn new(node: Arc<Node>) -> Self {
-        PeopleProto { node, known: Arc::new(tokio::sync::Semaphore::new(32)), others: Arc::new(tokio::sync::Semaphore::new(32)) }
+        PeopleProto { node, known: Arc::new(tokio::sync::Semaphore::new(32)), vouched: Arc::new(tokio::sync::Semaphore::new(16)), others: Arc::new(tokio::sync::Semaphore::new(32)) }
     }
 }
 
@@ -480,7 +482,7 @@ impl ProtocolHandler for PeopleProto {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = *conn.remote_id().as_bytes();
         let known = self.node.members.read().unwrap().is_node(&peer);
-        let Ok(_slot) = (if known { &self.known } else { &self.others }).clone().try_acquire_owned() else {
+        let Ok(mut slot) = (if known { &self.known } else { &self.others }).clone().try_acquire_owned() else {
             conn.close(429u32.into(), b"busy; try again soon");
             return Ok(());
         };
@@ -489,20 +491,30 @@ impl ProtocolHandler for PeopleProto {
             // Not longer: silent connections would hold the places of others.
             let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await??;
             let started = tokio::time::Instant::now();
-            let (mut req, mut part) = (Vec::new(), vec![0; 16 << 10]);
-            // A letter left here for somebody else is up to half a megabyte, and may take longer than a word.
-            while let Some(n) = tokio::time::timeout_at(started + Duration::from_secs(if req.len() < 32 << 10 { 4 } else { 25 }), recv.read(&mut part)).await?? {
+            let (mut req, mut part, mut vouched) = (Vec::new(), vec![0; 16 << 10], false);
+            // A letter left here for somebody else is up to half a megabyte and may take longer than a word. Only whoever shows
+            // a pass in the first line gets that time, and a place apart from the strangers'.
+            while let Some(n) = tokio::time::timeout_at(started + Duration::from_secs(if vouched { 25 } else { 4 }), recv.read(&mut part)).await?? {
                 req.extend_from_slice(&part[..n]);
-                anyhow::ensure!(req.len() <= crate::people::MAX_REQUEST, "too long a request");
+                if let Some(end) = req.iter().position(|b| *b == b'\n').filter(|_| !vouched) {
+                    let (n, first) = (node.clone(), req[..end].to_vec());
+                    anyhow::ensure!(tokio::task::spawn_blocking(move || crate::people::may_leave(&n, &peer, &first)).await?, "nothing is kept here for a stranger");
+                    vouched = true;
+                    slot = self.vouched.clone().try_acquire_owned()?;
+                }
+                anyhow::ensure!(req.len() <= if vouched { crate::people::MAX_REQUEST } else { crate::people::MAX_CALL }, "too long a request");
             }
             let resp = tokio::task::spawn_blocking(move || crate::people::serve(&node, &peer, &req)).await?;
-            // A whole list is a few hundred kilobytes, and letters are up to a megabyte: more time than a word needs.
-            tokio::time::timeout(Duration::from_secs(40), async {
+            // Only somebody with a pass or a contact is given much. A whole list is a few hundred kilobytes, letters up to a
+            // megabyte. After it the other side closes; one that does not is not waited for.
+            let long = resp.len() > 16 << 10;
+            tokio::time::timeout(Duration::from_secs(if long { 40 } else { 5 }), async {
                 send.write_all(&resp).await?;
                 send.finish()?;
-                conn.closed().await;
+                let _ = tokio::time::timeout(Duration::from_secs(if long { 30 } else { 2 }), conn.closed()).await;
                 anyhow::Ok(())
             }).await??;
+            drop(slot);
             anyhow::Ok(())
         }.await;
         if let Err(e) = res { tracing::debug!("people: request from {}: {e:#}", conn.remote_id().fmt_short()); }

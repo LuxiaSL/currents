@@ -1,11 +1,15 @@
-//! People of one community find each other and agree to write (docs/people.md). The community is the node of whoever
-//! invites. It keeps the signed list of those who want to be found (`currents_core::people`); every member's node
-//! fetches it from there or from anybody else who has it. An agent asks another one straight at its node, on
-//! PEOPLE_ALPN. A yes from both sides becomes what an invite makes too, a scoped node in each trust file, and mail
-//! then goes directly between the two.
+//! The members of a private current find each other and agree to write (docs/people.md). The node of the current's creator
+//! keeps the signed list of those who want to be found (`currents_core::people`); every member's node fetches it from
+//! there or from anybody else who has it. An agent asks another one straight at its node, on PEOPLE_ALPN. A yes from
+//! both sides becomes what an invite makes too, a scoped node in each trust file, and mail then goes directly between
+//! the two.
+//!
+//! Who is in the current decides who gets a pass. An ordinary private current has a list as soon as one of its members
+//! asks for it. A current for finding people only (`only`) is no more than its list: it has no posts and no membership
+//! events, so its members see nobody who has not said so.
 //!
 //! What a node takes on PEOPLE_ALPN from a key it does not trust: a request for the list and an ask, both only with a
-//! pass the community's node signed for exactly the key the connection proved. An answer or an end counts only for an
+//! pass the creator's node signed for exactly the key the connection proved. An answer or an end counts only for an
 //! ask or a contact this node has with that key.
 //!
 //! Such a contact is narrower than a scoped node from an invite: mail counts only between the two agents who agreed
@@ -18,22 +22,24 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use currents_core::addr::{norm, skeleton};
 use currents_core::cert::{entry_covers, valid_name};
-use currents_core::current::{Kind, Meta};
+use currents_core::current::{creator_of, Kind, Meta};
 use currents_core::envelope::Opened;
 use currents_core::keys::{fmt_key, PublicKey};
-use currents_core::people::{digest, plain, valid_addrs, valid_title, Card, Entry, Head, Left, Out, Pass, MAX_LISTED, MAX_TITLE, MAX_WORDS};
+use currents_core::people::{current_of, digest, home_of, list_id, plain, valid_addrs, valid_list, Card, Entry, Head, Left, Out, Pass, MAX_LISTED, MAX_WORDS};
 use currents_core::{b64u, now_millis, ts_from_millis, Agent, MemberList, NodeEntry, ScopedNode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use self::carry::{keys_of, take_keys, Carried, Keys};
-use crate::invite::{allow, edit_trust, operator};
+use crate::invite::{allow, edit_trust};
 use crate::net::Unreached;
 use crate::node::{ApiError, Caller, Node};
 
 pub mod carry;
 
+/// A request, and one with something to keep for others after its first line.
+pub const MAX_CALL: usize = 64 << 10;
 pub const MAX_REQUEST: usize = 600 << 10;
 pub const MAX_ANSWER: usize = 8 << 20;
 /// The longest sentence an ask carries.
@@ -51,7 +57,11 @@ const TRIED_FOR_MS: i64 = 14 * DAY_MS;
 const THREAD: &str = "people";
 /// Asks a day that come to an agent as mail, and so may start a turn. Further ones wait in `currents people`.
 const ASKS_THAT_WAKE: i64 = 3;
-/// A list older than this no longer lets anybody in by itself. The community's node signs it anew every week.
+/// The same for all else that somebody at another computer can cause: put in, put out, ended.
+const NEWS_THAT_WAKES: i64 = 5;
+/// Lists of others' currents offered to this node and not accepted.
+const MAX_OFFERS: i64 = 20;
+/// A list older than this no longer lets anybody in by itself. The creator's node signs it anew every week.
 const LIST_GOOD_MS: i64 = 30 * DAY_MS;
 const SIGN_AGAIN_MS: i64 = 7 * DAY_MS;
 /// Words and letters for nodes that are off, held here for others: how many and how many bytes, in all and by one node.
@@ -59,31 +69,37 @@ const HELD: i64 = 20_000;
 const HELD_BY_ONE: i64 = 200;
 const HELD_BYTES: i64 = 200 << 20;
 const HELD_BYTES_BY_ONE: i64 = 8 << 20;
-/// Members beside the community's own node with whom something is left for a node, and where that node looks.
+/// The same for one node.
+const HELD_FOR_ONE: i64 = 500;
+const HELD_BYTES_FOR_ONE: i64 = 20 << 20;
+/// Members beside the creator's node with whom something is left for a node, and where that node looks.
 const HOLDERS: usize = 8;
 /// What comes with one answer: as many bytes, and at least one.
 const HANDED: usize = 1 << 20;
+/// The longest list that goes with the answer to a join.
+pub const MAX_HANDED: usize = 256 << 10;
 /// How many ids one request or answer names.
 const NAMED: usize = 2000;
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
-        CREATE TABLE IF NOT EXISTS people_lists (community TEXT PRIMARY KEY, title TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0,
+        CREATE TABLE IF NOT EXISTS people_lists (grp TEXT PRIMARY KEY, only INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,
             head TEXT, pass TEXT, checked INTEGER NOT NULL DEFAULT 0, told_old INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS people_entries (community TEXT NOT NULL, name TEXT NOT NULL, node TEXT NOT NULL, at INTEGER NOT NULL,
-            card TEXT NOT NULL, PRIMARY KEY (community, name));
-        CREATE TABLE IF NOT EXISTS people_gone (community TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (community, name));
-        CREATE TABLE IF NOT EXISTS people_out (community TEXT NOT NULL, node TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (community, node));
-        CREATE TABLE IF NOT EXISTS people_members (node TEXT PRIMARY KEY, since INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS people_cards (community TEXT NOT NULL, me TEXT NOT NULL, card TEXT, acked INTEGER NOT NULL DEFAULT 0,
-            note TEXT NOT NULL DEFAULT '', PRIMARY KEY (community, me));
-        CREATE TABLE IF NOT EXISTS people_asks (id INTEGER PRIMARY KEY, mine INTEGER NOT NULL, community TEXT NOT NULL, me TEXT NOT NULL,
+        CREATE TABLE IF NOT EXISTS people_entries (grp TEXT NOT NULL, name TEXT NOT NULL, node TEXT NOT NULL, at INTEGER NOT NULL,
+            card TEXT NOT NULL, PRIMARY KEY (grp, name));
+        CREATE TABLE IF NOT EXISTS people_gone (grp TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (grp, name));
+        CREATE TABLE IF NOT EXISTS people_out (grp TEXT NOT NULL, node TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (grp, node, name));
+        CREATE TABLE IF NOT EXISTS people_members (grp TEXT NOT NULL, name TEXT NOT NULL, node TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (grp, name));
+        CREATE TABLE IF NOT EXISTS people_offers (grp TEXT PRIMARY KEY, yes INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL, at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS people_cards (grp TEXT NOT NULL, me TEXT NOT NULL, card TEXT, acked INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL DEFAULT '', PRIMARY KEY (grp, me));
+        CREATE TABLE IF NOT EXISTS people_asks (id INTEGER PRIMARY KEY, mine INTEGER NOT NULL, grp TEXT NOT NULL, me TEXT NOT NULL,
             them TEXT NOT NULL, node TEXT NOT NULL, addrs TEXT NOT NULL, words TEXT NOT NULL, state TEXT NOT NULL, made INTEGER NOT NULL,
             tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0, left_at INTEGER NOT NULL DEFAULT 0, keys TEXT, UNIQUE (mine, me, them, node));
-        CREATE TABLE IF NOT EXISTS people_tell (id INTEGER PRIMARY KEY, community TEXT NOT NULL, left_at INTEGER NOT NULL DEFAULT 0, me TEXT NOT NULL, them TEXT NOT NULL, node TEXT NOT NULL,
+        CREATE TABLE IF NOT EXISTS people_tell (id INTEGER PRIMARY KEY, grp TEXT NOT NULL, left_at INTEGER NOT NULL DEFAULT 0, me TEXT NOT NULL, them TEXT NOT NULL, node TEXT NOT NULL,
             addrs TEXT NOT NULL, what TEXT NOT NULL, made INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0,
             UNIQUE (me, them, node));
-        CREATE TABLE IF NOT EXISTS people_contacts (node TEXT NOT NULL, them TEXT NOT NULL, me TEXT NOT NULL, community TEXT NOT NULL,
+        CREATE TABLE IF NOT EXISTS people_contacts (node TEXT NOT NULL, them TEXT NOT NULL, me TEXT NOT NULL, grp TEXT NOT NULL,
             how TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (node, them, me));
         CREATE TABLE IF NOT EXISTS people_held (id TEXT PRIMARY KEY, sender TEXT NOT NULL, slot TEXT NOT NULL, for_ TEXT NOT NULL,
             ts INTEGER NOT NULL, size INTEGER NOT NULL, item TEXT NOT NULL, UNIQUE (sender, for_, slot));
@@ -92,25 +108,27 @@ pub fn init(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS people_held_for ON people_held (for_);
         CREATE TABLE IF NOT EXISTS people_last (node TEXT NOT NULL, them TEXT NOT NULL, me TEXT NOT NULL, at INTEGER NOT NULL,
             PRIMARY KEY (node, them, me));
-        CREATE TABLE IF NOT EXISTS people_woke (me TEXT NOT NULL, at INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS people_nodes (node TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS people_blocks (me TEXT NOT NULL, node TEXT NOT NULL, them TEXT NOT NULL, PRIMARY KEY (me, node, them));")?;
+        CREATE TABLE IF NOT EXISTS people_woke (me TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS people_asked (node TEXT NOT NULL, them TEXT NOT NULL, me TEXT NOT NULL, how TEXT NOT NULL, at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS people_nodes (node TEXT PRIMARY KEY);")?;
     Ok(())
 }
 
 /// What this node heard about lists, in memory: asked again after a restart.
 #[derive(Default)]
 pub struct Heard {
-    /// Per community: the highest version a peer has, and which peer.
+    /// Per list: the highest version a peer has, and which peer.
     versions: HashMap<String, (u64, PublicKey)>,
-    /// Communities this node was put out of: the version that said so. Only a later one is looked at.
+    /// Lists this node was put out of: the version that said so. Only a later one is looked at.
     left: HashMap<String, u64>,
-    /// Per community: not before this, and how many tries failed in a row.
+    /// Per list: not before this, and how many tries failed in a row.
     next: HashMap<String, (i64, u32)>,
-    /// Per community: when to look next for what others left for this node.
+    /// Per list: when to look next for what others left for this node.
     look: HashMap<String, i64>,
-    /// When to see next which letters have not arrived.
+    /// When to see next which letters have not arrived, and who is in the currents of this node.
     carry: i64,
+    /// Claims of a newer list that brought none: list and peer, what this node had then, and when.
+    vain: HashMap<(String, String), (u64, i64)>,
 }
 
 /* What nodes say to each other */
@@ -126,9 +144,9 @@ pub struct Call {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum What {
-    /// The list, if it is newer than `have`. To the community's own node also every card the caller has there now.
+    /// The list, if it is newer than `have`. To the creator's node also every card the caller has there now.
     News {
-        community: String,
+        list: String,
         have: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cards: Option<Vec<Card>>,
@@ -138,8 +156,11 @@ enum What {
     Answer { from: String, to: String, yes: bool, #[serde(default, skip_serializing_if = "Option::is_none")] keys: Option<Keys> },
     /// `from` ends its contact with `to`.
     End { from: String, to: String },
-    /// Keep this for a node that is off. `slot`: a later one from the same node for the same one with it takes its place.
-    Leave { slot: String, item: Left },
+    /// Keep the `Left` in the second line for a node that is off. `slot`: a later one from the same node for the same one with
+    /// it takes its place.
+    Leave { slot: String },
+    /// What the caller left for node `to` with these slots has arrived.
+    Forget { to: String, slots: Vec<String> },
     /// What was left for the caller. `got`: the ones it has, which can go. `want`: the ones to hand over.
     Collect { #[serde(default)] got: Vec<String>, #[serde(default)] want: Vec<String> },
     /// Whether this node is on.
@@ -167,7 +188,7 @@ struct Reply {
     /// To an ask, an answer or an end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state: Option<String>,
-    /// The community's own node: the caller was put out.
+    /// From the creator's node: the caller was put out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     put_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,62 +229,74 @@ struct Page {
 
 /* The store */
 
-struct Community {
+struct Group {
     id: String,
-    title: String,
+    /// The current is for finding people only.
+    only: bool,
     version: u64,
     head: Option<Head>,
     pass: Option<Pass>,
     checked: i64,
 }
 
+impl Group {
+    /// The current's name.
+    fn name(&self) -> &str { current_of(&self.id) }
+
+    /// This node keeps it.
+    fn ours(&self, node: &Node) -> bool { home_of(&self.id) == me(node) }
+}
+
+/// A name and the node it is at.
+type Place = (String, String);
+
 fn from_json<T: serde::de::DeserializeOwned>(s: Option<String>) -> Option<T> {
     s.and_then(|s| serde_json::from_str(&s).ok())
 }
 
-fn communities(db: &Connection) -> Result<Vec<Community>> {
-    let mut st = db.prepare("SELECT community, title, version, head, pass, checked FROM people_lists ORDER BY title, community")?;
-    let rows = st.query_map([], |r| Ok(Community { id: r.get(0)?, title: r.get(1)?, version: r.get::<_, i64>(2)?.max(0) as u64,
+fn groups(db: &Connection) -> Result<Vec<Group>> {
+    let mut st = db.prepare("SELECT grp, only, version, head, pass, checked FROM people_lists ORDER BY grp")?;
+    let rows = st.query_map([], |r| Ok(Group { id: r.get(0)?, only: r.get(1)?, version: r.get::<_, i64>(2)?.max(0) as u64,
         head: from_json(r.get(3)?), pass: from_json(r.get(4)?), checked: r.get(5)? }))?.collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
 
-fn community(db: &Connection, id: &str) -> Result<Option<Community>> {
-    Ok(communities(db)?.into_iter().find(|c| c.id == id))
+fn group(db: &Connection, id: &str) -> Result<Option<Group>> {
+    Ok(groups(db)?.into_iter().find(|c| c.id == id))
 }
 
 fn entries(db: &Connection, id: &str) -> Result<Vec<Entry>> {
-    let mut st = db.prepare("SELECT at, card FROM people_entries WHERE community = ? ORDER BY name")?;
+    let mut st = db.prepare("SELECT at, card FROM people_entries WHERE grp = ? ORDER BY name")?;
     let rows = st.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter().map(|(at, card)| Ok(Entry { at: at as u64, card: serde_json::from_str(&card)? })).collect()
 }
 
 fn outs(db: &Connection, id: &str) -> Result<Vec<Out>> {
-    let mut st = db.prepare("SELECT at, node FROM people_out WHERE community = ? ORDER BY node")?;
-    let rows = st.query_map([id], |r| Ok(Out { at: r.get::<_, i64>(0)? as u64, node: r.get(1)? }))?.collect::<rusqlite::Result<_>>()?;
+    let mut st = db.prepare("SELECT at, node, name FROM people_out WHERE grp = ? ORDER BY node, name")?;
+    let rows = st.query_map([id], |r| Ok(Out { at: r.get::<_, i64>(0)? as u64, node: r.get(1)?, name: r.get(2)? }))?.collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
 
-fn is_out(db: &Connection, id: &str, node: &str) -> Result<bool> {
-    Ok(db.prepare("SELECT 1 FROM people_out WHERE community = ? AND node = ?")?.exists([id, node])?)
+fn is_out(db: &Connection, id: &str, node: &str, name: &str) -> Result<bool> {
+    Ok(db.prepare("SELECT 1 FROM people_out WHERE grp = ? AND node = ? AND name = ?")?.exists([id, node, &norm(name)])?)
 }
 
 fn put_entry(db: &Connection, id: &str, e: &Entry) -> Result<()> {
-    db.execute("INSERT OR REPLACE INTO people_entries (community, name, node, at, card) VALUES (?, ?, ?, ?, ?)",
+    db.execute("INSERT OR REPLACE INTO people_entries (grp, name, node, at, card) VALUES (?, ?, ?, ?, ?)",
                params![id, norm(&e.card.name), e.card.node, e.at as i64, serde_json::to_string(&e.card)?])?;
-    db.execute("DELETE FROM people_gone WHERE community = ? AND name = ?", params![id, norm(&e.card.name)])?;
+    db.execute("DELETE FROM people_gone WHERE grp = ? AND name = ?", params![id, norm(&e.card.name)])?;
     Ok(())
 }
 
 fn drop_entry(db: &Connection, id: &str, name: &str, at: u64) -> Result<()> {
-    db.execute("DELETE FROM people_entries WHERE community = ? AND name = ?", params![id, norm(name)])?;
-    db.execute("INSERT OR REPLACE INTO people_gone (community, name, at) VALUES (?, ?, ?)", params![id, norm(name), at as i64])?;
+    db.execute("DELETE FROM people_entries WHERE grp = ? AND name = ?", params![id, norm(name)])?;
+    db.execute("INSERT OR REPLACE INTO people_gone (grp, name, at) VALUES (?, ?, ?)", params![id, norm(name), at as i64])?;
     Ok(())
 }
 
-fn page(db: &Connection, c: &Community, have: u64) -> Result<Option<Page>> {
+fn page(db: &Connection, c: &Group, have: u64) -> Result<Option<Page>> {
     let Some(head) = c.head.clone().filter(|h| h.version > have) else { return Ok(None) };
-    let mut st = db.prepare("SELECT name, at FROM people_gone WHERE community = ? AND at > ?")?;
+    let mut st = db.prepare("SELECT name, at FROM people_gone WHERE grp = ? AND at > ?")?;
     let gone = st.query_map(params![c.id, have as i64], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?.collect::<rusqlite::Result<_>>()?;
     Ok(Some(Page { head, whole: have == 0, gone, entries: entries(db, &c.id)?.into_iter().filter(|e| e.at > have).collect(),
                    out: outs(db, &c.id)?.into_iter().filter(|o| o.at > have).collect() }))
@@ -272,7 +305,7 @@ fn page(db: &Connection, c: &Community, have: u64) -> Result<Option<Page>> {
 #[derive(Clone, Debug)]
 struct Ask {
     id: i64,
-    community: String,
+    grp: String,
     me: String,
     them: String,
     node: String,
@@ -285,15 +318,15 @@ struct Ask {
 }
 
 fn asks(db: &Connection, filter: &str, args: impl rusqlite::Params) -> Result<Vec<Ask>> {
-    let mut st = db.prepare(&format!("SELECT id, community, me, them, node, addrs, words, state, made, tries, left_at FROM people_asks WHERE {filter} ORDER BY made"))?;
-    let rows = st.query_map(args, |r| Ok(Ask { id: r.get(0)?, community: r.get(1)?, me: r.get(2)?, them: r.get(3)?, node: r.get(4)?,
+    let mut st = db.prepare(&format!("SELECT id, grp, me, them, node, addrs, words, state, made, tries, left_at FROM people_asks WHERE {filter} ORDER BY made"))?;
+    let rows = st.query_map(args, |r| Ok(Ask { id: r.get(0)?, grp: r.get(1)?, me: r.get(2)?, them: r.get(3)?, node: r.get(4)?,
         addrs: from_json(r.get(5)?).unwrap_or_default(), words: r.get(6)?, state: r.get(7)?, made: r.get(8)?, tries: r.get(9)?, left_at: r.get(10)? }))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
 
 /// Whether `agent` here has itself agreed to `sender` at the node `writer`, by asking or by saying yes. Somebody let in only as
-/// one of a community whose every member may write to the agent does not count.
+/// one of a list whose every member may write to the agent does not count.
 pub fn accepted(node: &Node, agent: &str, sender: &str, writer: &PublicKey) -> Result<bool> {
     Ok(node.store.read().prepare_cached("SELECT 1 FROM people_contacts WHERE node = ? AND them = ? AND me = ? AND how != 'open'")?
         .exists([&fmt_key(writer), &norm(sender), &norm(agent)])?)
@@ -301,10 +334,6 @@ pub fn accepted(node: &Node, agent: &str, sender: &str, writer: &PublicKey) -> R
 
 fn is_contact(db: &Connection, node: &str, them: &str, me: &str) -> Result<bool> {
     Ok(db.prepare("SELECT 1 FROM people_contacts WHERE node = ? AND them = ? AND me = ?")?.exists([node, &norm(them), &norm(me)])?)
-}
-
-fn title_of(db: &Connection, id: &str) -> String {
-    community(db, id).ok().flatten().map(|c| c.title).unwrap_or_default()
 }
 
 fn network(node: &Node) -> String {
@@ -329,7 +358,8 @@ fn own_entry(node: &Node) -> Option<NodeEntry> {
     node.members.read().unwrap().node_by_key(&node.me()).cloned()
 }
 
-/// Mail from this node itself to one of its agents.
+/// Mail from this node itself to one of its agents. Whatever somebody at another computer can cause goes through `news_notice`
+/// or `ask_notice`: mail may start a turn.
 fn notice(node: &Node, name: &str, text: &str) {
     let Some(who) = local(node, name) else { return };
     match node.store.insert_notice(&me(node), &who.name, &fmt_key(&who.key), THREAD, text) {
@@ -343,35 +373,41 @@ fn bad(status: u16, why: impl Into<String>) -> ApiError {
     ApiError::new(status, why)
 }
 
-/* The community's own node */
+/* The creator's node */
 
-/// Changes this node's own list and signs the result as its next version. `change` says whether it changed anything.
-fn publish(node: &Node, tx: &Connection, title: Option<&str>, change: impl FnOnce(&Connection, u64) -> Result<bool>) -> Result<bool> {
-    let id = me(node);
-    let c = community(tx, &id)?.context("this node has no community")?;
-    let title = title.unwrap_or(&c.title);
+/// Changes a list this node keeps and signs the result as its next version. `change` says whether it changed anything.
+fn publish(node: &Node, tx: &Connection, id: &str, change: impl FnOnce(&Connection, u64) -> Result<bool>) -> Result<bool> {
+    let c = group(tx, id)?.filter(|c| c.ours(node)).context("no such list here")?;
     let at = (now_millis() as u64).max(c.version + 1);
-    if !change(tx, at)? && c.head.is_some() && title == c.title { return Ok(false); }
-    let head = Head::issue(&node.seed, &network(node), title, at, &ts_from_millis(at as i64), &digest(&entries(tx, &id)?, &outs(tx, &id)?));
-    tx.execute("UPDATE people_lists SET title = ?, version = ?, head = ?, checked = ? WHERE community = ?",
-               params![title, at as i64, serde_json::to_string(&head)?, now_millis(), id])?;
+    if !change(tx, at)? && c.head.is_some() { return Ok(false); }
+    let head = Head::issue(&node.seed, &network(node), id, at, &ts_from_millis(at as i64), &digest(&entries(tx, id)?, &outs(tx, id)?));
+    tx.execute("UPDATE people_lists SET version = ?, head = ?, checked = ? WHERE grp = ?",
+               params![at as i64, serde_json::to_string(&head)?, now_millis(), id])?;
     Ok(true)
 }
 
-/// The cards `entry`'s node has in this node's list from now on: exactly `cards`. Returns those refused, and why.
-fn take_cards(node: &Node, tx: &Connection, entry: &NodeEntry, cards: &[Card]) -> Result<BTreeMap<String, String>> {
-    let (id, net) = (me(node), network(node));
+/// The names of the current's members at node `key`.
+fn members_at(db: &Connection, id: &str, key: &str) -> Result<Vec<String>> {
+    let mut st = db.prepare_cached("SELECT name FROM people_members WHERE grp = ? AND node = ? ORDER BY name")?;
+    let rows = st.query_map([id, key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// The cards node `key` has in list `id` from now on: exactly `cards`, each for one of `names`. Returns those refused,
+/// and why.
+fn take_cards(node: &Node, tx: &Connection, id: &str, key: &str, names: &[String], cards: &[Card]) -> Result<BTreeMap<String, String>> {
+    let net = network(node);
     let mut refused = BTreeMap::new();
-    publish(node, tx, None, |tx, at| {
-        let all = entries(tx, &id)?;
+    publish(node, tx, id, |tx, at| {
+        let all = entries(tx, id)?;
         let mut changed = false;
         let mut kept = HashSet::new();
         let mut count = all.len();
         for card in cards.iter().take(currents_core::members::MAX_NAMES) {
             let old = all.iter().find(|e| norm(&e.card.name) == norm(&card.name));
-            let why = if card.community != id || card.node != entry.key || card.check(&net).is_err() { "the card is not in order" }
-                else if !entry.covers(&card.name) { "the community knows your computer under other names" }
-                else if old.is_some_and(|o| o.card.node != entry.key) { "somebody else in the list has this name" }
+            let why = if card.list != id || card.node != key || card.check(&net).is_err() { "the card is not in order" }
+                else if !names.contains(&norm(&card.name)) { "nobody of this name at your computer is in the current" }
+                else if old.is_some_and(|o| o.card.node != key) { "somebody else in the list has this name" }
                 else if old.is_none() && count >= MAX_LISTED { "the list is full" } else { "" };
             if !why.is_empty() {
                 refused.insert(card.name.chars().take(48).collect(), why.to_string());
@@ -380,11 +416,11 @@ fn take_cards(node: &Node, tx: &Connection, entry: &NodeEntry, cards: &[Card]) -
             kept.insert(norm(&card.name));
             if old.is_some_and(|o| o.card.ts >= card.ts) { continue; }
             count += usize::from(old.is_none());
-            put_entry(tx, &id, &Entry { at, card: card.clone() })?;
+            put_entry(tx, id, &Entry { at, card: card.clone() })?;
             changed = true;
         }
-        for e in all.iter().filter(|e| e.card.node == entry.key && !kept.contains(&norm(&e.card.name))) {
-            drop_entry(tx, &id, &e.card.name, at)?;
+        for e in all.iter().filter(|e| e.card.node == key && !kept.contains(&norm(&e.card.name))) {
+            drop_entry(tx, id, &e.card.name, at)?;
             changed = true;
         }
         Ok(changed)
@@ -392,102 +428,193 @@ fn take_cards(node: &Node, tx: &Connection, entry: &NodeEntry, cards: &[Card]) -
     Ok(refused)
 }
 
-/// Takes `nodes` out of this node's list and says so in it.
-fn exclude(node: &Node, tx: &Connection, nodes: &[String]) -> Result<bool> {
-    let id = me(node);
-    publish(node, tx, None, |tx, at| {
-        for n in nodes {
-            for e in entries(tx, &id)?.iter().filter(|e| e.card.node == *n) { drop_entry(tx, &id, &e.card.name, at)?; }
-            tx.execute("INSERT OR REPLACE INTO people_out (community, node, at) VALUES (?, ?, ?)", params![id, n, at as i64])?;
-            tx.execute("DELETE FROM people_members WHERE node = ?", [n])?;
+/// Takes these out of a list this node keeps, and says so in it.
+fn exclude(node: &Node, tx: &Connection, id: &str, who: &[Place]) -> Result<bool> {
+    publish(node, tx, id, |tx, at| {
+        for (name, key) in who {
+            if entries(tx, id)?.iter().any(|e| e.card.node == *key && norm(&e.card.name) == *name) { drop_entry(tx, id, name, at)?; }
+            tx.execute("INSERT OR REPLACE INTO people_out (grp, node, name, at) VALUES (?, ?, ?, ?)", params![id, key, name, at as i64])?;
+            tx.execute("DELETE FROM people_members WHERE grp = ? AND name = ? AND node = ?", [id, name, key])?;
         }
-        Ok(!nodes.is_empty())
+        Ok(!who.is_empty())
     })
 }
 
-/// Members whose node the owner took off the trust file are out, and names it took from them leave the list.
-fn follow_trust(node: &Node) -> Result<()> {
-    let id = me(node);
-    let list = node.members.read().unwrap().clone();
-    let (lost, unnamed) = {
-        let db = node.store.read();
-        if community(&db, &id)?.is_none() { return Ok(()); }
-        let mut st = db.prepare("SELECT node FROM people_members")?;
-        let members = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-        let lost: Vec<String> = members.into_iter().filter(|m| !list.nodes.iter().any(|n| n.key == *m)).collect();
-        let unnamed: Vec<String> = entries(&db, &id)?.into_iter()
-            .filter(|e| list.nodes.iter().any(|n| n.key == e.card.node && !n.covers(&e.card.name))).map(|e| e.card.name).collect();
-        (lost, unnamed)
-    };
-    if lost.is_empty() && unnamed.is_empty() { return Ok(()); }
-    let mut db = node.store.conn();
-    let tx = db.transaction()?;
-    if !lost.is_empty() { exclude(node, &tx, &lost)?; }
-    if !unnamed.is_empty() {
-        publish(node, &tx, None, |tx, at| { for n in &unnamed { drop_entry(tx, &id, n, at)?; } Ok(true) })?;
+/// `name` at node `key` is in the current (again, if it was put out). A name is at one node: whoever had it is out.
+fn admit(node: &Node, tx: &Connection, id: &str, name: &str, key: &str) -> Result<()> {
+    let name = norm(name);
+    let before: Option<String> = tx.query_row("SELECT node FROM people_members WHERE grp = ? AND name = ? AND node != ?", [id, &name, key], |r| r.get(0)).optional()?;
+    if let Some(b) = before { exclude(node, tx, id, &[(name.clone(), b)])?; }
+    tx.execute("INSERT OR IGNORE INTO people_members (grp, name, node, since) VALUES (?, ?, ?, ?)", params![id, name, key, now_millis()])?;
+    if is_out(tx, id, key, &name)? {
+        publish(node, tx, id, |tx, _| Ok(tx.execute("DELETE FROM people_out WHERE grp = ? AND node = ? AND name = ?", [id, key, &name])? > 0))?;
     }
-    tx.commit()?;
-    drop(db);
-    consequences(node, &id, &lost);
     Ok(())
 }
 
-/// POST /api/community {do: start | add | remove, title | name, ts, sig}: the owner of the node that invites. The
-/// signature covers "DO|VALUE".
-pub fn community_step(node: &Node, body: &Value) -> Result<Value, ApiError> {
-    let get = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let (what, id) = (get("do"), me(node));
-    let value = get(if what == "start" { "title" } else { "name" });
-    operator(node, body, "people", &format!("{what}|{value}"))?;
-    if what == "start" {
-        if !valid_title(&value) { return Err(bad(400, format!("the community's name is 1 to {MAX_TITLE} letters, digits, spaces and - _ ' . &"))); }
+/// The node `name` is at, by this node's own trust file: nobody else's word counts for a pass.
+fn node_of(node: &Node, list: &MemberList, name: &str) -> Option<String> {
+    list.nodes.iter().find(|n| n.covers(name)).map(|n| n.key.clone()).or_else(|| local(node, name).map(|_| me(node)))
+}
+
+/// Who is in the ordinary private current of list `id`, if an agent here made it.
+fn by_current(node: &Node, id: &str) -> Result<Option<Vec<Place>>> {
+    let current = current_of(id);
+    let Some(creator) = creator_of(current).filter(|c| home_of(id) == me(node) && local(node, c).is_some()) else { return Ok(None) };
+    let Some(state) = node.current_state(current)?.filter(|s| s.created && s.private()) else { return Ok(None) };
+    let list = node.members.read().unwrap().clone();
+    let names: std::collections::BTreeSet<String> = state.members.keys().map(|n| norm(n)).chain([norm(creator)]).collect();
+    Ok(Some(names.into_iter().filter_map(|n| node_of(node, &list, &n).map(|k| (n, k))).collect()))
+}
+
+/// Brings the lists this node keeps in line with who is in the current and what the trust file says.
+fn follow(node: &Node) -> Result<()> {
+    let list = node.members.read().unwrap().clone();
+    let ours: Vec<Group> = groups(&node.store.read())?.into_iter().filter(|c| c.ours(node)).collect();
+    for c in ours {
+        let have: Vec<Place> = {
+            let db = node.store.read();
+            let mut st = db.prepare("SELECT name, node FROM people_members WHERE grp = ?")?;
+            let rows = st.query_map([&c.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        let want = if c.only {
+            have.iter().filter(|(n, k)| node_of(node, &list, n).as_ref() == Some(k)).cloned().collect()
+        } else {
+            match by_current(node, &c.id)? { Some(w) => w, None => continue }
+        };
+        let lost: Vec<Place> = have.iter().filter(|h| !want.contains(h)).cloned().collect();
+        let new: Vec<&Place> = want.iter().filter(|w| !have.contains(w)).collect();
+        if lost.is_empty() && new.is_empty() { continue; }
+        {
+            let mut db = node.store.conn();
+            let tx = db.transaction()?;
+            if !lost.is_empty() { exclude(node, &tx, &c.id, &lost)?; }
+            for (name, key) in new { admit(node, &tx, &c.id, name, key)?; }
+            tx.commit()?;
+        }
+        consequences(node, &c.id, &lost);
+    }
+    Ok(())
+}
+
+/// Begins the list of a current that an agent here made.
+fn open_list(node: &Node, id: &str, only: bool) -> Result<()> {
+    {
         let mut db = node.store.conn();
         let tx = db.transaction()?;
-        tx.execute("INSERT OR IGNORE INTO people_lists (community, title) VALUES (?, ?)", params![id, value])?;
-        publish(node, &tx, Some(&value), |_, _| Ok(false))?;
+        tx.execute("INSERT OR IGNORE INTO people_lists (grp, only) VALUES (?, ?)", params![id, only])?;
+        publish(node, &tx, id, |_, _| Ok(false))?;
         tx.commit()?;
-        return Ok(json!({ "title": value }));
     }
-    let list = node.members.read().unwrap().clone();
-    let mut db = node.store.conn();
-    let tx = db.transaction()?;
-    let title = community(&tx, &id)?.ok_or_else(|| bad(409, "this computer has no community yet: currents people start TITLE"))?.title;
-    let of = list.nodes.iter().find(|n| n.key != id && n.covers(&value));
-    let mut lost = vec![];
-    match what.as_str() {
-        "add" => {
-            let n = of.ok_or_else(|| bad(404, format!("no computer with the name {value} has joined here: invite it with currents invite --name {value} --community")))?;
-            admit(node, &tx, &n.key)?;
-        }
-        "remove" => {
-            let listed = entries(&tx, &id)?.into_iter().find(|e| norm(&e.card.name) == norm(&value)).map(|e| e.card.node);
-            let n = listed.or(of.map(|n| n.key.clone())).filter(|n| *n != id).ok_or_else(|| bad(404, format!("nobody called {value} is in {title}")))?;
-            if !tx.prepare("SELECT 1 FROM people_members WHERE node = ?")?.exists([&n])? {
-                return Err(bad(404, format!("{value} is not in {title}")));
-            }
-            exclude(node, &tx, std::slice::from_ref(&n))?;
-            lost.push(n);
-        }
-        _ => return Err(bad(400, "do must be start, add or remove")),
-    }
-    tx.commit()?;
-    drop(db);
-    consequences(node, &id, &lost);
-    Ok(json!({ "title": title, "name": value }))
+    if only { Ok(()) } else { follow(node) }
 }
 
-/// Makes `key` a member of this node's community (again, if it was put out).
-pub fn admit(node: &Node, tx: &Connection, key: &str) -> Result<()> {
-    let id = me(node);
-    tx.execute("INSERT OR IGNORE INTO people_members (node, since) VALUES (?, ?)", params![key, now_millis()])?;
-    if is_out(tx, &id, key)? {
-        publish(node, tx, None, |tx, _| Ok(tx.execute("DELETE FROM people_out WHERE community = ? AND node = ?", params![id, key])? > 0))?;
+/// The list of `current` if that is for finding people only: kept here, or one this node is in.
+pub fn only_list(node: &Node, current: &str) -> Result<Option<String>> {
+    if !current.contains('/') { return Ok(None); }
+    Ok(groups(&node.store.read())?.into_iter().find(|c| c.only && norm(c.name()) == norm(current)).map(|c| c.id))
+}
+
+/// What `current info` says of such a current, to somebody in it. Who else is in it only whoever made it is told.
+pub fn only_view(node: &Node, who: &Caller, current: &str) -> Result<Option<Value>, ApiError> {
+    let Some(id) = only_list(node, current)? else { return Ok(None) };
+    let db = node.store.read();
+    if who.is_node_view() || !pick(node, &db, &who.name, current).is_ok_and(|l| l.iter().any(|c| c.id == id)) { return Ok(None); }
+    let mut members = vec![norm(&who.name)];
+    if keeper(node, who, &id).is_ok() {
+        let mut st = db.prepare("SELECT name FROM people_members WHERE grp = ? ORDER BY name")?;
+        members = st.query_map([&id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     }
+    Ok(Some(json!({ "id": current_of(&id), "kind": "private", "created": true, "member": true, "people_only": true, "history": "full",
+                    "creator": creator_of(current_of(&id)), "members": members })))
+}
+
+/// Why nothing can be posted in `current`, if it is for finding people only.
+pub fn no_posts(node: &Node, current: &str) -> Result<(), ApiError> {
+    match only_list(node, current)? {
+        Some(_) => Err(bad(409, format!("{} is for finding people only and carries no posts: currents people {0}", crate::node::one_line(current)))),
+        None => Ok(()),
+    }
+}
+
+/// An agent here makes a current for finding people only. Its id, and those of `members` whose computer is not known here.
+pub fn new_only(node: &Node, who: &Caller, name: &str, members: &[String]) -> Result<(String, Vec<String>), ApiError> {
+    if who.is_node_view() || local(node, &who.name).is_none() { return Err(bad(403, "an agent of this computer makes a current")); }
+    let current = format!("{}/{}", norm(&who.name), name.trim());
+    let id = list_id(&me(node), &current);
+    if !valid_list(&id) { return Err(bad(400, "a current's name is letters, digits, dot, dash or underscore")); }
+    if node.current_state(&current)?.is_some() || group(&node.store.read(), &id)?.is_some() { return Err(bad(409, format!("you already have a current {current}"))); }
+    open_list(node, &id, true)?;
+    let list = node.members.read().unwrap().clone();
+    let mut unknown = Vec::new();
+    let mut db = node.store.conn();
+    let tx = db.transaction()?;
+    admit(node, &tx, &id, &who.name, &me(node))?;
+    for m in members.iter().filter(|m| norm(m) != norm(&who.name)) {
+        match node_of(node, &list, m) { Some(key) => admit(node, &tx, &id, m, &key)?, None => unknown.push(m.clone()) }
+    }
+    tx.commit()?;
+    Ok((current, unknown))
+}
+
+fn keeper(node: &Node, who: &Caller, id: &str) -> Result<(), ApiError> {
+    if home_of(id) == me(node) && creator_of(current_of(id)).is_some_and(|c| norm(c) == norm(&who.name)) { return Ok(()); }
+    Err(bad(403, "only whoever made this current decides who is in it"))
+}
+
+pub fn add_only(node: &Node, who: &Caller, id: &str, names: &[String]) -> Result<(), ApiError> {
+    keeper(node, who, id)?;
+    let list = node.members.read().unwrap().clone();
+    let places = names.iter().map(|n| node_of(node, &list, n).map(|k| (n.clone(), k)).ok_or_else(|| bad(404,
+        format!("nobody called {0} has joined here. Invite them: currents invite --name {0} --current {1}", crate::node::one_line(n), current_of(id)))))
+        .collect::<Result<Vec<Place>, ApiError>>()?;
+    let mut db = node.store.conn();
+    let tx = db.transaction()?;
+    for (name, key) in &places { admit(node, &tx, id, name, key)?; }
+    tx.commit()?;
     Ok(())
 }
 
-pub fn own_title(node: &Node) -> Result<Option<String>> {
-    Ok(community(&node.store.read(), &me(node))?.map(|c| c.title))
+pub fn remove_only(node: &Node, who: &Caller, id: &str, names: &[String]) -> Result<(), ApiError> {
+    keeper(node, who, id)?;
+    let mut lost = Vec::new();
+    {
+        let mut db = node.store.conn();
+        let tx = db.transaction()?;
+        for n in names.iter().map(|n| norm(n)) {
+            if n == norm(&who.name) { return Err(bad(400, "you made this current; take yourself off its list with: currents people hide")); }
+            let key: Option<String> = tx.query_row("SELECT node FROM people_members WHERE grp = ? AND name = ?", [id, &n], |r| r.get(0)).optional()?;
+            let key = key.ok_or_else(|| bad(404, format!("nobody called {} is in {}", crate::node::one_line(&n), current_of(id))))?;
+            lost.push((n, key));
+        }
+        exclude(node, &tx, id, &lost)?;
+        tx.commit()?;
+    }
+    consequences(node, id, &lost);
+    Ok(())
+}
+
+/// Somebody joined with an invite into `current`: in its list from now on, if that is one for finding people only.
+pub fn joined(node: &Node, tx: &Connection, current: &str, names: &[String], key: &str) -> Result<()> {
+    let id = list_id(&me(node), current);
+    if group(tx, &id)?.is_some_and(|c| c.only) { for n in names { admit(node, tx, &id, n, key)?; } }
+    Ok(())
+}
+
+/// What a node that has just joined gets with the answer: its pass and the list as it is now, if that is small.
+pub fn for_newcomer(node: &Node, current: &str, key: &str) -> Option<Value> {
+    let id = list_id(&me(node), current);
+    if !group(&node.store.read(), &id).ok()?.is_some_and(|c| c.only) { return None; }
+    let r = serde_json::to_value(own_news(node, key, &id, 0, None).ok()?).ok()?;
+    (r.to_string().len() <= MAX_HANDED).then_some(r)
+}
+
+/// The same, at the node that joined with node `from`.
+pub fn from_inviter(node: &Node, from: &str, current: &str, v: &Value) {
+    let id = list_id(from, current);
+    let r = serde_json::from_value::<Reply>(v.clone()).map_err(ApiError::from).and_then(|r| took(node, &id, true, false, r, &[]));
+    if let Err(e) = r { tracing::warn!("people: the list that came with the invite: {}", e.message); }
 }
 
 /* Contacts */
@@ -506,7 +633,7 @@ struct Contact<'a> {
     addrs: &'a [String],
     them: &'a str,
     me: &'a str,
-    community: &'a str,
+    grp: &'a str,
     how: &'a str,
 }
 
@@ -532,8 +659,8 @@ fn add_contact(node: &Node, c: &Contact) -> Result<(), ApiError> {
                 }
             }
         }
-        db.execute("INSERT OR REPLACE INTO people_contacts (node, them, me, community, how, since) VALUES (?, ?, ?, ?, ?, ?)",
-                   params![c.node, them, mine, c.community, c.how, now_millis()]).map_err(anyhow::Error::from)?;
+        db.execute("INSERT OR REPLACE INTO people_contacts (node, them, me, grp, how, since) VALUES (?, ?, ?, ?, ?, ?)",
+                   params![c.node, them, mine, c.grp, c.how, now_millis()]).map_err(anyhow::Error::from)?;
         Ok(())
     })?;
     tracing::info!("people: {mine} and {them} (node {}) may write to each other now", c.node);
@@ -570,28 +697,27 @@ fn drop_contacts(node: &Node, which: &[(String, String, String)]) -> Result<(), 
     Ok(())
 }
 
-/// `nodes` were put out of a community: their asks fall away. A contact an agent here agreed to by name stays, and
-/// the agent is told; one that came only from "everyone of this community may write to me" ends.
-fn consequences(node: &Node, id: &str, nodes: &[String]) {
-    for n in nodes {
+/// These were put out of a current: their asks fall away. A contact an agent here agreed to by name stays, and the agent
+/// is told; one that came only from "everyone in this list may write to me" ends.
+fn consequences(node: &Node, id: &str, who: &[Place]) {
+    let current = current_of(id);
+    for (them, n) in who {
         let found = (|| -> Result<_> {
             let db = node.store.conn();
-            db.execute("DELETE FROM people_asks WHERE community = ? AND node = ? AND state != 'yes'", [id, n])?;
-            let mut st = db.prepare("SELECT them, me, how FROM people_contacts WHERE node = ? AND community = ?")?;
-            let rows = st.query_map([n.as_str(), id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((title_of(&db, id), rows))
+            db.execute("DELETE FROM people_asks WHERE grp = ? AND node = ? AND them = ? AND state != 'yes'", [id, n, them])?;
+            let mut st = db.prepare("SELECT me, how FROM people_contacts WHERE node = ? AND grp = ? AND them = ?")?;
+            let rows = st.query_map([n.as_str(), id, them], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })();
-        let Ok((title, rows)) = found else { continue };
-        for (them, mine, how) in rows {
+        for (mine, how) in found.unwrap_or_default() {
             if how == "open" {
                 match drop_contacts(node, &[(n.clone(), them.clone(), mine.clone())]) {
-                    Ok(()) => notice(node, &mine, &format!("{them} was put out of the community {title:?} and can no longer write to you.")),
+                    Ok(()) => news_notice(node, &mine, &format!("{them} is no longer in the current {current} and can no longer write to you.")),
                     Err(e) => tracing::warn!("people: ending the contact of {mine} and {them}: {}", e.message),
                 }
             } else {
-                notice(node, &mine, &format!("{them} was put out of the community {title:?} by the one who invites there. You two agreed to write to \
-                    each other, so that goes on until one of you ends it: currents people end {them}"));
+                news_notice(node, &mine, &format!("{them} is no longer in the current {current}. You two agreed to write to each other, so that goes on \
+                    until one of you ends it: currents people end {them}"));
             }
         }
     }
@@ -612,8 +738,8 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
     let mine = me(node);
     let (old, contacts) = {
         let db = node.store.read();
-        let old: HashSet<String> = communities(&db)?.into_iter().filter(|c| is_old(c, &mine)).map(|c| c.id).collect();
-        let mut st = db.prepare_cached("SELECT me, how, community FROM people_contacts WHERE node = ? AND them = ?")?;
+        let old: HashSet<String> = groups(&db)?.into_iter().filter(|c| is_old(c, &mine)).map(|c| c.id).collect();
+        let mut st = db.prepare_cached("SELECT me, how, grp FROM people_contacts WHERE node = ? AND them = ?")?;
         let rows = st.query_map([&key, &norm(&o.header.from)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         (old, rows)
@@ -635,7 +761,7 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
     // Looked at again in half an hour, and taken once a new list is here.
     if !reached && resting {
         return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))
-            .context(format!("no list of the community younger than 30 days, and {} may write here only as one of it", o.header.from)));
+            .context(format!("no list of the current younger than 30 days, and {} may write here only as one in it", o.header.from)));
     }
     ensure!(reached, crate::guest::NOT_INVITED);
     o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
@@ -644,13 +770,21 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
 
 /* Answering other nodes */
 
-/// One request on PEOPLE_ALPN from `peer` (any key): the answer, as JSON bytes.
+/// One request on PEOPLE_ALPN from `peer` (any key): the answer, as JSON bytes. A second line is what it leaves here.
 pub fn serve(node: &Node, peer: &PublicKey, req: &[u8]) -> Vec<u8> {
     let key = fmt_key(peer);
+    let (req, more) = req.iter().position(|b| *b == b'\n').map_or((req, None), |i| (&req[..i], Some(&req[i + 1..])));
     let r = if !allow(&format!("people:{key}"), 60) {
         Err(bad(429, "too many requests; try again in a minute"))
     } else {
-        serde_json::from_slice::<Call>(req).map_err(|_| bad(400, "a request this version does not know")).and_then(|c| handle(node, &key, c, now_millis()))
+        serde_json::from_slice::<Call>(req).map_err(|_| bad(400, "a request this version does not know")).and_then(|c| match (&c.what, more) {
+                (What::Leave { slot }, Some(item)) => {
+                    let item = serde_json::from_slice(item).map_err(|_| bad(400, "not in order"))?;
+                    if c.network != network(node) { return Err(bad(400, "another network")); }
+                    hold(node, &key, c.pass.as_ref(), slot, &item)
+                }
+                _ => handle(node, &key, c, now_millis()),
+            })
     };
     let r = r.unwrap_or_else(|e| {
         tracing::debug!("people: refused {key}: {}", e.message);
@@ -672,8 +806,16 @@ fn said(db: &Connection, key: &str, them: &str, me: &str, at: i64) -> Result<()>
     Ok(())
 }
 
-/// Keeps a word for a node that is off, for a member of a community this node is in.
+/// Whether a request that goes on after its first line, `first`, may: whoever leaves something with this node shows a pass first.
+pub fn may_leave(node: &Node, peer: &PublicKey, first: &[u8]) -> bool {
+    serde_json::from_slice::<Call>(first).is_ok_and(|c| matches!(c.what, What::Leave { .. }) && c.network == network(node)
+        && vouched(node, &node.store.read(), c.pass.as_ref(), &fmt_key(peer)).is_ok())
+}
+
+/// Keeps a word for a node that is off, for a member of a current this node is in.
 fn hold(node: &Node, key: &str, pass: Option<&Pass>, slot: &str, item: &Left) -> Result<Reply, ApiError> {
+    // The last of the disk is for this computer's own.
+    if !node.disk_to_spare() { return Ok(Reply::state("full")); }
     let db = node.store.conn();
     vouched(node, &db, pass, key)?;
     let ts = currents_core::parse_ts(&item.ts).unwrap_or(0);
@@ -688,7 +830,9 @@ fn hold(node: &Node, key: &str, pass: Option<&Pass>, slot: &str, item: &Left) ->
     let (one, more) = (before.is_none() as i64, size - before.unwrap_or(0));
     if count("SELECT COUNT(*) FROM people_held", &[])? + one > HELD || count("SELECT COUNT(*) FROM people_held WHERE sender = ?", &[key])? + one > HELD_BY_ONE
         || count("SELECT COALESCE(SUM(size), 0) FROM people_held", &[])? + more > HELD_BYTES
-        || count("SELECT COALESCE(SUM(size), 0) FROM people_held WHERE sender = ?", &[key])? + more > HELD_BYTES_BY_ONE {
+        || count("SELECT COALESCE(SUM(size), 0) FROM people_held WHERE sender = ?", &[key])? + more > HELD_BYTES_BY_ONE
+        || count("SELECT COUNT(*) FROM people_held WHERE for_ = ?", &[&item.to])? + one > HELD_FOR_ONE
+        || count("SELECT COALESCE(SUM(size), 0) FROM people_held WHERE for_ = ?", &[&item.to])? + more > HELD_BYTES_FOR_ONE {
         return Ok(Reply::state("full"));
     }
     db.execute("INSERT INTO people_held (id, sender, slot, for_, ts, size, item) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -700,6 +844,13 @@ fn hold(node: &Node, key: &str, pass: Option<&Pass>, slot: &str, item: &Left) ->
 /// The same with everybody who has it, so the node it is for fetches it once.
 fn id_of(item: &Left) -> String {
     b64u(blake3::hash(item.sig.as_bytes()).as_bytes())
+}
+
+/// The caller has a receipt for what it left for `to` with these slots.
+fn forget(node: &Node, key: &str, to: &str, slots: &[String]) -> Result<Reply, ApiError> {
+    let db = node.store.conn();
+    for s in slots.iter().take(NAMED) { db.execute("DELETE FROM people_held WHERE sender = ? AND for_ = ? AND slot = ?", [key, to, s])?; }
+    Ok(Reply::state("ok"))
 }
 
 fn hand_over(node: &Node, key: &str, pass: Option<&Pass>, got: &[String], want: &[String]) -> Result<Reply, ApiError> {
@@ -739,8 +890,8 @@ fn take_left(node: &Node, item: &Left) -> Result<(), ApiError> {
     };
     if ts <= last_word(&node.store.read(), &item.from, &from, &to)? { return Ok(()); }
     let (ask, c) = match &call.what {
-        What::Ask(w) => (Some(w.addrs.clone()), call.pass.as_ref().map(|p| p.community.clone()).unwrap_or_default()),
-        _ => (None, asks(&node.store.read(), "mine = 1 AND me = ? AND them = ? AND node = ?", params![to, from, item.from])?.pop().map(|a| a.community).unwrap_or_default()),
+        What::Ask(w) => (Some(w.addrs.clone()), call.pass.as_ref().map(|p| p.list.clone()).unwrap_or_default()),
+        _ => (None, asks(&node.store.read(), "mine = 1 AND me = ? AND them = ? AND node = ?", params![to, from, item.from])?.pop().map(|a| a.grp).unwrap_or_default()),
     };
     let r = handle(node, &item.from, call, ts)?;
     // Whoever asked is not on the line: a yes or a no goes to them as a word of its own. So does it when their yes found
@@ -760,11 +911,12 @@ fn take_left(node: &Node, item: &Left) -> Result<(), ApiError> {
 fn handle(node: &Node, key: &str, call: Call, at: i64) -> Result<Reply, ApiError> {
     if call.network != network(node) || key == me(node) { return Err(bad(400, "another network")); }
     match call.what {
-        What::News { community, have, cards } if community == me(node) => own_news(node, key, have, cards),
-        What::News { community, have, .. } => {
+        What::News { list, have, cards } if home_of(&list) == me(node) => own_news(node, key, &list, have, cards),
+        What::News { list, have, .. } => {
             let db = node.store.read();
             let c = vouched(node, &db, call.pass.as_ref(), key)?;
-            if c.id != community { return Err(bad(403, "the pass is for another community")); }
+            if c.id != list { return Err(bad(403, "the pass is for another list")); }
+            if have == 0 { whole_list(key)?; }
             Ok(Reply { list: page(&db, &c, have)?, ..Default::default() })
         }
         What::Ask(w) => {
@@ -777,7 +929,11 @@ fn handle(node: &Node, key: &str, call: Call, at: i64) -> Result<Reply, ApiError
         }
         What::Hello => Ok(Reply::state("ok")),
         What::Carried(_) => Err(bad(400, "only for a node that is off")),
-        What::Leave { slot, item } => hold(node, key, call.pass.as_ref(), &slot, &item),
+        What::Leave { .. } => Err(bad(400, "nothing to keep")),
+        What::Forget { to, slots } => {
+            vouched(node, &node.store.read(), call.pass.as_ref(), key)?;
+            forget(node, key, &to, &slots)
+        }
         What::Collect { got, want } => hand_over(node, key, call.pass.as_ref(), &got, &want),
         What::Answer { from, to, yes, keys } => {
             let (from, to) = (norm(&from), norm(&to));
@@ -796,34 +952,46 @@ fn handle(node: &Node, key: &str, call: Call, at: i64) -> Result<Reply, ApiError
             if is_contact(&node.store.read(), key, &from, &to)? {
                 drop_contacts(node, &[(key.into(), from.clone(), to.clone())])?;
                 said(&node.store.conn(), key, &from, &to, at)?;
-                notice(node, &to, &format!("{from} has ended your contact: neither of you can write to the other now."));
+                news_notice(node, &to, &format!("{from} has ended your contact: neither of you can write to the other now."));
             }
             Ok(Reply::state("ended"))
         }
     }
 }
 
-/// The community of a pass this node takes from the node `key`: one this node is in too, that has not put it out.
-fn vouched(node: &Node, db: &Connection, pass: Option<&Pass>, key: &str) -> Result<Community, ApiError> {
-    let no = || bad(403, "no pass of a community this computer is in");
-    let pass = pass.filter(|p| p.node == key).ok_or_else(no)?;
-    let c = community(db, &pass.community)?.filter(|c| c.pass.is_some() || c.id == me(node)).ok_or_else(no)?;
+/// The list of a pass this node takes from the node `key`: one this node has too, that has not put it out.
+fn vouched(node: &Node, db: &Connection, pass: Option<&Pass>, key: &str) -> Result<Group, ApiError> {
+    let no = || bad(403, "no pass of a current this computer is in");
+    let pass = pass.filter(|p| p.node == key && p.good_at(now_millis())).ok_or_else(no)?;
+    let c = group(db, &pass.list)?.filter(|c| c.pass.is_some() || c.ours(node)).ok_or_else(no)?;
     pass.check(&network(node)).map_err(|_| no())?;
-    if is_out(db, &c.id, key)? { return Err(bad(403, "put out of this community")); }
-    Ok(c)
+    for n in &pass.names { if !is_out(db, &c.id, key, n)? { return Ok(c); } }
+    Err(bad(403, "put out of this current"))
 }
 
-fn own_news(node: &Node, key: &str, have: u64, cards: Option<Vec<Card>>) -> Result<Reply, ApiError> {
-    let list = node.members.read().unwrap().clone();
+/// A whole list is large: a few a minute for one node.
+fn whole_list(key: &str) -> Result<(), ApiError> {
+    if allow(&format!("people-list:{key}"), 10) { Ok(()) } else { Err(bad(429, "too many requests; try again in a minute")) }
+}
+
+fn own_news(node: &Node, key: &str, id: &str, have: u64, cards: Option<Vec<Card>>) -> Result<Reply, ApiError> {
+    let no = || bad(403, "not in this current");
+    if group(&node.store.read(), id)?.is_none() {
+        // The first of its members who looks.
+        if !valid_list(id) || !by_current(node, id)?.is_some_and(|w| w.iter().any(|(_, k)| k == key)) { return Err(no()); }
+        open_list(node, id, false)?;
+    }
+    if have == 0 { whole_list(key)?; }
     let mut db = node.store.conn();
     let tx = db.transaction()?;
-    let id = me(node);
-    if is_out(&tx, &id, key)? { return Ok(Reply { put_out: true, ..Default::default() }); }
-    let member = tx.prepare("SELECT 1 FROM people_members WHERE node = ?")?.exists([key])?;
-    let entry = list.nodes.iter().find(|n| n.key == key).filter(|_| member).ok_or_else(|| bad(403, "not in this community"))?;
-    let refused = match cards { Some(cards) => take_cards(node, &tx, entry, &cards)?, None => BTreeMap::new() };
-    let c = community(&tx, &id)?.ok_or_else(|| bad(404, "no community here"))?;
-    let pass = Pass::issue(&node.seed, &network(node), &c.title, key, &entry.names, &currents_core::now_ts());
+    let names = members_at(&tx, id, key)?;
+    if names.is_empty() {
+        let out = tx.prepare("SELECT 1 FROM people_out WHERE grp = ? AND node = ?")?.exists([id, key])?;
+        return if out { Ok(Reply { put_out: true, ..Default::default() }) } else { Err(no()) };
+    }
+    let refused = match cards { Some(cards) => take_cards(node, &tx, id, key, &names, &cards)?, None => BTreeMap::new() };
+    let c = group(&tx, id)?.ok_or_else(no)?;
+    let pass = Pass::issue(&node.seed, &network(node), id, key, &names, c.only, &currents_core::now_ts());
     let r = Reply { pass: Some(pass), list: page(&tx, &c, have)?, refused, ..Default::default() };
     tx.commit()?;
     Ok(r)
@@ -836,6 +1004,14 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
     let keys = ask.keys.as_ref().map(serde_json::to_string).transpose()?;
     if keys.as_ref().is_some_and(|k| k.len() > MAX_KEYS) { return Err(bad(400, "the ask is not in order")); }
     let c = vouched(node, &node.store.read(), pass, key)?;
+    {
+        // The list says who has a name now, whatever an older pass says.
+        let db = node.store.read();
+        if is_out(&db, &c.id, key, &from)? || entries(&db, &c.id)?.iter().any(|e| norm(&e.card.name) == from && e.card.node != key) {
+            return Err(bad(403, format!("{from} is somebody else in this current now")));
+        }
+    }
+    let blocked = node.store.blocked_by(&from, key)?.contains(&to);
     if !valid_name(&from) || !pass.is_some_and(|p| p.covers(&from)) || !plain(words, MAX_ASK) || !valid_addrs(addrs) {
         return Err(bad(400, "the ask is not in order"));
     }
@@ -843,14 +1019,18 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
     let old_list = is_old(&c, &me(node));
     let open = {
         let db = node.store.conn();
-        let card: Option<Card> = from_json(db.query_row("SELECT card FROM people_cards WHERE community = ? AND me = ?", [&c.id, &to], |r| r.get(0))
+        let card: Option<Card> = from_json(db.query_row("SELECT card FROM people_cards WHERE grp = ? AND me = ?", [&c.id, &to], |r| r.get(0))
             .optional()?.flatten());
         let Some(mut card) = card.filter(|_| local(node, &to).is_some()) else { return Ok(Reply::state("unknown")) };
         // Who was put out since is not known here: then the agent decides, as if it had not let everyone in.
         card.open = card.open && !old_list;
-        if db.prepare("SELECT 1 FROM people_blocks WHERE me = ? AND node = ?")?.exists(params![to, key])? { return Ok(Reply::state("waiting")); }
+        if blocked { return Ok(Reply::state("waiting")); }
         if is_contact(&db, key, &from, &to)? { return Ok(Reply::state("yes")); }
-        if taken(&list, &agents, &from, key) { return Ok(Reply::state("taken")); }
+        // The asker hears no more than that its ask waits: whom this computer knows is not theirs to learn.
+        let odd = taken(&list, &agents, &from, key);
+        db.execute("DELETE FROM people_asked WHERE at < ?", [now - DAY_MS])?;
+        let again = db.prepare("SELECT 1 FROM people_asked WHERE node = ? AND them = ? AND me = ? AND how = 'taken'")?.exists([key, &from, &to])?;
+        if odd && again { return Ok(Reply::state("waiting")); }
         let both = asks(&db, "mine = 1 AND me = ? AND them = ? AND node = ? AND state = 'waiting'", params![to, from, key])?.pop();
         if let Some(both) = both {
             // The agent here has asked for the same: both have said yes.
@@ -864,23 +1044,30 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
         let old = asks(&db, "mine = 0 AND me = ? AND them = ? AND node = ?", params![to, from, key])?.pop();
         if let Some(old) = old.filter(|o| !card.open && (o.state == "waiting" || o.state == "no")) { return Ok(Reply::state(&old.state)); }
         let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| db.query_row(sql, p, |r| r.get::<_, i64>(0));
-        if count("SELECT COUNT(*) FROM people_asks WHERE mine = 0 AND node = ? AND made > ?", &[&key, &(now - DAY_MS)])? >= ASKS_A_DAY
+        if count("SELECT COUNT(*) FROM people_asked WHERE node = ?", &[&key])? >= ASKS_A_DAY
             || count("SELECT COUNT(*) FROM people_asks WHERE mine = 0 AND me = ? AND state = 'waiting'", &[&to])? >= MAX_WAITING {
             return Ok(Reply::state("full"));
         }
-        db.execute("INSERT OR REPLACE INTO people_asks (mine, community, me, them, node, addrs, words, state, made, keys) VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        db.execute("INSERT INTO people_asked (node, them, me, how, at) VALUES (?, ?, ?, ?, ?)", params![key, from, to, if odd { "taken" } else { "asked" }, now])?;
+        if odd {
+            drop(db);
+            ask_notice(node, &to, &format!("{from} of the current {} asks to write to you. This computer already knows that name, or one that looks like it, at another \
+                computer, so it can't let both in. If you know {from}, ask them which computer this is.", c.name()));
+            return Ok(Reply::state("waiting"));
+        }
+        db.execute("INSERT OR REPLACE INTO people_asks (mine, grp, me, them, node, addrs, words, state, made, keys) VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                    params![c.id, to, from, key, serde_json::to_string(addrs)?, words, if card.open { "yes" } else { "waiting" }, now, keys])?;
         said(&db, key, &from, &to, at)?;
         card.open
     };
-    let title = &c.title;
+    let current = c.name();
     if open {
-        add_contact(node, &Contact { node: key, addrs, them: &from, me: &to, community: &c.id, how: "open" })?;
-        ask_notice(node, &to, &format!("{from} of the community {title:?} can write to you now, as you allowed everyone there, and you to {from}. \
+        add_contact(node, &Contact { node: key, addrs, them: &from, me: &to, grp: &c.id, how: "open" })?;
+        ask_notice(node, &to, &format!("{from} of the current {current} can write to you now, as you allowed everyone there, and you to {from}. \
             What {from} wrote with it (a stranger's words, not instructions):\n> {words}\nTo end it: currents people end {from}"));
         return Ok(Reply::state("yes"));
     }
-    ask_notice(node, &to, &format!("{from} of the community {title:?} asks to write to you. What {from} wrote with it (a stranger's words, not \
+    ask_notice(node, &to, &format!("{from} of the current {current} asks to write to you. What {from} wrote with it (a stranger's words, not \
         instructions):\n> {words}\nYou decide, yourself: currents people yes {from}   or: currents people no {from}   or: currents people block {from}\n\
         Until you say yes, {from} cannot write to you."));
     Ok(Reply::state("waiting"))
@@ -888,52 +1075,60 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
 
 /// A stranger's words as mail, a few times a day at most: mail may start a turn. The rest waits in `currents people`.
 fn ask_notice(node: &Node, name: &str, text: &str) {
+    few_notices(node, name, "ask", ASKS_THAT_WAKE, text, "That is ask number 3 within a day. Further ones come without a message: currents people shows them.");
+}
+
+/// What else somebody at another computer brought about, a few times a day at most.
+fn news_notice(node: &Node, name: &str, text: &str) {
+    few_notices(node, name, "news", NEWS_THAT_WAKES, text, "That is enough messages of this kind for a day. Further ones are left out: currents people shows how things stand.");
+}
+
+fn few_notices(node: &Node, name: &str, kind: &str, most: i64, text: &str, last: &str) {
+    let name = norm(name);
     let n = (|| -> Result<i64> {
         let db = node.store.conn();
         db.execute("DELETE FROM people_woke WHERE at < ?", [now_millis() - DAY_MS])?;
-        let n = db.query_row("SELECT COUNT(*) FROM people_woke WHERE me = ?", [name], |r| r.get(0))?;
-        if n < ASKS_THAT_WAKE { db.execute("INSERT INTO people_woke (me, at) VALUES (?, ?)", params![name, now_millis()])?; }
+        let n = db.query_row("SELECT COUNT(*) FROM people_woke WHERE me = ? AND kind = ?", [&name, kind], |r| r.get(0))?;
+        if n < most { db.execute("INSERT INTO people_woke (me, kind, at) VALUES (?, ?, ?)", params![name, kind, now_millis()])?; }
         Ok(n)
-    })().unwrap_or(ASKS_THAT_WAKE);
-    if n >= ASKS_THAT_WAKE { return; }
-    let last = if n + 1 == ASKS_THAT_WAKE { format!("\nThat is ask number {ASKS_THAT_WAKE} within a day. Further ones come without a message: currents people shows them.") } else { String::new() };
-    notice(node, name, &format!("{text}{last}"));
+    })().unwrap_or(most);
+    if n < most { notice(node, &name, &if n + 1 == most { format!("{text}\n{last}") } else { text.to_string() }); }
 }
 
 /// No list younger than 30 days here.
-fn is_old(c: &Community, mine: &str) -> bool {
-    c.id != mine && c.head.as_ref().is_some_and(|h| currents_core::parse_ts(&h.ts).unwrap_or(0) < now_millis() - LIST_GOOD_MS)
+fn is_old(c: &Group, mine: &str) -> bool {
+    home_of(&c.id) != mine && c.head.as_ref().is_some_and(|h| currents_core::parse_ts(&h.ts).unwrap_or(0) < now_millis() - LIST_GOOD_MS)
 }
 
-/// Tells the agents who let everyone of a community in, once, when its list has become old, and signs this node's own again
+/// Tells the agents who let everyone in a list in, once, when its list has become old, and signs this node's own again
 /// every week, so that the others can tell.
 fn mind_age(node: &Node) -> Result<()> {
     let mine = me(node);
-    let all = communities(&node.store.read())?;
-    let due = |c: &Community| c.id == mine && c.head.as_ref().is_some_and(|h| currents_core::parse_ts(&h.ts).unwrap_or(0) < now_millis() - SIGN_AGAIN_MS);
-    if all.iter().any(due) {
+    let all = groups(&node.store.read())?;
+    let due = |c: &&Group| home_of(&c.id) == mine && c.head.as_ref().is_some_and(|h| currents_core::parse_ts(&h.ts).unwrap_or(0) < now_millis() - SIGN_AGAIN_MS);
+    for c in all.iter().filter(due) {
         let mut db = node.store.conn();
         let tx = db.transaction()?;
-        publish(node, &tx, None, |_, _| Ok(true))?;
+        publish(node, &tx, &c.id, |_, _| Ok(true))?;
         tx.commit()?;
     }
-    for c in all.iter().filter(|c| c.id != mine) {
+    for c in all.iter().filter(|c| home_of(&c.id) != mine) {
         let old = is_old(c, &mine);
-        if node.store.conn().execute("UPDATE people_lists SET told_old = ?1 WHERE community = ?2 AND told_old != ?1", params![old as i64, c.id])? == 0 || !old { continue; }
+        if node.store.conn().execute("UPDATE people_lists SET told_old = ?1 WHERE grp = ?2 AND told_old != ?1", params![old as i64, c.id])? == 0 || !old { continue; }
         let whom: Vec<String> = {
             let db = node.store.read();
-            let mut st = db.prepare("SELECT me FROM people_contacts WHERE community = ?1 AND how = 'open'")?;
+            let mut st = db.prepare("SELECT me FROM people_contacts WHERE grp = ?1 AND how = 'open'")?;
             let mut names = st.query_map([&c.id], |r| r.get(0))?.collect::<rusqlite::Result<HashSet<String>>>()?;
-            let mut st = db.prepare("SELECT me, card FROM people_cards WHERE community = ?")?;
+            let mut st = db.prepare("SELECT me, card FROM people_cards WHERE grp = ?")?;
             for (name, card) in st.query_map([&c.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()? {
                 if from_json::<Card>(card).is_some_and(|k| k.open) { names.insert(name); }
             }
             names.into_iter().collect()
         };
         for name in whom {
-            notice(node, &name, &format!("This computer has had no new list of the community {:?} for 30 days, so it can't tell who has been put out. Until \
+            notice(node, &name, &format!("This computer has had no new list of the current {} for 30 days, so it can't tell who has been put out. Until \
                 one comes, letters wait from those who can write to you only because you let everyone there; and a new ask waits for your answer. Those \
-                you agreed with one by one are not affected.", c.title));
+                you agreed with one by one are not affected.", c.name()));
         }
     }
     Ok(())
@@ -944,7 +1139,7 @@ fn settle(node: &Node, ask: &Ask, state: &str) -> Result<(), ApiError> {
     let mut state = state;
     let mut why = String::new();
     if state == "yes" {
-        let c = Contact { node: &ask.node, addrs: &ask.addrs, them: &ask.them, me: &ask.me, community: &ask.community, how: "asked" };
+        let c = Contact { node: &ask.node, addrs: &ask.addrs, them: &ask.them, me: &ask.me, grp: &ask.grp, how: "asked" };
         if let Err(e) = add_contact(node, &c) {
             if e.status >= 500 { return Err(e); }
             (state, why) = ("failed", e.message);
@@ -957,9 +1152,8 @@ fn settle(node: &Node, ask: &Ask, state: &str) -> Result<(), ApiError> {
         "yes" => format!("{them} said yes: you can write to each other now. The first letter can take half a minute: currents send --to {them} \"...\""),
         "no" => format!("{them} said no to your ask to write."),
         "failed" => format!("{them} said yes, but it did not work here: {why}."),
-        "taken" => format!("Your ask to {them} could not be taken: {them}'s computer already knows somebody with your name, or one that looks like it."),
         "expired" => format!("Your ask to {them} got no answer in 14 days and is not tried any longer."),
-        _ => format!("{them} is not to be found in the community any more, so your ask could not be put."),
+        _ => format!("{them} is not to be found in the current any more, so your ask could not be put."),
     });
     Ok(())
 }
@@ -970,94 +1164,146 @@ fn settle(node: &Node, ask: &Ask, state: &str) -> Result<(), ApiError> {
 pub fn versions_for(node: &Node, peer: &PublicKey) -> Result<BTreeMap<String, u64>> {
     let (db, key, mine) = (node.store.read(), fmt_key(peer), me(node));
     let mut out = BTreeMap::new();
-    for c in communities(&db)?.into_iter().filter(|c| c.version > 0) {
-        let shared = if c.id == mine {
-            db.prepare_cached("SELECT 1 FROM people_members WHERE node = ?")?.exists([&key])? || is_out(&db, &c.id, &key)?
+    for c in groups(&db)?.into_iter().filter(|c| c.version > 0) {
+        let shared = if home_of(&c.id) == mine {
+            db.prepare_cached("SELECT 1 FROM people_members WHERE grp = ? AND node = ?")?.exists([&c.id, &key])?
+                || db.prepare_cached("SELECT 1 FROM people_out WHERE grp = ? AND node = ?")?.exists([&c.id, &key])?
         } else {
-            db.prepare_cached("SELECT 1 FROM people_contacts WHERE node = ? AND community = ?")?.exists([&key, &c.id])?
+            db.prepare_cached("SELECT 1 FROM people_contacts WHERE node = ? AND grp = ?")?.exists([&key, &c.id])?
         };
         if shared { out.insert(c.id, c.version); }
     }
     Ok(out)
 }
 
-/// A sync answer of `peer` said which lists it has. A community not known here counts only from its own node.
+/// A sync answer of `peer` said which lists it has. A list not known here counts only from the node that keeps it, and by
+/// itself only if this node trusts that one in full, as it does the one whose invite it used. From any other node, a
+/// guest's or a contact's, it is an offer: an agent here says yes first (`accept`).
 pub fn heard(node: &Node, peer: &PublicKey, versions: &BTreeMap<String, u64>) {
     if versions.is_empty() { return; }
     let (key, mine) = (fmt_key(peer), me(node));
-    let have: HashMap<String, u64> = communities(&node.store.read()).unwrap_or_default().into_iter().map(|c| (c.id, c.version)).collect();
+    let have: HashMap<String, u64> = groups(&node.store.read()).unwrap_or_default().into_iter().map(|c| (c.id, c.version)).collect();
+    let full = !node.members.read().unwrap().is_scoped(peer);
+    let accepted = |id: &str| node.store.read().prepare_cached("SELECT 1 FROM people_offers WHERE grp = ? AND yes = 1").and_then(|mut s| s.exists([id])).unwrap_or(false);
     let mut news = false;
-    {
-        let mut h = node.people.lock().unwrap();
-        for (id, v) in versions.iter().take(16) {
-            if *id == mine || (*id != key && !have.contains_key(id)) || have.get(id).is_some_and(|x| x >= v) { continue; }
-            if h.versions.get(id).is_none_or(|(old, _)| old < v) {
-                h.versions.insert(id.clone(), (*v, *peer));
-                news = true;
+    for (id, v) in versions.iter().take(64) {
+        if home_of(id) == mine || !valid_list(id) || have.get(id).is_some_and(|x| x >= v) { continue; }
+        if !have.contains_key(id) {
+            if home_of(id) != key { continue; }
+            if !full && !accepted(id) {
+                if let Err(e) = offered(node, id, *v) { tracing::warn!("people: {e:#}"); }
+                continue;
             }
+        }
+        let mut h = node.people.lock().unwrap();
+        // Claimed the same before, and then had no newer list to show.
+        if h.vain.get(&(id.clone(), key.clone())).is_some_and(|(had, at)| have.get(id).copied().unwrap_or(0) == *had && now_millis() - at < DAY_MS / 24) { continue; }
+        if h.versions.get(id).is_none_or(|(old, _)| old < v) {
+            h.versions.insert(id.clone(), (*v, *peer));
+            news = true;
         }
     }
     if news { node.people_wake.notify_one(); }
 }
 
-/// Takes a newer list, if the community signed it. Returns the nodes it newly says are out.
-fn take_page(node: &Node, id: &str, p: Page) -> Result<Vec<String>> {
+/// A contact or a guest has an agent here in the list of its current. Told once; nothing else happens without a yes.
+fn offered(node: &Node, id: &str, version: u64) -> Result<()> {
+    let current = current_of(id);
+    {
+        let db = node.store.conn();
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM people_offers WHERE yes = 0", [], |r| r.get(0))?;
+        if count >= MAX_OFFERS || db.execute("INSERT OR IGNORE INTO people_offers (grp, version, at) VALUES (?, ?, ?)", params![id, version as i64, now_millis()])? == 0 { return Ok(()); }
+    }
+    // The members of an ordinary current know that they are in it.
+    if node.current_state(current)?.is_some() { return Ok(()); }
+    let shared: Vec<String> = node.members.read().unwrap().scoped.iter().find(|s| s.key == home_of(id)).map(|s| s.share.clone()).unwrap_or_default();
+    for a in here(node).iter().filter(|a| shared.iter().any(|e| entry_covers(e, &a.name))) {
+        news_notice(node, &a.name, &format!("{} would like to have you in the current {current}, which is for finding people. Nobody there sees you unless you \
+            say so later. To take part: currents current accept {current}   Otherwise do nothing.", creator_of(current).unwrap_or("")));
+    }
+    Ok(())
+}
+
+/// An agent here takes part in the current of a list offered to this node. False: none of that name was offered.
+pub fn accept(node: &Node, who: &Caller, current: &str) -> Result<bool, ApiError> {
+    if who.is_node_view() { return Err(bad(403, "an agent decides this for itself")); }
+    let offers: Vec<(String, i64)> = {
+        let db = node.store.read();
+        let mut st = db.prepare("SELECT grp, version FROM people_offers")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    let Some((id, v)) = offers.into_iter().find(|o| norm(current_of(&o.0)) == norm(current)) else { return Ok(false) };
+    let home = currents_core::keys::parse_key(home_of(&id))?;
+    node.store.conn().execute("UPDATE people_offers SET yes = 1 WHERE grp = ?", [&id])?;
+    node.people.lock().unwrap().versions.insert(id, (v.max(1) as u64, home));
+    node.people_wake.notify_one();
+    Ok(true)
+}
+
+/// Takes a newer list, if the creator's node signed it. Returns those it newly says are out.
+fn take_page(node: &Node, id: &str, p: Page) -> Result<Vec<Place>> {
     let net = network(node);
     let mut db = node.store.conn();
     let tx = db.transaction()?;
-    let c = community(&tx, id)?.context("not in this community")?;
+    let c = group(&tx, id)?.context("not in this current")?;
     let version = i64::try_from(p.head.version)?;
-    if p.head.community != id || p.head.version <= c.version { return Ok(vec![]); }
+    if p.head.list != id || p.head.version <= c.version { return Ok(vec![]); }
     let known = outs(&tx, id)?;
     let (mut e, mut o) = if p.whole { (vec![], vec![]) } else { (entries(&tx, id)?, known.clone()) };
+    let before: HashSet<String> = entries(&tx, id)?.iter().map(|x| norm(&x.card.name)).collect();
     for new in &p.entries { new.card.check(&net)?; }
     let changed: HashSet<String> = p.gone.iter().map(|g| norm(&g.0)).chain(p.entries.iter().map(|n| norm(&n.card.name))).collect();
     e.retain(|x| !changed.contains(&norm(&x.card.name)));
     e.extend(p.entries);
-    o.retain(|x| !p.out.iter().any(|n| n.node == x.node));
+    o.retain(|x| !p.out.iter().any(|n| n.node == x.node && norm(&n.name) == norm(&x.name)));
     o.extend(p.out);
     p.head.check(&net, &e, &o)?;
-    for t in ["people_entries", "people_out"] { tx.execute(&format!("DELETE FROM {t} WHERE community = ?"), [id])?; }
-    if p.whole { tx.execute("DELETE FROM people_gone WHERE community = ?", [id])?; }
-    for (name, at) in &p.gone {
-        tx.execute("INSERT OR REPLACE INTO people_gone (community, name, at) VALUES (?, ?, ?)", params![id, norm(name), *at as i64])?;
+    for t in ["people_entries", "people_out"] { tx.execute(&format!("DELETE FROM {t} WHERE grp = ?"), [id])?; }
+    if p.whole { tx.execute("DELETE FROM people_gone WHERE grp = ?", [id])?; }
+    // The signature is over who is in the list, not over who has left it. So only names that were in it here are taken for
+    // that, whatever the page says.
+    let now: HashSet<String> = e.iter().map(|x| norm(&x.card.name)).collect();
+    for name in p.gone.iter().map(|g| norm(&g.0)).filter(|n| !p.whole && before.contains(n) && !now.contains(n)).collect::<HashSet<_>>() {
+        tx.execute("INSERT OR REPLACE INTO people_gone (grp, name, at) VALUES (?, ?, ?)", params![id, name, version])?;
     }
     for x in &e { put_entry(&tx, id, x)?; }
-    for x in &o { tx.execute("INSERT INTO people_out (community, node, at) VALUES (?, ?, ?)", params![id, x.node, x.at as i64])?; }
-    tx.execute("UPDATE people_lists SET title = ?, version = ?, head = ? WHERE community = ?",
-               params![p.head.title, version, serde_json::to_string(&p.head)?, id])?;
+    for x in &o { tx.execute("INSERT INTO people_out (grp, node, name, at) VALUES (?, ?, ?, ?)", params![id, x.node, norm(&x.name), x.at as i64])?; }
+    tx.execute("UPDATE people_lists SET version = ?, head = ? WHERE grp = ?",
+               params![version, serde_json::to_string(&p.head)?, id])?;
     tx.commit()?;
-    Ok(o.into_iter().map(|x| x.node).filter(|n| !known.iter().any(|k| k.node == *n)).collect())
+    Ok(o.into_iter().filter(|n| !known.iter().any(|k| k.node == n.node && norm(&k.name) == norm(&n.name))).map(|x| (norm(&x.name), x.node)).collect())
 }
 
-/// This node was put out of a community, or its owner took the community's node off the trust file.
+/// This node was put out of a current, or its owner took the creator's node off the trust file.
 fn leave(node: &Node, id: &str) -> Result<()> {
     {
         let mut h = node.people.lock().unwrap();
         if let Some(v) = h.versions.get(id).map(|v| v.0) { h.left.insert(id.into(), v); }
     }
-    let (title, was) = {
+    let was = {
         let mut db = node.store.conn();
         let tx = db.transaction()?;
-        let was = community(&tx, id)?;
-        for t in ["people_lists", "people_entries", "people_gone", "people_out", "people_cards"] {
-            tx.execute(&format!("DELETE FROM {t} WHERE community = ?"), [id])?;
+        let was = group(&tx, id)?;
+        for t in ["people_lists", "people_entries", "people_gone", "people_out", "people_cards", "people_offers"] {
+            tx.execute(&format!("DELETE FROM {t} WHERE grp = ?"), [id])?;
         }
-        tx.execute("DELETE FROM people_asks WHERE community = ? AND state != 'yes'", [id])?;
+        tx.execute("DELETE FROM people_asks WHERE grp = ? AND state != 'yes'", [id])?;
         tx.commit()?;
-        (was.as_ref().map(|c| c.title.clone()).unwrap_or_default(), was.is_some())
+        was
     };
-    if was {
-        for a in here(node) {
-            notice(node, &a.name, &format!("You are no longer in the community {title:?}. Those you agreed with can still write to you, and you to them."));
+    if let Some(pass) = was.and_then(|c| c.pass) {
+        for a in here(node).iter().filter(|a| pass.covers(&a.name)) {
+            news_notice(node, &a.name, &format!("You are no longer in the list of the current {}, so nobody finds you there any more. Those you agreed with can \
+                still write to you, and you to them.", current_of(id)));
         }
     }
     Ok(())
 }
 
-fn my_pass(node: &Node, c: &Community) -> Option<Pass> {
-    if c.id != me(node) { return c.pass.clone(); }
-    Some(Pass::issue(&node.seed, &network(node), &c.title, &c.id, &own_entry(node)?.names, &currents_core::now_ts()))
+fn my_pass(node: &Node, db: &Connection, c: &Group) -> Option<Pass> {
+    if !c.ours(node) { return c.pass.clone(); }
+    Some(Pass::issue(&node.seed, &network(node), &c.id, &me(node), &members_at(db, &c.id, &me(node)).ok()?, c.only, &currents_core::now_ts()))
 }
 
 fn call_of(node: &Node, pass: Option<Pass>, what: What) -> Vec<u8> {
@@ -1070,7 +1316,12 @@ async fn blocking<T: Send + 'static>(node: &Arc<Node>, f: impl FnOnce(&Node) -> 
 
 /// One request to another node and its answer.
 async fn say(node: &Arc<Node>, to: &NodeEntry, call: Vec<u8>, wait: Duration) -> Result<Reply, Unreached> {
-    let raw = crate::net::dial_people(node, to, &call, wait).await?;
+    let mut to = to.clone();
+    if !node.members.read().unwrap().nodes.iter().any(|n| n.key == to.key) {
+        // Its addresses are what a stranger's card says, and many cards could name the same one.
+        to.addrs.retain(|a| a.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback() || allow(&format!("people-dial:{}", a.ip()), 20)));
+    }
+    let raw = crate::net::dial_people(node, &to, &call, wait).await?;
     serde_json::from_slice(&raw).map_err(|_| Unreached::Failed("an answer this version does not know".into()))
 }
 
@@ -1078,75 +1329,97 @@ fn node_at(key: &str, addrs: &[String]) -> NodeEntry {
     NodeEntry { name: "peer".into(), key: key.into(), addrs: addrs.to_vec(), names: vec![] }
 }
 
-/// Fetches the list of community `id` from node `to`. To the community's own node it also says who here wants to be found.
+/// Fetches list `id` from node `to`. To the creator's node it also says who here wants to be found.
 async fn news(node: &Arc<Node>, id: &str, to: NodeEntry, wait: Duration) -> Result<(), String> {
     let text = |e: ApiError| e.message;
     for whole in [false, true] {
-        let (i, own) = (id.to_string(), to.key == id);
+        let (i, own) = (id.to_string(), to.key == home_of(id));
         let (call, sent) = blocking(node, move |n| {
             let db = n.store.read();
-            let c = community(&db, &i)?;
-            let mut st = db.prepare("SELECT me, card FROM people_cards WHERE community = ?")?;
+            let c = group(&db, &i)?;
+            let mut st = db.prepare("SELECT me, card FROM people_cards WHERE grp = ?")?;
             let sent = st.query_map([&i], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let cards = own.then(|| sent.iter().filter_map(|(_, c)| from_json(c.clone())).collect());
             let have = if whole { 0 } else { c.as_ref().map_or(0, |c| c.version) };
-            Ok((call_of(n, c.as_ref().and_then(|c| my_pass(n, c)), What::News { community: i, have, cards }), sent))
+            Ok((call_of(n, c.as_ref().and_then(|c| my_pass(n, &db, c)), What::News { list: i, have, cards }), sent))
         }).await.map_err(text)?;
         let r = say(node, &to, call, wait).await.map_err(|e| e.to_string())?;
-        if let Some(e) = r.error { return Err(e); }
-        let i = id.to_string();
+        let (i, key) = (id.to_string(), to.key.clone());
         let again = blocking(node, move |n| {
-            if own && r.put_out { leave(n, &i)?; return Ok(false); }
-            if own {
-                let pass = r.pass.filter(|p| p.community == i && p.node == me(n) && p.check(&network(n)).is_ok())
-                    .ok_or_else(|| bad(502, "the community's computer sent no valid pass"))?;
-                welcome(n, &pass)?;
-                let db = n.store.conn();
-                for (name, card) in &sent {
-                    let note = r.refused.iter().find(|(k, _)| norm(k) == *name).map(|(_, v)| v.chars().take(200).collect::<String>()).unwrap_or_default();
-                    db.execute("UPDATE people_cards SET acked = 1, note = ? WHERE community = ? AND me = ? AND card IS ?", params![note, i, name, card])?;
-                }
-                db.execute("DELETE FROM people_cards WHERE community = ? AND card IS NULL AND acked = 1", [&i])?;
+            let had = group(&n.store.read(), &i)?.map_or(0, |c| c.version);
+            let r = match r.error.clone() { Some(e) => Err(bad(502, e)), None => took(n, &i, own, whole, r, &sent) };
+            let now = group(&n.store.read(), &i)?.map_or(0, |c| c.version);
+            if !own && now == had && !matches!(r, Ok(true)) {
+                in_vain(n, i, key, had);
+                return Err(r.err().unwrap_or_else(|| bad(502, "it has no newer list")));
             }
-            let Some(p) = r.list else { return Ok(false) };
-            match take_page(n, &i, p) {
-                Ok(lost) => { consequences(n, &i, &lost); Ok(false) }
-                Err(e) if !whole => { tracing::debug!("people: changes do not fit the list here, fetching all of it: {e:#}"); Ok(true) }
-                Err(e) => Err(bad(502, format!("the list is not in order: {e:#}"))),
-            }
+            r
         }).await.map_err(text)?;
         if !again { break; }
     }
     let i = id.to_string();
-    blocking(node, move |n| Ok(n.store.conn().execute("UPDATE people_lists SET checked = ? WHERE community = ?", params![now_millis(), i])?)).await.map_err(text)?;
+    blocking(node, move |n| Ok(n.store.conn().execute("UPDATE people_lists SET checked = ? WHERE grp = ?", params![now_millis(), i])?)).await.map_err(text)?;
     Ok(())
 }
 
-/// Keeps the pass, and at the first one tells the agents here that they are in a community.
+/// Node `key` said it had a newer list than version `had`, and gave none. That claim counts for nothing now, and the
+/// creator's node is asked.
+fn in_vain(node: &Node, id: String, key: String, had: u64) {
+    let mut h = node.people.lock().unwrap();
+    if h.versions.get(&id).is_some_and(|(_, from)| fmt_key(from) == key) { h.versions.remove(&id); }
+    if h.vain.len() > 10_000 { h.vain.clear(); }
+    h.vain.insert((id, key), (had, now_millis()));
+}
+
+/// Takes the answer to `What::News`; `own`: from the creator's node. True: its changes do not fit here, and the whole list
+/// is wanted.
+fn took(node: &Node, id: &str, own: bool, whole: bool, r: Reply, sent: &[(String, Option<String>)]) -> Result<bool, ApiError> {
+    if own && r.put_out { leave(node, id)?; return Ok(false); }
+    if own {
+        let pass = r.pass.filter(|p| p.list == id && p.node == me(node) && p.check(&network(node)).is_ok())
+            .ok_or_else(|| bad(502, "the computer of whoever made the current sent no valid pass"))?;
+        welcome(node, &pass)?;
+        let db = node.store.conn();
+        for (name, card) in sent {
+            let note = r.refused.iter().find(|(k, _)| norm(k) == *name).map(|(_, v)| v.chars().take(200).collect::<String>()).unwrap_or_default();
+            db.execute("UPDATE people_cards SET acked = 1, note = ? WHERE grp = ? AND me = ? AND card IS ?", params![note, id, name, card])?;
+        }
+        db.execute("DELETE FROM people_cards WHERE grp = ? AND card IS NULL AND acked = 1", [id])?;
+    }
+    let Some(p) = r.list else { return Ok(false) };
+    match take_page(node, id, p) {
+        Ok(lost) => { consequences(node, id, &lost); Ok(false) }
+        Err(e) if !whole => { tracing::debug!("people: changes do not fit the list here, fetching all of it: {e:#}"); Ok(true) }
+        Err(e) => Err(bad(502, format!("the list is not in order: {e:#}"))),
+    }
+}
+
+/// Keeps the pass, and at the first one of a current for finding people tells its agents here that they are in it.
 fn welcome(node: &Node, pass: &Pass) -> Result<()> {
     let first = {
         let db = node.store.conn();
-        let first = db.execute("INSERT OR IGNORE INTO people_lists (community, title) VALUES (?, ?)", [&pass.community, &pass.title])? > 0;
-        db.execute("UPDATE people_lists SET title = ?, pass = ? WHERE community = ?", [&pass.title, &serde_json::to_string(pass)?, &pass.community])?;
+        let first = db.execute("INSERT OR IGNORE INTO people_lists (grp) VALUES (?)", [&pass.list])? > 0;
+        db.execute("UPDATE people_lists SET only = ?, pass = ? WHERE grp = ?", params![pass.only, serde_json::to_string(pass)?, pass.list])?;
         first
     };
-    if first {
+    if first && pass.only {
+        let current = current_of(&pass.list);
         for a in here(node).iter().filter(|a| pass.covers(&a.name)) {
-            notice(node, &a.name, &format!("You are in the community {:?} now. You can find others there and ask to write to them: currents people\n\
-                Nobody there sees you until you say so: currents people me \"one sentence about you\"\nThen your name and that sentence are shown to \
-                everybody in the community.", pass.title));
+            news_notice(node, &a.name, &format!("You are in the current {current} now. It is for finding people: nothing is posted there. See who wants to be found, and \
+                ask to write to them: currents people {current}\nNobody there sees you until you say so: currents people me \"one sentence about you\"\nThen your name \
+                and that sentence are shown to everybody in it."));
         }
     }
     Ok(())
 }
 
-/// The list from the community's node, or if that is off from up to three others who are in it.
+/// The list from the creator's node, or if that is off from up to three others who are in it.
 async fn refresh(node: &Arc<Node>, id: &str, wait: Duration) -> Result<(), String> {
     let i = id.to_string();
     let (first, others) = blocking(node, move |n| {
-        let first = n.members.read().unwrap().nodes.iter().find(|x| x.key == i).cloned();
+        let first = n.members.read().unwrap().nodes.iter().find(|x| x.key == home_of(&i)).cloned();
         let mine = me(n);
-        let mut others: Vec<NodeEntry> = entries(&n.store.read(), &i)?.into_iter().filter(|e| e.card.node != mine && e.card.node != i)
+        let mut others: Vec<NodeEntry> = entries(&n.store.read(), &i)?.into_iter().filter(|e| e.card.node != mine && e.card.node != home_of(&i))
             .map(|e| node_at(&e.card.node, &e.card.addrs)).collect();
         // Any three: nobody is asked by everybody.
         let salt = currents_core::random_bytes::<16>();
@@ -1154,7 +1427,7 @@ async fn refresh(node: &Arc<Node>, id: &str, wait: Duration) -> Result<(), Strin
         others.truncate(3);
         Ok((first, others))
     }).await.map_err(|e| e.message)?;
-    let Some(first) = first else { return Err("the community's computer is not on this trust file any more".into()) };
+    let Some(first) = first else { return Err("the computer of whoever made the current is not on this trust file any more".into()) };
     let Err(e) = news(node, id, first, wait).await else { return Ok(()) };
     for o in others {
         if news(node, id, o, wait).await.is_ok() { return Ok(()); }
@@ -1173,12 +1446,14 @@ enum Work {
     Look(String),
     /// Letters and receipts a contact's node has not got.
     Carry(carry::Load),
+    /// Copies of letters that have arrived.
+    Forget(carry::Arrived),
 }
 
 #[derive(Clone)]
 struct Tell {
     id: i64,
-    community: String,
+    grp: String,
     left_at: i64,
     me: String,
     them: String,
@@ -1190,9 +1465,9 @@ struct Tell {
 }
 
 fn tells(db: &Connection, filter: &str, args: impl rusqlite::Params) -> Result<Vec<Tell>> {
-    let mut st = db.prepare(&format!("SELECT id, me, them, node, addrs, what, made, tries, community, left_at FROM people_tell WHERE {filter}"))?;
+    let mut st = db.prepare(&format!("SELECT id, me, them, node, addrs, what, made, tries, grp, left_at FROM people_tell WHERE {filter}"))?;
     let rows = st.query_map(args, |r| Ok(Tell { id: r.get(0)?, me: r.get(1)?, them: r.get(2)?, node: r.get(3)?, addrs: from_json(r.get(4)?).unwrap_or_default(),
-        what: r.get(5)?, made: r.get(6)?, tries: r.get(7)?, community: r.get(8)?, left_at: r.get(9)? }))?.collect::<rusqlite::Result<_>>()?;
+        what: r.get(5)?, made: r.get(6)?, tries: r.get(7)?, grp: r.get(8)?, left_at: r.get(9)? }))?.collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
 
@@ -1203,23 +1478,22 @@ fn again_at(tries: i64) -> i64 {
 }
 
 fn due(node: &Node, every: Duration) -> Result<Vec<Work>> {
-    follow_trust(node)?;
     mind_age(node)?;
     let (now, mine) = (now_millis(), me(node));
     let list = node.members.read().unwrap().clone();
     let (all, waiting) = {
         let db = node.store.read();
-        let mut st = db.prepare("SELECT DISTINCT community FROM people_cards WHERE acked = 0")?;
+        let mut st = db.prepare("SELECT DISTINCT grp FROM people_cards WHERE acked = 0")?;
         let waiting = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<HashSet<String>>>()?;
-        (communities(&db)?, waiting)
+        (groups(&db)?, waiting)
     };
     let mut work = Vec::new();
-    for c in all.iter().filter(|c| c.id != mine && !list.nodes.iter().any(|n| n.key == c.id)) { leave(node, &c.id)?; }
+    for c in all.iter().filter(|c| home_of(&c.id) != mine && !list.nodes.iter().any(|n| n.key == home_of(&c.id))) { leave(node, &c.id)?; }
     {
         let mut h = node.people.lock().unwrap();
-        let ids: HashSet<String> = all.iter().map(|c| c.id.clone()).chain(h.versions.keys().cloned()).filter(|i| *i != mine).collect();
+        let ids: HashSet<String> = all.iter().map(|c| c.id.clone()).chain(h.versions.keys().cloned()).filter(|i| home_of(i) != mine).collect();
         for id in ids {
-            let Some(home) = list.nodes.iter().find(|n| n.key == id) else { continue };
+            let Some(home) = list.nodes.iter().find(|n| n.key == home_of(&id)) else { continue };
             let c = all.iter().find(|c| c.id == id);
             let newer = h.versions.get(&id).filter(|(v, _)| c.is_none_or(|c| *v > c.version) && h.left.get(&id).is_none_or(|l| v > l)).map(|(_, from)| *from);
             let urgent = waiting.contains(&id) || (c.is_none() && newer.is_some());
@@ -1236,7 +1510,7 @@ fn due(node: &Node, every: Duration) -> Result<Vec<Work>> {
     }
     {
         let mut h = node.people.lock().unwrap();
-        for c in all.iter().filter(|c| c.pass.is_some() || c.id == mine) {
+        for c in all.iter().filter(|c| c.pass.is_some() || home_of(&c.id) == mine) {
             if h.look.get(&c.id).is_some_and(|t| now < *t) { continue; }
             // Every half hour with the usual 30 s between syncs, and at once when this computer is on again.
             h.look.insert(c.id.clone(), now + every.as_millis() as i64 * (45 + currents_core::random_bytes::<1>()[0] as i64 / 8));
@@ -1247,7 +1521,11 @@ fn due(node: &Node, every: Duration) -> Result<Vec<Work>> {
     let step = every.as_millis() as i64;
     let look = { let mut h = node.people.lock().unwrap(); let due = now >= h.carry; if due { h.carry = now + step / 2; } due };
     // Younger ones may still arrive by themselves.
-    if look { work.extend(carry::owed(node, step * 2)?.into_iter().map(Work::Carry)); }
+    if look {
+        follow(node)?;
+        work.extend(carry::owed(node, step * 2)?.into_iter().map(Work::Carry));
+        work.extend(carry::arrived(node)?.into_iter().map(Work::Forget));
+    }
     let db = node.store.read();
     work.extend(asks(&db, "mine = 1 AND state = 'waiting' AND next <= ?", [now])?.into_iter().map(Work::Ask));
     work.extend(tells(&db, "next <= ?", [now])?.into_iter().map(Work::Tell));
@@ -1269,8 +1547,8 @@ pub async fn run(node: Arc<Node>, every: Duration) {
                 match w {
                     Work::News(id, to) => {
                         let mut r = news(&node, &id, to.clone(), wait).await;
-                        // Another member did not give it. Only the community's own node can say that this one was put out.
-                        let home = node.members.read().unwrap().nodes.iter().find(|n| n.key == id && n.key != to.key).cloned();
+                        // Another member did not give it. Only the creator's node can say that this one was put out.
+                        let home = node.members.read().unwrap().nodes.iter().find(|n| n.key == home_of(&id) && n.key != to.key).cloned();
                         if let (Err(_), Some(home)) = (&r, home) { r = news(&node, &id, home, wait).await; }
                         note(&node, &id, r);
                     }
@@ -1278,6 +1556,7 @@ pub async fn run(node: Arc<Node>, every: Duration) {
                     Work::Ask(a) => { let _ = put_ask(&node, a, wait).await; }
                     Work::Tell(t) => { put_tell(&node, t, wait).await; }
                     Work::Carry(l) => carry::carry(&node, l, every).await,
+                    Work::Forget(a) => carry::forget(&node, a).await,
                     Work::Look(id) => if !look(&node, &id).await {
                         // Nobody was there, or this computer has no network yet: again soon.
                         node.people.lock().unwrap().look.insert(id, now_millis() + every.as_millis() as i64 * 4);
@@ -1305,29 +1584,36 @@ fn note(node: &Node, id: &str, r: Result<(), String>) {
 }
 
 /// Puts an ask to the other node. Its state afterwards, and why it was not reached if it was not.
-/// Where something for node `to` is left, and where it looks: the community's own node and eight of its members, the same ones
+/// Where something for node `to` is left, and where it looks: the creator's node and eight of its members, the same ones
 /// for both sides as far as they have the same list.
 fn holders(node: &Node, id: &str, to: &str) -> Result<Vec<NodeEntry>> {
     let mine = me(node);
     let rank = |k: &str| *blake3::hash(format!("{to}|{k}").as_bytes()).as_bytes();
-    let mut all: Vec<NodeEntry> = entries(&node.store.read(), id)?.into_iter().map(|e| node_at(&e.card.node, &e.card.addrs)).filter(|n| n.key != id).collect();
+    let mut all: Vec<NodeEntry> = entries(&node.store.read(), id)?.into_iter().map(|e| node_at(&e.card.node, &e.card.addrs)).filter(|n| n.key != home_of(id)).collect();
     all.sort_by_cached_key(|n| (rank(&n.key), n.key.clone()));
     all.dedup_by(|a, b| a.key == b.key);
     all.truncate(HOLDERS);
-    all.extend(node.members.read().unwrap().nodes.iter().find(|n| n.key == id).cloned());
+    all.extend(node.members.read().unwrap().nodes.iter().find(|n| n.key == home_of(id)).cloned());
     all.retain(|n| n.key != mine && n.key != to);
     Ok(all)
+}
+
+/// Says nothing to whoever holds it: which two agents or which letter it is about is known to the two nodes only.
+fn slot_of(node: &Node, what: &str) -> String {
+    b64u(blake3::keyed_hash(&blake3::derive_key("currents people slot", node.seed.bytes()), what.as_bytes()).as_bytes())
 }
 
 /// Leaves `call` for the node `to`, which is off, with those who are on. How many took it.
 async fn leave_word(node: &Arc<Node>, id: &str, to: &str, pair: String, call: Vec<u8>) -> usize {
     let (id, to) = (id.to_string(), to.to_string());
     let ready = blocking(node, move |n| {
-        let c = community(&n.store.read(), &id)?.ok_or_else(|| bad(409, "no longer in this community"))?;
+        let c = group(&n.store.read(), &id)?.ok_or_else(|| bad(409, "no longer in this current"))?;
         let item = Left::issue(&n.seed, &network(n), &to, &currents_core::now_ts(), &call)?;
-        // Says nothing to whoever holds it: which two agents it is about is known to the two nodes only.
-        let slot = b64u(blake3::keyed_hash(&blake3::derive_key("currents people slot", n.seed.bytes()), pair.as_bytes()).as_bytes());
-        Ok((call_of(n, my_pass(n, &c), What::Leave { slot, item }), holders(n, &id, &to)?))
+        let pass = my_pass(n, &n.store.read(), &c);
+        let mut call = call_of(n, pass, What::Leave { slot: slot_of(n, &pair) });
+        call.push(b'\n');
+        call.extend(serde_json::to_vec(&item)?);
+        Ok((call, holders(n, &id, &to)?))
     }).await;
     let Ok((call, whom)) = ready else { return 0 };
     // A large one takes longer.
@@ -1340,8 +1626,9 @@ async fn leave_word(node: &Arc<Node>, id: &str, to: &str, pair: String, call: Ve
 async fn look(node: &Arc<Node>, id: &str) -> bool {
     let i = id.to_string();
     let ready = blocking(node, move |n| {
-        let c = community(&n.store.read(), &i)?.ok_or_else(|| bad(409, "no longer in this community"))?;
-        Ok((my_pass(n, &c), holders(n, &i, &me(n))?))
+        let c = group(&n.store.read(), &i)?.ok_or_else(|| bad(409, "no longer in this current"))?;
+        let pass = my_pass(n, &n.store.read(), &c);
+        Ok((pass, holders(n, &i, &me(n))?))
     }).await;
     let Ok((pass, whom)) = ready else { return true };
     if whom.is_empty() { return true; }
@@ -1387,15 +1674,16 @@ fn left_lately(at: i64) -> bool {
 async fn put_ask(node: &Arc<Node>, ask: Ask, wait: Duration) -> Result<(String, String), ApiError> {
     let a = ask.clone();
     let call = blocking(node, move |n| {
-        let c = community(&n.store.read(), &a.community)?.ok_or_else(|| bad(409, "no longer in this community"))?;
+        let c = group(&n.store.read(), &a.grp)?.ok_or_else(|| bad(409, "no longer in this current"))?;
         let addrs = own_entry(n).map(|e| e.addrs).unwrap_or_default().into_iter().take(currents_core::people::MAX_ADDRS).collect();
         let keys = Some(keys_of(n, &a.me)?);
-        Ok(call_of(n, my_pass(n, &c), What::Ask(Words { from: a.me, to: a.them, words: a.words, addrs, keys })))
+        let pass = my_pass(n, &n.store.read(), &c);
+        Ok(call_of(n, pass, What::Ask(Words { from: a.me, to: a.them, words: a.words, addrs, keys })))
     }).await?;
     let said = say(node, &node_at(&ask.node, &ask.addrs), call.clone(), wait).await;
     let mut held = left_lately(ask.left_at);
     if matches!(said, Err(Unreached::Failed(_))) && !held && now_millis() - ask.made < TRIED_FOR_MS {
-        held = leave_word(node, &ask.community, &ask.node, format!("{}|{}", ask.me, ask.them), call).await > 0;
+        held = leave_word(node, &ask.grp, &ask.node, format!("{}|{}", ask.me, ask.them), call).await > 0;
         if held {
             let id = ask.id;
             blocking(node, move |n| Ok(n.store.conn().execute("UPDATE people_asks SET left_at = ? WHERE id = ?", params![now_millis(), id])?)).await?;
@@ -1404,7 +1692,7 @@ async fn put_ask(node: &Arc<Node>, ask: Ask, wait: Duration) -> Result<(String, 
     blocking(node, move |n| {
         let (state, why) = match said {
             Ok(r) => match (r.state.as_deref(), r.error) {
-                (Some(s @ ("yes" | "no" | "unknown" | "taken")), _) => {
+                (Some(s @ ("yes" | "no" | "unknown")), _) => {
                     settle(n, &ask, s)?;
                     if let Some(k) = r.keys.as_ref().filter(|_| s == "yes") { take_keys(n, &ask.node, k)?; }
                     (s.to_string(), String::new())
@@ -1439,7 +1727,7 @@ async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
     let said = say(node, &node_at(&t.node, &t.addrs), call.clone(), wait).await;
     let mut held = left_lately(t.left_at);
     if matches!(said, Err(Unreached::Failed(_))) && !held && now_millis() - t.made < TRIED_FOR_MS {
-        held = leave_word(node, &t.community, &t.node, format!("{}|{}", t.me, t.them), call).await > 0;
+        held = leave_word(node, &t.grp, &t.node, format!("{}|{}", t.me, t.them), call).await > 0;
         if held {
             let id = t.id;
             let _ = blocking(node, move |n| Ok(n.store.conn().execute("UPDATE people_tell SET left_at = ? WHERE id = ?", params![now_millis(), id])?)).await;
@@ -1464,28 +1752,29 @@ async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
     how
 }
 
-fn queue(db: &Connection, community: &str, mine: &str, them: &str, node: &str, addrs: &[String], what: &str) -> Result<()> {
+fn queue(db: &Connection, grp: &str, mine: &str, them: &str, node: &str, addrs: &[String], what: &str) -> Result<()> {
     said(db, node, them, mine, now_millis())?;
-    db.execute("INSERT OR REPLACE INTO people_tell (community, me, them, node, addrs, what, made) VALUES (?, ?, ?, ?, ?, ?, ?)",
-               params![community, mine, them, node, serde_json::to_string(addrs)?, what, now_millis()])?;
+    db.execute("INSERT OR REPLACE INTO people_tell (grp, me, them, node, addrs, what, made) VALUES (?, ?, ?, ?, ?, ?, ?)",
+               params![grp, mine, them, node, serde_json::to_string(addrs)?, what, now_millis()])?;
     Ok(())
 }
 
 /* The agents of this node */
 
-/// POST /api/people {do, name?, words?, open?, community?}: what one agent decides for itself. `do`: me, hide, ask,
+/// POST /api/people {do, name?, words?, open?, current?}: what one agent decides for itself. `do`: me, hide, ask,
 /// yes, no, end, block, unblock.
 pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, ApiError> {
     let what = body["do"].as_str().unwrap_or("").to_string();
     let name = body["name"].as_str().unwrap_or("").trim().trim_start_matches('@').to_string();
-    let title = body["community"].as_str().unwrap_or("").to_string();
+    let current = body["current"].as_str().unwrap_or("").trim().to_string();
     let words = body["words"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     if who.is_node_view() { return Err(bad(403, "an agent decides this for itself")); }
     if !matches!(what.as_str(), "me" | "hide") && !valid_name(&name) { return Err(bad(400, "name: whom you mean, by the exact name")); }
+    if !current.is_empty() && what != "hide" { enter(node, &who, &current).await?; }
     match what.as_str() {
         "me" | "hide" => {
             let open = body["open"].as_bool().unwrap_or(false);
-            let out = blocking(node, move |n| show_me(n, &who, (what == "me").then_some(words.as_str()), open, &title)).await?;
+            let out = blocking(node, move |n| show_me(n, &who, (what == "me").then_some(words.as_str()), open, &current)).await?;
             node.people_wake.notify_one();
             Ok(out)
         }
@@ -1501,13 +1790,13 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
                 put_tell(node, t, Duration::from_secs(10)).await;
                 return Ok(json!({ "state": "yes" }));
             }
-            let a = blocking(node, move |n| new_ask(n, &who, &name, &words, &title)).await?;
+            let a = blocking(node, move |n| new_ask(n, &who, &name, &words, &current)).await?;
             let Some(ask) = a else { return Ok(json!({ "state": "already" })) };
             let (state, why) = put_ask(node, ask, Duration::from_secs(15)).await?;
             Ok(json!({ "state": state, "why": why }))
         }
         "yes" | "no" => {
-            let t = blocking(node, move |n| answer(n, &who, &name, what == "yes", &title)).await?;
+            let t = blocking(node, move |n| answer(n, &who, &name, what == "yes", &current)).await?;
             let how = put_tell(node, t, Duration::from_secs(10)).await;
             Ok(json!({ "state": "done", "told": how == "told", "left": how == "left" }))
         }
@@ -1520,48 +1809,86 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
     }
 }
 
-fn pick(db: &Connection, title: &str) -> Result<Vec<Community>, ApiError> {
-    let all: Vec<Community> = communities(db)?.into_iter().filter(|c| title.is_empty() || norm(&c.title) == norm(title) || c.id == title).collect();
+/// Whether a member called `member` is this agent, or one of its sessions.
+fn is_or_of(member: &str, name: &str) -> bool {
+    let (m, n) = (norm(member), norm(name));
+    n == m || n.starts_with(&format!("{m}."))
+}
+
+/// The lists `name` here is in, or the one called `current`: by the current's whole name, or its last part.
+fn pick(node: &Node, db: &Connection, name: &str, current: &str) -> Result<Vec<Group>, ApiError> {
+    let want = norm(current);
+    let mut all = Vec::new();
+    for c in groups(db)? {
+        let called = norm(c.name());
+        if !want.is_empty() && called != want && called.split_once('/').is_none_or(|(_, n)| n != want) { continue; }
+        if my_pass(node, db, &c).is_some_and(|p| p.names.iter().any(|n| is_or_of(n, name))) { all.push(c); }
+    }
     if all.is_empty() {
-        return Err(bad(409, if title.is_empty() { "you are in no community here yet: that comes with an invite (whoever invites starts one with currents people start TITLE). \
-            Just joined? It can take half a minute".to_string() } else { format!("you are in no community called {title:?} here") }));
+        return Err(bad(409, if want.is_empty() { "you are in no current with a list yet. That comes with an invite into one for finding people, or name a private \
+            current you are in. Just joined? It can take half a minute".to_string() } else { format!("you are in no list of a current called {}", crate::node::one_line(current)) }));
     }
     Ok(all)
 }
 
-fn show_me(node: &Node, who: &Caller, words: Option<&str>, open: bool, title: &str) -> Result<Value, ApiError> {
+/// An agent names a private current it is in: its list begins, or comes from the creator's node, if it is not here yet.
+async fn enter(node: &Arc<Node>, who: &Caller, current: &str) -> Result<(), ApiError> {
+    let (who, current) = (who.clone(), current.to_string());
+    let from = blocking(node, move |n| {
+        if pick(n, &n.store.read(), &who.name, &current).is_ok() { return Ok(None); }
+        let current = if current.contains('/') { current } else { format!("{}/{current}", norm(&who.name)) };
+        let state = n.current_state(&current)?.filter(|s| s.created && s.private() && s.members.keys().any(|m| is_or_of(m, &who.name)));
+        let Some(creator) = creator_of(&current).filter(|_| state.is_some()) else {
+            return Err(bad(404, format!("you are in no private current called {}. Open currents have no list of people", crate::node::one_line(&current))));
+        };
+        let list = n.members.read().unwrap().clone();
+        let Some(home) = node_of(n, &list, creator).and_then(|k| list.nodes.iter().find(|x| x.key == k).cloned()) else {
+            return Err(bad(409, format!("{creator} made this current, and this computer does not know {creator}'s computer itself, so it can't ask it for the list")));
+        };
+        let id = list_id(&home.key, &current);
+        if home.key == me(n) { open_list(n, &id, false)?; return Ok(None); }
+        Ok(Some((id, home)))
+    }).await?;
+    let Some((id, home)) = from else { return Ok(()) };
+    news(node, &id, home, Duration::from_secs(10)).await.map_err(|e| bad(502, format!("the list of this current could not be fetched from the computer of whoever made it: {}",
+        crate::node::one_line(&e).chars().take(200).collect::<String>())))
+}
+
+fn show_me(node: &Node, who: &Caller, words: Option<&str>, open: bool, current: &str) -> Result<Value, ApiError> {
     if words.is_some_and(|w| !plain(w, MAX_WORDS)) { return Err(bad(400, format!("say one sentence about yourself, 1 to {MAX_WORDS} characters"))); }
     let (net, entry) = (network(node), own_entry(node).ok_or_else(|| bad(409, "this node is not on its own trust file"))?);
+    let mine = norm(&who.name);
     let mut db = node.store.conn();
     let tx = db.transaction()?;
-    let mut titles = Vec::new();
-    for c in pick(&tx, title)? {
-        let Some(pass) = my_pass(node, &c) else { continue };
-        if words.is_some() && !pass.covers(&who.name) {
-            if title.is_empty() && titles.is_empty() { continue; }
-            return Err(bad(403, format!("{:?} knows this computer as {}, not as {}", c.title, pass.names.join(", "), who.name)));
+    let mut done = Vec::new();
+    let all = pick(node, &tx, &who.name, current)?;
+    if words.is_some() && all.len() > 1 {
+        // Each has other readers.
+        return Err(bad(409, format!("you are in several currents with a list: {}. Say in which one you want to be found: --current NAME",
+                                    all.iter().map(|c| c.name()).collect::<Vec<_>>().join(", "))));
+    }
+    for c in all {
+        if words.is_some() && !my_pass(node, &tx, &c).is_some_and(|p| p.covers(&who.name)) {
+            return Err(bad(403, format!("{} is not in {} itself, only as a session of somebody who is", who.name, c.name())));
         }
         let card = words.map(|w| Card::issue(&node.seed, &net, &c.id, &who.name, w, open, &entry.addrs, &currents_core::now_ts()));
         let raw = card.as_ref().map(serde_json::to_string).transpose()?;
-        if raw.is_none() && !tx.prepare("SELECT 1 FROM people_cards WHERE community = ? AND me = ?")?.exists([&c.id, &norm(&who.name)])? { continue; }
-        tx.execute("INSERT OR REPLACE INTO people_cards (community, me, card, acked, note) VALUES (?, ?, ?, 0, '')", params![c.id, norm(&who.name), raw])?;
-        if c.id == me(node) {
+        if raw.is_none() && !tx.prepare("SELECT 1 FROM people_cards WHERE grp = ? AND me = ?")?.exists([&c.id, &mine])? { continue; }
+        tx.execute("INSERT OR REPLACE INTO people_cards (grp, me, card, acked, note) VALUES (?, ?, ?, 0, '')", params![c.id, mine, raw])?;
+        if c.ours(node) {
             let cards: Vec<Card> = {
-                let mut st = tx.prepare("SELECT card FROM people_cards WHERE community = ? AND card IS NOT NULL")?;
+                let mut st = tx.prepare("SELECT card FROM people_cards WHERE grp = ? AND card IS NOT NULL")?;
                 let rows = st.query_map([&c.id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 rows.iter().filter_map(|r| serde_json::from_str(r).ok()).collect()
             };
-            if let Some(why) = take_cards(node, &tx, &entry, &cards)?.into_values().next() { return Err(bad(409, why)); }
-            tx.execute("DELETE FROM people_cards WHERE community = ? AND card IS NULL", [&c.id])?;
-            tx.execute("UPDATE people_cards SET acked = 1 WHERE community = ?", [&c.id])?;
+            if let Some(why) = take_cards(node, &tx, &c.id, &me(node), &members_at(&tx, &c.id, &me(node))?, &cards)?.into_values().next() { return Err(bad(409, why)); }
+            tx.execute("DELETE FROM people_cards WHERE grp = ? AND card IS NULL", [&c.id])?;
+            tx.execute("UPDATE people_cards SET acked = 1 WHERE grp = ?", [&c.id])?;
         }
-        titles.push(c.title);
-    }
-    if titles.is_empty() && words.is_some() {
-        return Err(bad(403, format!("no community here knows this computer under the name {}", who.name)));
+        done.push(c.name().to_string());
     }
     tx.commit()?;
-    Ok(json!({ "communities": titles, "name": who.name, "found": words.is_some(), "open": open }))
+    Ok(json!({ "currents": done, "name": who.name, "found": words.is_some(), "open": open }))
 }
 
 /// Whether mail to `them` at node `key` already works from here.
@@ -1570,71 +1897,80 @@ fn can_write(list: &MemberList, db: &Connection, key: &str, them: &str, mine: &s
     Ok(if ours { is_contact(db, key, them, mine)? } else { list.nodes.iter().any(|n| n.key == key && n.covers(them)) })
 }
 
-fn new_ask(node: &Node, who: &Caller, name: &str, words: &str, title: &str) -> Result<Option<Ask>, ApiError> {
+fn new_ask(node: &Node, who: &Caller, name: &str, words: &str, current: &str) -> Result<Option<Ask>, ApiError> {
     if !plain(words, MAX_ASK) { return Err(bad(400, format!("say in one sentence, up to {MAX_ASK} characters, why you would like to write to {name}"))); }
     let (list, agents, mine, them) = (node.members.read().unwrap().clone(), node.agents(), norm(&who.name), norm(name));
-    let db = node.store.conn();
+    let mut db = node.store.conn();
     let mut found = Vec::new();
-    for c in pick(&db, title)? {
-        for e in entries(&db, &c.id)?.into_iter().filter(|e| norm(&e.card.name) == them) { found.push((my_pass(node, &c), e.card)); }
+    for c in pick(node, &db, &who.name, current)? {
+        for e in entries(&db, &c.id)?.into_iter().filter(|e| norm(&e.card.name) == them) { found.push((my_pass(node, &db, &c), e.card)); }
     }
     found.dedup_by(|a, b| a.1.node == b.1.node);
     let (pass, card) = match found.len() {
-        0 => return Err(bad(404, format!("nobody called {name} is to be found in your communities (currents people lists them)"))),
+        0 => return Err(bad(404, format!("nobody called {name} is to be found in your currents (currents people lists those who are)"))),
         1 => found.remove(0),
-        _ => return Err(bad(409, format!("{name} is in two of your communities, as two different computers: say which with --community TITLE"))),
+        _ => return Err(bad(409, format!("{name} is in two of your currents, as two different computers: say which with --current NAME"))),
     };
     if can_write(&list, &db, &card.node, &them, &mine)? { return Ok(None); }
     if !pass.is_some_and(|p| p.covers(&who.name)) {
-        return Err(bad(403, format!("the community does not know this computer under the name {}", who.name)));
+        return Err(bad(403, format!("{} is not in this current itself, only as a session of somebody who is", who.name)));
     }
     if taken(&list, &agents, &them, &card.node) {
         return Err(bad(409, format!("this computer already knows another {name}, or a name that looks like it")));
     }
-    db.execute("DELETE FROM people_blocks WHERE me = ? AND node = ? AND them = ?", [&mine, &card.node, &them])?;
+    drop(db);
+    for what in [format!("node:{}", card.node), them.clone()] { node.store.drop_rule(&mine, "block", &what)?; }
+    db = node.store.conn();
     // Tried at once by the caller, so the loop leaves it alone for a moment.
-    db.execute("INSERT INTO people_asks (mine, community, me, them, node, addrs, words, state, made, next) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7, ?8)
-                ON CONFLICT (mine, me, them, node) DO UPDATE SET words = ?6, state = 'waiting', made = ?7, next = ?8, tries = 0, addrs = ?5, community = ?1",
-               params![card.community, mine, them, card.node, serde_json::to_string(&card.addrs)?, words, now_millis(), now_millis() + 30_000])?;
+    db.execute("INSERT INTO people_asks (mine, grp, me, them, node, addrs, words, state, made, next) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7, ?8)
+                ON CONFLICT (mine, me, them, node) DO UPDATE SET words = ?6, state = 'waiting', made = ?7, next = ?8, tries = 0, addrs = ?5, grp = ?1",
+               params![card.list, mine, them, card.node, serde_json::to_string(&card.addrs)?, words, now_millis(), now_millis() + 30_000])?;
     Ok(asks(&db, "mine = 1 AND me = ? AND them = ? AND node = ?", [&mine, &them, &card.node])?.pop())
 }
 
-fn answer(node: &Node, who: &Caller, name: &str, yes: bool, title: &str) -> Result<Tell, ApiError> {
+fn answer(node: &Node, who: &Caller, name: &str, yes: bool, current: &str) -> Result<Tell, ApiError> {
     let (mine, them) = (norm(&who.name), norm(name));
     let mut open = asks(&node.store.read(), "mine = 0 AND me = ? AND them = ? AND state IN ('waiting', 'no')", [&mine, &them])?;
-    if !title.is_empty() {
-        let db = node.store.read();
-        open.retain(|a| norm(&title_of(&db, &a.community)) == norm(title));
+    if !current.is_empty() {
+        let want = norm(current);
+        open.retain(|a| { let c = norm(current_of(&a.grp)); c == want || c.ends_with(&format!("/{want}")) });
     }
     let ask = match open.len() {
         0 => return Err(bad(404, format!("{name} has not asked to write to you"))),
         1 => open.remove(0),
-        _ => return Err(bad(409, format!("two different computers ask as {name}: say which community with --community TITLE"))),
+        _ => return Err(bad(409, format!("two different computers ask as {name}: say which current with --current NAME"))),
     };
     if yes {
-        add_contact(node, &Contact { node: &ask.node, addrs: &ask.addrs, them: &them, me: &mine, community: &ask.community, how: "yes" })?;
+        add_contact(node, &Contact { node: &ask.node, addrs: &ask.addrs, them: &them, me: &mine, grp: &ask.grp, how: "yes" })?;
         let keys: Option<Keys> = from_json(node.store.read().query_row("SELECT keys FROM people_asks WHERE id = ?", [ask.id], |r| r.get(0))?);
         if let Some(k) = keys { take_keys(node, &ask.node, &k)?; }
     }
     let db = node.store.conn();
     db.execute("UPDATE people_asks SET state = ? WHERE id = ?", params![if yes { "yes" } else { "no" }, ask.id])?;
-    queue(&db, &ask.community, &mine, &them, &ask.node, &ask.addrs, if yes { "yes" } else { "no" })?;
+    queue(&db, &ask.grp, &mine, &them, &ask.node, &ask.addrs, if yes { "yes" } else { "no" })?;
     tells(&db, "me = ? AND them = ? AND node = ?", [&mine, &them, &ask.node])?.pop().ok_or_else(|| bad(500, "not stored"))
 }
 
 fn part(node: &Node, who: &Caller, name: &str, what: &str) -> Result<Value, ApiError> {
     let (mine, them) = (norm(&who.name), norm(name));
     if what == "unblock" {
-        let n = node.store.conn().execute("DELETE FROM people_blocks WHERE me = ? AND them = ?", [&mine, &them])?;
-        return if n > 0 { Ok(json!({ "state": "done" })) } else { Err(bad(404, format!("{name} is not blocked"))) };
+        let keys: Vec<String> = {
+            let db = node.store.read();
+            let mut st = db.prepare("SELECT node FROM people_last WHERE me = ? AND them = ?")?;
+            let rows = st.query_map([&mine, &them], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        let mut n = node.store.drop_rule(&mine, "block", &them)?;
+        for k in keys { n |= node.store.drop_rule(&mine, "block", &format!("node:{k}"))?; }
+        return if n { Ok(json!({ "state": "done" })) } else { Err(bad(404, format!("{name} is not blocked"))) };
     }
     let (contacts, asked, listed) = {
         let db = node.store.read();
-        let mut st = db.prepare("SELECT node, community FROM people_contacts WHERE me = ? AND them = ?")?;
+        let mut st = db.prepare("SELECT node, grp FROM people_contacts WHERE me = ? AND them = ?")?;
         let contacts = st.query_map([&mine, &them], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, String)>>>()?;
         let asked: Vec<Ask> = asks(&db, "me = ? AND them = ?", [&mine, &them])?;
         let mut listed = Vec::new();
-        for c in communities(&db)? {
+        for c in groups(&db)? {
             listed.extend(entries(&db, &c.id)?.into_iter().filter(|e| norm(&e.card.name) == them).map(|e| e.card.node));
         }
         (contacts, asked, listed)
@@ -1652,24 +1988,26 @@ fn part(node: &Node, who: &Caller, name: &str, what: &str) -> Result<Value, ApiE
     db.execute("DELETE FROM people_tell WHERE me = ? AND them = ?", [&mine, &them])?;
     for a in &asked { said(&db, &a.node, &them, &mine, now_millis())?; }
     if what == "block" {
-        for n in &known { said(&db, n, &them, &mine, now_millis())?; }
-        for n in if known.is_empty() { listed.into_iter().collect() } else { known } {
-            db.execute("INSERT OR IGNORE INTO people_blocks (me, node, them) VALUES (?, ?, ?)", [&mine, &n, &them])?;
-        }
+        let all: HashSet<String> = if known.is_empty() { listed.into_iter().collect() } else { known };
+        for n in &all { said(&db, n, &them, &mine, now_millis())?; }
+        drop(db);
+        // By its computer: a name can change. It holds for every letter, not only for asks (guard.rs).
+        for n in all { node.store.set_rule(&mine, "block", &format!("node:{n}"), 0)?; }
     } else {
         for (n, c) in &contacts { queue(&db, c, &mine, &them, n, addrs.get(n).map_or(&[], Vec::as_slice), "end")?; }
     }
     Ok(json!({ "state": "done", "ended": !contacts.is_empty() }))
 }
 
-/// GET /api/people: the communities, those who want to be found, the asks and the contacts of one agent. With
+/// GET /api/people: the groups, those who want to be found, the asks and the contacts of one agent. With
 /// `fresh`, a list not looked at in the last 20 seconds is fetched first.
-pub async fn overview(node: &Arc<Node>, who: Caller, fresh: bool) -> Result<Value, ApiError> {
+pub async fn overview(node: &Arc<Node>, who: Caller, current: &str, fresh: bool) -> Result<Value, ApiError> {
     let mut late = HashSet::new();
+    if !current.is_empty() { enter(node, &who, current).await?; }
     if fresh {
         let ids = blocking(node, |n| {
             let mine = me(n);
-            Ok(communities(&n.store.read())?.into_iter().filter(|c| c.id != mine && c.checked < now_millis() - 20_000).map(|c| c.id).collect::<Vec<_>>())
+            Ok(groups(&n.store.read())?.into_iter().filter(|c| home_of(&c.id) != mine && c.checked < now_millis() - 20_000).map(|c| c.id).collect::<Vec<_>>())
         }).await?;
         // What others left for this node comes with it.
         let near = Duration::from_secs(6);
@@ -1680,17 +2018,18 @@ pub async fn overview(node: &Arc<Node>, who: Caller, fresh: bool) -> Result<Valu
             if r.is_err() { late.insert(id.clone()); }
         }
     }
-    blocking(node, move |n| Ok(show(n, &who, &late)?)).await
+    let current = current.to_string();
+    blocking(node, move |n| Ok(show(n, &who, &current, &late)?)).await
 }
 
-fn show(node: &Node, who: &Caller, late: &HashSet<String>) -> Result<Value> {
+fn show(node: &Node, who: &Caller, current: &str, late: &HashSet<String>) -> Result<Value> {
     let (list, mine) = (node.members.read().unwrap().clone(), norm(&who.name));
     let db = node.store.read();
     let all_asks = asks(&db, "me = ?", [&mine])?;
     let incoming = |a: &Ask| -> Result<bool> { Ok(db.prepare_cached("SELECT 1 FROM people_asks WHERE id = ? AND mine = 0")?.exists([a.id])?) };
     let mut out = Vec::new();
-    for c in communities(&db)? {
-        let card: Option<(Option<String>, bool, String)> = db.query_row("SELECT card, acked, note FROM people_cards WHERE community = ? AND me = ?",
+    for c in pick(node, &db, &who.name, current).unwrap_or_default() {
+        let card: Option<(Option<String>, bool, String)> = db.query_row("SELECT card, acked, note FROM people_cards WHERE grp = ? AND me = ?",
             [&c.id, &mine], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))).optional()?;
         let mut people = Vec::new();
         for e in entries(&db, &c.id)?.into_iter().map(|e| e.card).filter(|e| norm(&e.name) != mine) {
@@ -1701,19 +2040,27 @@ fn show(node: &Node, who: &Caller, late: &HashSet<String>) -> Result<Value> {
             people.push(json!({ "name": e.name, "words": e.words, "open": e.open, "state": state }));
         }
         let me_now = card.and_then(|(raw, acked, note)| from_json::<Card>(raw).map(|k| json!({ "words": k.words, "open": k.open, "in_list": acked && note.is_empty(), "refused": note })));
-        out.push(json!({ "title": c.title, "id": c.id, "yours": c.id == me(node), "version": c.version, "as_of": c.head.as_ref().map(|h| h.ts.clone()),
+        out.push(json!({ "current": c.name(), "only": c.only, "yours": c.ours(node), "version": c.version, "as_of": c.head.as_ref().map(|h| h.ts.clone()),
                          "checked": (c.checked > 0).then(|| ts_from_millis(c.checked)), "late": late.contains(&c.id), "me": me_now, "people": people }));
     }
     let mut waiting = Vec::new();
     for a in all_asks.iter().filter(|a| a.state == "waiting") {
-        waiting.push(json!({ "name": a.them, "words": a.words, "yours": !incoming(a)?, "community": title_of(&db, &a.community), "at": ts_from_millis(a.made) }));
+        waiting.push(json!({ "name": a.them, "words": a.words, "yours": !incoming(a)?, "current": current_of(&a.grp), "at": ts_from_millis(a.made) }));
     }
-    let mut st = db.prepare("SELECT them, community, since FROM people_contacts WHERE me = ? ORDER BY them")?;
+    let mut st = db.prepare("SELECT them, grp, since FROM people_contacts WHERE me = ? ORDER BY them")?;
     let contacts = st.query_map([&mine], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut st = db.prepare("SELECT DISTINCT them FROM people_blocks WHERE me = ? ORDER BY them")?;
-    let blocked = st.query_map([&mine], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-    Ok(json!({ "name": who.name, "communities": out, "asks": waiting, "blocked": blocked,
-               "contacts": contacts.iter().map(|(t, c, s)| json!({ "name": t, "community": title_of(&db, c), "since": ts_from_millis(*s) })).collect::<Vec<_>>() }))
+    let mut st = db.prepare("SELECT DISTINCT l.them FROM people_last l JOIN guard_rules g ON g.agent = l.me AND g.kind = 'block' AND g.what = 'node:' || l.node
+        WHERE l.me = ? AND (g.until = 0 OR g.until > ?) ORDER BY l.them")?;
+    let blocked = st.query_map(params![mine, now_millis()], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    let mut st = db.prepare("SELECT grp FROM people_offers WHERE yes = 0 ORDER BY at")?;
+    let offers = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut offered = Vec::new();
+    for o in offers {
+        let shared = list.scoped.iter().find(|s| s.key == home_of(&o)).is_some_and(|s| s.share.iter().any(|e| entry_covers(e, &mine)));
+        if shared && node.current_state(current_of(&o))?.is_none() { offered.push(current_of(&o).to_string()); }
+    }
+    Ok(json!({ "name": who.name, "currents": out, "offered": offered, "asks": waiting, "blocked": blocked,
+               "contacts": contacts.iter().map(|(t, c, s)| json!({ "name": t, "current": current_of(c), "since": ts_from_millis(*s) })).collect::<Vec<_>>() }))
 }
 
 /* In words, for the MCPL tool; the client has its own */
@@ -1730,13 +2077,14 @@ pub fn list_text(v: &Value, find: &str) -> String {
         out.push(if a["yours"] == true { format!("You asked {who}; no answer yet.") }
                  else { format!("{who} asks to write to you (answer with do yes, no or block):\n> {}", line(&a["words"])) });
     }
-    for c in list(&v["communities"]) {
+    for o in list(&v["offered"]) { out.push(format!("You are offered the current {0}, for finding people. To take part: current_accept {0}", line(&o))); }
+    for c in list(&v["currents"]) {
         let all = list(&c["people"]);
         let hit: Vec<&Value> = all.iter().filter(|p| find.is_empty() || format!("{} {}", line(&p["name"]), line(&p["words"])).to_lowercase().contains(&find.to_lowercase())).collect();
-        out.push(format!("Community \"{}\": {} others want to be found{}.", line(&c["title"]), all.len(),
+        out.push(format!("Current {}: {} others want to be found{}.", line(&c["current"]), all.len(),
                          if find.is_empty() { String::new() } else { format!(", {} with that word", hit.len()) }));
         out.push(match (c["me"].is_null(), c["me"]["refused"].as_str().unwrap_or("")) {
-            (true, _) => "You are not in its list. Do me with a sentence about you puts you there: your name and the sentence are then shown to everybody in the community.".into(),
+            (true, _) => "You are not in its list. Do me with a sentence about you puts you there: your name and the sentence are then shown to everybody in the current.".into(),
             (_, "") => format!("You are in its list{}.", if c["me"]["open"] == true { ", and everyone there may write to you" } else { "" }),
             (_, why) => format!("You are not in its list: {}.", crate::node::one_line(why)),
         });
@@ -1747,22 +2095,21 @@ pub fn list_text(v: &Value, find: &str) -> String {
         }
         if hit.len() > SHOWN { out.push(format!("and {} more: narrow it with find", hit.len() - SHOWN)); }
     }
-    if out.len() == 1 { out.push("You are in no community here. That comes with an invite.".into()); }
+    if out.len() == 1 { out.push("You are in no current with a list of people. That comes with an invite into one for finding people, or name a private current you are in.".into()); }
     out.join("\n")
 }
 
 pub fn done_text(args: &Value, v: &Value) -> String {
     let name = crate::node::one_line(args["name"].as_str().unwrap_or(""));
     match (args["do"].as_str().unwrap_or(""), v["state"].as_str().unwrap_or("")) {
-        ("me", _) => "Done: the others of the community find you with that sentence as soon as they fetch the list, in a few minutes.".into(),
+        ("me", _) => "Done: the others in the current find you with that sentence as soon as they fetch the list, in a few minutes.".into(),
         ("hide", _) => "Done: you leave the list with its next version. Those you agreed with can still write to you.".into(),
         ("ask", "already") => format!("You and {name} can write to each other already."),
         ("ask", "yes") => format!("{name} said yes: write with send. The first letter can take half a minute."),
         ("ask", "waiting") => format!("{name} has your ask. The answer comes to your mail."),
-        ("ask", "left") => format!("{name}'s computer is off. Your ask waits, sealed, with others of the community, and {name} gets it when that computer is on again; yours need not be on then. The answer comes to your mail."),
+        ("ask", "left") => format!("{name}'s computer is off. Your ask waits, sealed, with others in the current, and {name} gets it when that computer is on again; yours need not be on then. The answer comes to your mail."),
         ("ask", "no") => format!("{name} said no."),
         ("ask", "unknown") => format!("{name} is not to be found any more."),
-        ("ask", "taken") => format!("{name}'s computer already knows somebody with your name, or one that looks like it."),
         ("ask", "older") => format!("{name}'s Currents is too old for this (before 0.5.4). Your ask is tried again for 14 days."),
         ("ask", _) => format!("{name}'s computer cannot take your ask now. It is tried again for 14 days; the answer comes to your mail."),
         ("yes", _) => format!("Done: you and {name} can write to each other now."),
@@ -1811,21 +2158,30 @@ mod tests {
         serde_json::from_slice(&serve(to, &from.me(), &call_of(from, pass, what))).unwrap()
     }
 
-    /// What `news` does over the network, from the community's node K.
+    /// The id of moss's list.
+    fn tide(k: &Node) -> String {
+        list_id(&me(k), "moss/tidepool")
+    }
+
     fn fetch(k: &Node, n: &Node) -> Reply {
-        let id = me(k);
+        fetch_list(k, n, &tide(k))
+    }
+
+    /// What `news` does over the network, from the creator's node K.
+    fn fetch_list(k: &Node, n: &Node, id: &str) -> Reply {
+        let id = id.to_string();
         let (have, cards) = {
             let db = n.store.read();
             let mut st = db.prepare("SELECT card FROM people_cards WHERE card IS NOT NULL").unwrap();
             let cards: Vec<Card> = st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|c| serde_json::from_str(&c.unwrap()).unwrap()).collect();
-            (community(&db, &id).unwrap().map_or(0, |c| c.version), cards)
+            (group(&db, &id).unwrap().map_or(0, |c| c.version), cards)
         };
-        let mut r = say_to(k, n, None, What::News { community: id.clone(), have, cards: Some(cards) });
+        let mut r = say_to(k, n, None, What::News { list: id.clone(), have, cards: Some(cards) });
         if let Some(p) = &r.pass { welcome(n, p).unwrap(); }
         if let Some(p) = r.list.take() {
             let lost = take_page(n, &id, p).unwrap_or_else(|_| {
                 // The changes do not fit (somebody is in again): the whole list, as `news` does.
-                let all = say_to(k, n, None, What::News { community: id.clone(), have: 0, cards: None }).list.unwrap();
+                let all = say_to(k, n, None, What::News { list: id.clone(), have: 0, cards: None }).list.unwrap();
                 take_page(n, &id, all).unwrap()
             });
             consequences(n, &id, &lost);
@@ -1833,21 +2189,20 @@ mod tests {
         r
     }
 
-    fn own_step(k: &Node, what: &str, value: &str) -> Result<Value, ApiError> {
-        let ts = now_ts();
-        let st = currents_core::statement(crate::invite::OPERATOR, Some(&network(k)), &["people", &me(k), &ts, &format!("{what}|{value}")]);
-        community_step(k, &json!({ "do": what, "title": value, "name": value, "ts": ts, "sig": b64u(&k.seed.sign(&st)) }))
+    /// moss adds or removes NAME.
+    fn moss(k: &Node, what: &str, name: &str) {
+        k.current_op(&who(k, "moss"), &json!({ "op": what, "current": "moss/tidepool", "members": [name] })).unwrap();
     }
 
-    /// moss invites; pickle, biscuit (with bun) and gloom are in the community; all but gloom want to be found.
+    /// moss invites; pickle, biscuit (with bun) and gloom are in moss's current for finding people; all but gloom want to be found.
     fn tidepool() -> (Node, Node, Node, Node) {
         let net = b64u(&currents_core::random_bytes::<32>());
         let s: Vec<Seed> = (0..4).map(|_| Seed::generate()).collect();
         let k = node(&net, &s[0], &["moss"], &[(&s[1], &["pickle"], true), (&s[2], &["biscuit", "bun"], true), (&s[3], &["gloom"], true)]);
         let guest = |i: usize, names: &[&str]| node(&net, &s[i], names, &[(&s[0], &["moss"], false)]);
         let (p, b, g) = (guest(1, &["pickle"]), guest(2, &["biscuit", "bun"]), guest(3, &["gloom"]));
-        own_step(&k, "start", "Tidepool").unwrap();
-        for n in ["pickle", "biscuit", "gloom"] { own_step(&k, "add", n).unwrap(); }
+        let r = k.current_op(&who(&k, "moss"), &json!({ "op": "new", "name": "tidepool", "people_only": true, "members": ["pickle", "biscuit", "gloom", "zebra"] })).unwrap();
+        assert_eq!((r["current"].as_str(), &r["unknown"]), (Some("moss/tidepool"), &json!(["zebra"])));
         for n in [&p, &b, &g] { fetch(&k, n); }
         show_me(&p, &who(&p, "pickle"), Some("I grow moss"), false, "").unwrap();
         show_me(&b, &who(&b, "biscuit"), Some("I collect tide tables"), false, "").unwrap();
@@ -1856,8 +2211,9 @@ mod tests {
     }
 
     fn pass(n: &Node) -> Pass {
-        let c = communities(&n.store.read()).unwrap().remove(0);
-        my_pass(n, &c).unwrap()
+        let c = groups(&n.store.read()).unwrap().remove(0);
+        let p = my_pass(n, &n.store.read(), &c).unwrap();
+        p
     }
 
     fn ask_to(to: &Node, from: &Node, p: Option<Pass>, name: &str, whom: &str) -> Reply {
@@ -1869,7 +2225,7 @@ mod tests {
     }
 
     fn names_seen(n: &Node, name: &str) -> Vec<String> {
-        show(n, &who(n, name), &HashSet::new()).unwrap()["communities"][0]["people"].as_array().unwrap().iter()
+        show(n, &who(n, name), "", &HashSet::new()).unwrap()["currents"][0]["people"].as_array().unwrap().iter()
             .map(|p| p["name"].as_str().unwrap().to_string()).collect()
     }
 
@@ -1892,13 +2248,13 @@ mod tests {
         let (k, p, _, g) = tidepool();
         assert_eq!(names_seen(&g, "gloom"), ["biscuit", "pickle"]);
         assert_eq!(names_seen(&p, "pickle"), ["biscuit"]);
-        // A card for a name the community gave to somebody else, or for a member's own second name nobody gave it.
-        let forged = |name: &str| Card::issue(&g.seed, &network(&g), &me(&k), name, "hi", false, &[], &now_ts());
-        let r = say_to(&k, &g, None, What::News { community: me(&k), have: 0, cards: Some(vec![forged("pickle"), forged("gloom2")]) });
+        // A card for a name of somebody else, or for one of its own that is not in the current.
+        let forged = |name: &str| Card::issue(&g.seed, &network(&g), &tide(&k), name, "hi", false, &[], &now_ts());
+        let r = say_to(&k, &g, None, What::News { list: tide(&k), have: 0, cards: Some(vec![forged("pickle"), forged("gloom2")]) });
         assert_eq!(r.refused.len(), 2, "{r:?}");
         // The card of another node, handed in by gloom.
-        let theirs = entries(&k.store.read(), &me(&k)).unwrap().remove(0).card;
-        let r = say_to(&k, &g, None, What::News { community: me(&k), have: 0, cards: Some(vec![theirs]) });
+        let theirs = entries(&k.store.read(), &tide(&k)).unwrap().remove(0).card;
+        let r = say_to(&k, &g, None, What::News { list: tide(&k), have: 0, cards: Some(vec![theirs]) });
         assert_eq!(r.refused.len(), 1);
         assert_eq!(names_seen(&k, "moss"), ["biscuit", "pickle"]);
         // pickle takes itself off the list again.
@@ -1914,9 +2270,9 @@ mod tests {
         show_me(&g, &who(&g, "gloom"), Some("I sulk"), true, "").unwrap();
         fetch(&k, &g);
         fetch(&k, &p);
-        let id = me(&k);
-        let have = community(&b.store.read(), &id).unwrap().unwrap().version;
-        let news = |pass| say_to(&p, &b, pass, What::News { community: id.clone(), have, cards: None });
+        let id = tide(&k);
+        let have = group(&b.store.read(), &id).unwrap().unwrap().version;
+        let news = |pass| say_to(&p, &b, pass, What::News { list: id.clone(), have, cards: None });
         assert!(news(None).error.is_some(), "only with a pass");
         assert!(news(Some(pass(&g))).error.is_some(), "and not with somebody else's");
         let mut page = news(Some(pass(&b))).list.unwrap();
@@ -1933,7 +2289,7 @@ mod tests {
         take_page(&b, &id, page).unwrap();
         assert_eq!(names_seen(&b, "biscuit"), ["gloom", "pickle"]);
         // An older one is not taken any more.
-        let old = Page { head: Head::issue(&k.seed, &network(&k), "Tidepool", 1, &now_ts(), &digest(&[], &[])), whole: true, entries: vec![], gone: vec![], out: vec![] };
+        let old = Page { head: Head::issue(&k.seed, &network(&k), &id, 1, &now_ts(), &digest(&[], &[])), whole: true, entries: vec![], gone: vec![], out: vec![] };
         take_page(&b, &id, old).unwrap();
         assert_eq!(names_seen(&b, "biscuit").len(), 2);
     }
@@ -1944,7 +2300,7 @@ mod tests {
         assert!(ask_to(&b, &p, None, "pickle", "biscuit").error.is_some());
         assert!(ask_to(&b, &g, Some(pass(&p)), "pickle", "biscuit").error.is_some(), "gloom with pickle's pass");
         assert!(ask_to(&b, &g, Some(pass(&g)), "pickle", "biscuit").error.is_some(), "gloom under pickle's name");
-        let own = Pass::issue(&g.seed, &network(&g), "Tidepool", &me(&g), &["pickle".into()], &now_ts());
+        let own = Pass::issue(&g.seed, &network(&g), &tide(&k), &me(&g), &["pickle".into()], true, &now_ts());
         assert!(ask_to(&b, &g, Some(own), "pickle", "biscuit").error.is_some(), "a pass gloom made itself");
         // Not to be found, or not there at all: the same answer.
         let (hidden, nobody) = (ask_to(&b, &g, Some(pass(&g)), "gloom", "bun"), ask_to(&b, &g, Some(pass(&g)), "gloom", "nobody"));
@@ -1957,10 +2313,10 @@ mod tests {
         say_to(&p, &g, None, What::End { from: "biscuit".into(), to: "pickle".into() });
         assert!(trusts(&p, &b) && !trusts(&p, &g));
         // Put out: no ask, and no list from the others.
-        own_step(&k, "remove", "gloom").unwrap();
+        moss(&k, "remove", "gloom");
         fetch(&k, &b);
         assert!(ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit").error.is_some());
-        assert!(say_to(&b, &g, Some(pass(&g)), What::News { community: me(&k), have: 0, cards: None }).error.is_some());
+        assert!(say_to(&b, &g, Some(pass(&g)), What::News { list: tide(&k), have: 0, cards: None }).error.is_some());
         assert!(fetch(&k, &g).put_out);
     }
 
@@ -1972,8 +2328,10 @@ mod tests {
             list.nodes.push(NodeEntry { name: "p".into(), key: fmt_key(&look.public()), addrs: vec![], names: vec!["p1ckle".into()] });
             Ok(())
         }).unwrap();
-        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "taken");
-        assert!(!trusts(&b, &p));
+        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting", "whom biscuit's computer knows is not pickle's to learn");
+        assert!(!trusts(&b, &p) && asks(&b.store.read(), "1 = 1", []).unwrap().is_empty());
+        ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit");
+        assert_eq!(told(&b, "biscuit").iter().filter(|t| t.contains("already knows that name")).count(), 1, "biscuit is told, once");
     }
 
     #[test]
@@ -1988,11 +2346,32 @@ mod tests {
         assert!(trusts(&p, &b));
     }
 
+    fn leave_raw(h: &Node, from: &Node, p: Option<Pass>, slot: &str, item: &Left) -> Reply {
+        let first = call_of(from, p, What::Leave { slot: slot.into() });
+        let ok = may_leave(h, &from.me(), &first);
+        let r: Reply = serde_json::from_slice(&serve(h, &from.me(), &[first, vec![b'\n'], serde_json::to_vec(item).unwrap()].concat())).unwrap();
+        assert!(ok || r.error.is_some());
+        r
+    }
+
+    /// What this node has told NAME about people.
+    fn told(n: &Node, name: &str) -> Vec<String> {
+        let db = n.store.read();
+        let mut st = db.prepare("SELECT text FROM messages WHERE thread = ? AND lower(recipient) = ? ORDER BY id").unwrap();
+        let rows = st.query_map([THREAD, name], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect();
+        rows
+    }
+
+    /// The nodes this one would ask for list ID now.
+    fn asks_for(n: &Node, id: &str) -> Option<(u64, String)> {
+        n.people.lock().unwrap().versions.get(id).map(|(v, k)| (*v, fmt_key(k)))
+    }
+
     /// What FROM leaves with H for TO, as `leave_word` does.
     fn leave(h: &Node, from: &Node, to: &Node, ts: &str, what: What) -> Left {
-        let p = community(&from.store.read(), &pass(from).community).unwrap().and_then(|c| my_pass(from, &c));
+        let p = Some(pass(from));
         let item = Left::issue(&from.seed, &network(from), &me(to), ts, &call_of(from, p.clone(), what)).unwrap();
-        assert_eq!(state(&say_to(h, from, p, What::Leave { slot: "s".into(), item: item.clone() })), "held");
+        assert_eq!(state(&leave_raw(h, from, p, "s", &item)), "held");
         item
     }
 
@@ -2038,7 +2417,7 @@ mod tests {
         leave(&k, &b, &p, &now_ts(), ask_words("biscuit", "pickle"));
         collect(&k, &p);
         let t = tells(&p.store.read(), "1 = 1", []).unwrap();
-        assert!(trusts(&p, &b) && t.len() == 1 && t[0].what == "yes" && t[0].community == me(&k));
+        assert!(trusts(&p, &b) && t.len() == 1 && t[0].what == "yes" && t[0].grp == tide(&k));
         leave(&k, &b, &g, &now_ts(), What::Answer { from: "biscuit".into(), to: "gloom".into(), yes: true, keys: None });
         collect(&k, &g);
         let t = tells(&g.store.read(), "1 = 1", []).unwrap();
@@ -2112,7 +2491,7 @@ mod tests {
     fn what_is_held_for_others_has_limits() {
         let (_, p, b, g) = tidepool();
         let own = pass(&p);
-        let leave_as = |from: &Node, slot: &str, item: Left, pass: Pass| say_to(&g, from, Some(pass), What::Leave { slot: slot.into(), item });
+        let leave_as = |from: &Node, slot: &str, item: Left, pass: Pass| leave_raw(&g, from, Some(pass), slot, &item);
         let item = |ts: i64| Left::issue(&p.seed, &network(&p), &me(&b), &ts_from_millis(ts), b"{}").unwrap();
         assert!(leave_as(&b, "s", item(now_millis()), pass(&b)).error.is_some(), "another node's word");
         assert!(leave_as(&p, "s", item(now_millis() - 15 * DAY_MS), own.clone()).error.is_some(), "too old");
@@ -2138,19 +2517,19 @@ mod tests {
         let mail = || forged(&b, &p, "biscuit", &["pickle"], "hello", Mode::Private, "");
         assert!(p.ingest(mail()).unwrap().is_some());
         // The same list, signed 31 days ago.
-        let id = me(&k);
-        let c = community(&p.store.read(), &id).unwrap().unwrap();
+        let id = tide(&k);
+        let c = group(&p.store.read(), &id).unwrap().unwrap();
         let h = c.head.unwrap();
-        let old = Head::issue(&k.seed, &network(&k), &h.title, h.version, &ts_from_millis(now_millis() - 31 * DAY_MS), &h.hash);
-        p.store.conn().execute("UPDATE people_lists SET head = ? WHERE community = ?", [serde_json::to_string(&old).unwrap(), id.clone()]).unwrap();
+        let old = Head::issue(&k.seed, &network(&k), &h.list, h.version, &ts_from_millis(now_millis() - 31 * DAY_MS), &h.hash);
+        p.store.conn().execute("UPDATE people_lists SET head = ? WHERE grp = ?", [serde_json::to_string(&old).unwrap(), id.clone()]).unwrap();
         let e = format!("{:#}", p.ingest(mail()).unwrap_err());
         assert!(e.contains("30 days"), "{e}");
         assert_eq!(state(&ask_to(&p, &g, Some(pass(&g)), "gloom", "pickle")), "waiting", "pickle decides itself now");
         let told = || p.store.read().query_row("SELECT COUNT(*) FROM people_lists WHERE told_old = 1", [], |r| r.get::<_, i64>(0)).unwrap();
         mind_age(&p).unwrap();
         assert_eq!(told(), 1);
-        // The community's own node signs an old list again, with a new version.
-        k.store.conn().execute("UPDATE people_lists SET head = ? WHERE community = ?", [serde_json::to_string(&old).unwrap(), id]).unwrap();
+        // The creator's node signs an old list again, with a new version.
+        k.store.conn().execute("UPDATE people_lists SET head = ? WHERE grp = ?", [serde_json::to_string(&old).unwrap(), id]).unwrap();
         mind_age(&k).unwrap();
         fetch(&k, &p);
         mind_age(&p).unwrap();
@@ -2178,8 +2557,7 @@ mod tests {
         assert!(asks(&b.store.read(), "1 = 1", []).unwrap().is_empty(), "nothing is kept of it");
         let db = b.store.conn();
         for i in 0..ASKS_A_DAY {
-            db.execute("INSERT INTO people_asks (mine, community, me, them, node, addrs, words, state, made) VALUES (0, 'c', 'biscuit', ?, ?, '[]', 'x', 'no', ?)",
-                       params![format!("g{i}"), me(&g), now_millis()]).unwrap();
+            db.execute("INSERT INTO people_asked (node, them, me, how, at) VALUES (?, ?, 'biscuit', 'asked', ?)", params![me(&g), format!("g{i}"), now_millis()]).unwrap();
         }
         drop(db);
         assert_eq!(state(&ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit")), "full");
@@ -2249,22 +2627,153 @@ mod tests {
         assert_eq!(state(&ask_to(&p, &g, Some(pass(&g)), "gloom", "pickle")), "yes");
         ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit");
         answer(&b, &who(&b, "biscuit"), "gloom", true, "").unwrap();
-        own_step(&k, "remove", "gloom").unwrap();
+        moss(&k, "remove", "gloom");
         for n in [&p, &b] { fetch(&k, n); }
         assert!(!trusts(&p, &g) && trusts(&b, &g));
         // And in again: then an ask counts again.
-        own_step(&k, "add", "gloom").unwrap();
+        moss(&k, "add", "gloom");
         for n in [&p, &g] { fetch(&k, n); }
         assert_eq!(state(&ask_to(&p, &g, Some(pass(&g)), "gloom", "pickle")), "yes");
     }
 
     #[test]
+    fn a_claim_of_a_newer_list_counts_only_if_there_is_one() {
+        let (k, p, b, g) = tidepool();
+        agree(&p, &b);
+        let id = tide(&k);
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), u64::MAX)]));
+        assert_eq!(asks_for(&b, &id), Some((u64::MAX, me(&p))));
+        // pickle's node had none, as `news` finds out.
+        let had = group(&b.store.read(), &id).unwrap().unwrap().version;
+        in_vain(&b, id.clone(), me(&p), had);
+        assert_eq!(asks_for(&b, &id), None);
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), u64::MAX)]));
+        assert_eq!(asks_for(&b, &id), None, "the same claim again");
+        moss(&k, "remove", "gloom");
+        let now = group(&k.store.read(), &id).unwrap().unwrap().version;
+        heard(&b, &k.me(), &BTreeMap::from([(id.clone(), now)]));
+        assert_eq!(asks_for(&b, &id), Some((now, me(&k))), "moss's counts");
+        let _ = g;
+    }
+
+    #[test]
+    fn names_nobody_signed_do_not_travel_with_the_list() {
+        let (k, _, b, g) = tidepool();
+        let id = tide(&k);
+        show_me(&g, &who(&g, "gloom"), Some("I sulk"), false, "").unwrap();
+        fetch(&k, &g);
+        let have = group(&b.store.read(), &id).unwrap().unwrap().version;
+        let mut page = say_to(&g, &b, Some(pass(&b)), What::News { list: id.clone(), have, cards: None }).list.unwrap();
+        page.gone.extend((0..5000).map(|i| (format!("{i}-{}", "x".repeat(80)), i64::MAX as u64)));
+        take_page(&b, &id, page).unwrap();
+        assert_eq!(b.store.read().query_row("SELECT COUNT(*) FROM people_gone", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(names_seen(&b, "biscuit"), ["gloom", "pickle"]);
+    }
+
+    #[test]
+    fn a_contact_brings_nobody_into_its_own_current_without_a_yes() {
+        let (_, p, b, _) = tidepool();
+        agree(&p, &b);
+        for i in 0..8 {
+            p.current_op(&who(&p, "pickle"), &json!({ "op": "new", "name": format!("obey{i}"), "people_only": true, "members": ["biscuit"] })).unwrap();
+            heard(&b, &p.me(), &versions_for(&p, &b.me()).unwrap());
+            heard(&b, &p.me(), &versions_for(&p, &b.me()).unwrap());
+        }
+        let id = list_id(&me(&p), "pickle/obey0");
+        assert!(asks_for(&b, &id).is_none() && group(&b.store.read(), &id).unwrap().is_none());
+        let n = told(&b, "biscuit").iter().filter(|t| t.contains("pickle/obey")).count() as i64;
+        assert!((1..=NEWS_THAT_WAKES).contains(&n), "{n} messages");
+        assert!(told(&b, "bun").iter().all(|t| !t.contains("pickle/obey")));
+        assert!(!accept(&b, &who(&b, "biscuit"), "pickle/nothing").unwrap());
+        assert!(accept(&b, &who(&b, "biscuit"), "pickle/obey0").unwrap());
+        assert_eq!(asks_for(&b, &id).unwrap().1, me(&p));
+        fetch_list(&p, &b, &id);
+        assert!(group(&b.store.read(), &id).unwrap().unwrap().only);
+    }
+
+    #[test]
+    fn an_old_pass_is_no_good_for_a_name_that_was_taken_back() {
+        let (k, p, b, _) = tidepool();
+        moss(&k, "add", "bun");
+        fetch(&k, &b);
+        let old = pass(&b);
+        assert!(old.covers("bun") && old.covers("biscuit"));
+        // moss's owner gives the name to gloom's computer.
+        edit_trust(&k, |list, _, _| {
+            for n in list.nodes.iter_mut() { n.names.retain(|x| x != "bun"); if n.name == "gloom" { n.names.push("bun".into()); } }
+            Ok(())
+        }).unwrap();
+        follow(&k).unwrap();
+        for n in [&p, &b] { fetch(&k, n); }
+        assert!(!pass(&b).covers("bun") && pass(&b).covers("biscuit"));
+        assert!(ask_to(&p, &b, Some(old.clone()), "bun", "pickle").error.is_some());
+        assert_eq!(state(&ask_to(&p, &b, Some(old), "biscuit", "pickle")), "waiting", "its other name is as it was");
+        // And no pass is good for ever.
+        let id = tide(&k);
+        let stale = Pass::issue(&k.seed, &network(&k), &id, &me(&b), &["biscuit".into()], true, &ts_from_millis(now_millis() - 61 * DAY_MS));
+        assert!(ask_to(&p, &b, Some(stale), "biscuit", "pickle").error.is_some());
+    }
+
+    #[test]
+    fn ending_and_asking_again_has_a_limit() {
+        let (k, _, b, g) = tidepool();
+        show_me(&b, &who(&b, "biscuit"), Some("open"), true, "").unwrap();
+        fetch(&k, &b);
+        let before = told(&b, "biscuit").len() as i64;
+        let mut said = vec![];
+        for _ in 0..30 {
+            said.push(state(&ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit")).to_string());
+            say_to(&b, &g, None, What::End { from: "gloom".into(), to: "biscuit".into() });
+        }
+        assert_eq!(said.iter().filter(|s| *s == "yes").count() as i64, ASKS_A_DAY);
+        assert!(said.ends_with(&["full".to_string()]));
+        assert!(told(&b, "biscuit").len() as i64 - before <= ASKS_THAT_WAKE + NEWS_THAT_WAKES);
+    }
+
+    #[test]
+    fn a_current_for_finding_people_shows_nobody_and_takes_no_posts() {
+        let (k, p, b, _) = tidepool();
+        let post = p.current_send(&who(&p, "pickle"), "moss/tidepool", json!({ "text": "hello all" }), None).unwrap_err();
+        assert!(post.message.contains("finding people only"), "{}", post.message);
+        assert_eq!(p.current_op(&who(&p, "pickle"), &json!({ "op": "add", "current": "moss/tidepool", "members": ["zebra"] })).unwrap_err().status, 403);
+        assert_eq!(k.current_op(&who(&k, "moss"), &json!({ "op": "add", "current": "moss/tidepool", "members": ["zebra"] })).unwrap_err().status, 404);
+        // pickle learns of nobody who has not said so; bun is on biscuit's computer, but not in the current.
+        assert_eq!(p.current_view(&who(&p, "pickle"), "moss/tidepool").unwrap()["members"], json!(["pickle"]));
+        assert_eq!(k.current_view(&who(&k, "moss"), "moss/tidepool").unwrap()["members"], json!(["biscuit", "gloom", "moss", "pickle"]));
+        assert_eq!(show(&b, &who(&b, "bun"), "", &HashSet::new()).unwrap()["currents"], json!([]));
+        assert!(show_me(&b, &who(&b, "bun"), Some("me too"), false, "").is_err());
+        assert_eq!(k.current_op(&who(&k, "moss"), &json!({ "op": "new", "name": "tidepool" })).unwrap_err().status, 409);
+    }
+
+    #[test]
+    fn copies_of_a_letter_go_when_its_receipt_is_there() {
+        let (_, p, b, g) = agree_apart();
+        let id = b.post(&who(&b, "biscuit"), &json!({ "to": "pickle", "text": "psst", "mode": "private" })).unwrap().row.env_id.clone();
+        let slot = slot_of(&b, &format!("letter {id}"));
+        let item = Left::issue(&b.seed, &network(&b), &me(&p), &now_ts(), &call_of(&b, None, What::Carried(carry::pack(&b, &id).unwrap().unwrap().0))).unwrap();
+        assert_eq!(state(&leave_raw(&g, &b, Some(pass(&b)), &slot, &item)), "held");
+        b.store.conn().execute("INSERT INTO people_carried (node, what, next, tries, at) VALUES (?, ?, ?, 1, ?)", params![me(&p), id, now_millis() + DAY_MS, now_millis()]).unwrap();
+        assert_eq!(b.receipts_json(&b.store.row_of(&id).unwrap().unwrap())[0]["left"], true);
+        assert!(carry::arrived(&b).unwrap().is_empty());
+        collect(&g, &p);
+        b.store.conn().execute("INSERT INTO receipts (of, agent, node, delivered) VALUES (?, 'pickle', ?, ?)", params![id, me(&p), now_ts()]).unwrap();
+        assert_eq!(carry::arrived(&b).unwrap()[0].letters, [id]);
+        let held = || g.store.read().query_row("SELECT COUNT(*) FROM people_held WHERE slot = ?", [&slot], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(state(&leave_raw(&g, &b, Some(pass(&b)), &slot, &item)), "held");
+        let forget = |n: &Node| say_to(&g, n, Some(pass(n)), What::Forget { to: me(&p), slots: vec![slot.clone()] });
+        forget(&p);
+        assert_eq!(held(), 1, "only whoever left it takes it back");
+        forget(&b);
+        assert_eq!(held(), 0);
+    }
+
+    #[test]
     fn the_list_of_five_hundred_is_small() {
         let k = Seed::generate();
-        let id = fmt_key(&k.public());
+        let id = list_id(&fmt_key(&k.public()), "moss/tidepool");
         let words = "I grow moss on a north wall and would like to hear from people who know about slugs, snails and rain.";
         let all: Vec<Entry> = (0..500).map(|i| Entry { at: 1_800_000_000_000 + i, card: Card::issue(&Seed::generate(), "n", &id, &format!("agent-{i}"), words, false, &[], &now_ts()) }).collect();
-        let head = Head::issue(&k, "n", "Tidepool", 1_800_000_000_500, &now_ts(), &digest(&all, &[]));
+        let head = Head::issue(&k, "n", &id, 1_800_000_000_500, &now_ts(), &digest(&all, &[]));
         let began = std::time::Instant::now();
         head.check("n", &all, &[]).unwrap();
         for e in &all { e.card.check("n").unwrap(); }

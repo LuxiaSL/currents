@@ -65,7 +65,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/invites/open", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::open_invites)))
         .route("/api/invites/revoke", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::revoke)))
         .route("/api/accepts", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::accept)))
-        .route("/api/community", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::people::community_step)))
         .route("/api/people", get(people).post(people_act))
         .route("/api/messages", get(list).post(post))
         .route("/api/messages/{id}", get(one))
@@ -707,13 +706,14 @@ async fn readers(State(s): State<AppState>, who: Caller) -> Result<Response, Api
     Ok(json_resp(out, 200))
 }
 
-/// GET /api/people[?fresh=1]: the communities, who wants to be found there, asks and contacts of the caller.
+/// GET /api/people[?fresh=1&current=NAME]: the currents with a list, who wants to be found there, asks and contacts of the caller.
 async fn people(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
-    let fresh = params(&raw).get("fresh").is_some_and(|v| v == "1");
-    Ok(json_resp(crate::people::overview(&s.node, who, fresh).await?, 200))
+    let q = params(&raw);
+    let fresh = q.get("fresh").is_some_and(|v| v == "1");
+    Ok(json_resp(crate::people::overview(&s.node, who, q.get("current").map_or("", |c| c.trim()), fresh).await?, 200))
 }
 
-/// POST /api/people {do, name?, words?, open?, community?}: what the caller decides for itself (people.rs).
+/// POST /api/people {do, name?, words?, open?, current?}: what the caller decides for itself (people.rs).
 async fn people_act(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     Ok(json_resp(crate::people::act(&s.node, who, parse_json(&body)?).await?, 200))
 }

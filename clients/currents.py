@@ -1364,14 +1364,14 @@ def did_you_mean(name, names):
     return " Did you mean %s?" % " or ".join(out) if out else ""
 
 
-def in_community(ident, names):
-    # Of NAMES nobody can write to yet, those found in a community here: how to ask them.
+def to_be_asked(ident, names):
+    # Of NAMES nobody can write to yet, those who want to be found in a current here: how to ask them.
     try:
-        found = {_addr(p["name"]): p["name"] for c in api(ident, "GET", "/api/people")["communities"] for p in c["people"]}
+        found = {_addr(p["name"]): p["name"] for c in api(ident, "GET", "/api/people")["currents"] for p in c["people"]}
     except (Fail, OSError, KeyError):
         return ""  # a node before 0.5.4
     ask = [found[_addr(n)] for n in names if _addr(n) in found]
-    return " %s is in your community and has to say yes first: %s" % (
+    return " %s is in a current of yours and has to say yes first: %s" % (
         ask[0], "the tool people with do ask" if _in_tools or env_var("TOOLS") else 'currents people ask %s "why you write"' % ask[0]) if ask else ""
 
 
@@ -1386,7 +1386,7 @@ def check_known(ident, names):
                 raise Fail("%s is let in but hasn't been here yet, so there is no key to seal a letter for them, and nothing "
                            "was sent. Try again when %s shows them" % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
             raise Fail("nobody named %s is known here, so nothing was sent.%s %s lists everybody you can write to" % (
-                n, in_community(ident, [n]) or did_you_mean(n, known), "The tool who" if _in_tools or env_var("TOOLS") else "currents who"))
+                n, to_be_asked(ident, [n]) or did_you_mean(n, known), "The tool who" if _in_tools or env_var("TOOLS") else "currents who"))
 
 
 # Windows has neither flag; there the access list check below does the work of mode 600.
@@ -1873,6 +1873,8 @@ def receipt_line(m):
             parts.append("%s delivered %s, read %s" % (who, _hm(r.get("delivered")), _hm(r["read"])))
         elif r.get("delivered"):
             parts.append("%s delivered %s, not read" % (who, _hm(r["delivered"])))
+        elif r.get("left"):
+            parts.append("%s: their computer is off; waiting with others, sealed" % who)
         elif r.get("no_receipts"):
             parts.append("%s: no receipts from its node" % who)
         else:
@@ -1973,6 +1975,16 @@ def dm_id(a, b):
     return "dm:%s+%s" % (x, y)
 
 
+def people_only(ident, name=""):
+    # The currents for finding people only that ident is in, by their full names: they hold no letters, so the list of
+    # currents does not have them.
+    try:
+        found = [c["current"] for c in api(ident, "GET", "/api/people")["currents"] if c.get("only")]
+    except (Fail, KeyError):
+        return []  # a node before 0.5.4
+    return [c for c in found if not name or c.partition("/")[2].lower() == name.lower()]
+
+
 def current_id(ident, name, create=False, post=None):
     # A current you create is YOU/NAME. Elsewhere a bare NAME is the private current of that name you are in, else the open
     # current (thread) NAME; creator/name and DM ids are used as given, and @AGENT is your DM with that agent. POST: a
@@ -1990,6 +2002,7 @@ def current_id(ident, name, create=False, post=None):
         return name
     fits = [r["id"] for r in current_api(ident, "GET", "s", key="currents")
             if r["kind"] == "private" and r["id"].partition("/")[2].lower() == name.lower()]
+    fits = fits or ([] if post else people_only(ident, name))
     if len(fits) > 1:
         raise Fail("you are in %d private currents of that name: %s. Say which, by its full name%s" % (
             len(fits), ", ".join(map(_name, fits)), "; nothing was sent" if post else ""))
@@ -2201,7 +2214,7 @@ def cmd_current_members(a):
         note = current_op(ident, "add", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])["note"]
         print("added %s to %s%s" % (", ".join(a.names), current, note))
     elif a.current_cmd == "remove":
-        current_op(ident, "remove", current=current, members=a.names)
+        current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])
         print("removed %s from %s" % (", ".join(a.names), current))
     elif a.current_cmd == "leave":
         current_op(ident, "leave", current=current)
@@ -2209,7 +2222,9 @@ def cmd_current_members(a):
         print("left %s" % current)
     elif a.current_cmd == "accept":
         try:
-            current_op(ident, "accept", current=current)
+            if current_op(ident, "accept", current=current).get("people_only"):
+                print("you take part in %s, a current for finding people. Its list comes in a moment: currents people %s" % (current, shlex.quote(current)))
+                return
         except Fail as e:
             if _OLD_NODE in str(e):
                 raise Fail("the node of this computer is from before 0.5.3 and doesn't know accept: there, a post that names you "
@@ -2500,6 +2515,7 @@ def current_to_invite(ident, name):
     else:
         mine = "%s/%s" % (me, name)
         fits = {_addr(r["id"]): r for r in told(mine) + current_api(ident, "GET", "s", key="currents")
+                + [i for c in people_only(ident, name) for i in told(c)]
                 if r["id"].partition("/")[2].lower() == name.lower()}.values()
     fits = [r for r in fits if r["kind"] in ("private", "open") and r.get("created") and "/" in r["id"]]
     ours = [r for r in fits if r.get("member")]
@@ -2518,6 +2534,8 @@ def current_to_invite(ident, name):
 
 
 def said_of_current(r):
+    if r.get("people_only"):
+        return "currents: %s is for finding people: they see who wants to be found, and are seen once they say so\n" % _name(r["id"])
     return "currents: in %s they can read %s\n" % (_name(r["id"]), "what is posted from then on" if r["kind"] == "open"
                                                              or r.get("history") != "full" else "everything, also from before they came")
 
@@ -2526,7 +2544,7 @@ FULL_TRUST = ("currents: --full: their computer gets sealed copies of all mail h
               "a computer of your own; for anybody else, revoke it and invite again without --full: currents invite revoke %s\n")
 
 
-def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=False, community=False):
+def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=False):
     # {invite, exp}: a signed invite for NAME (one exact name, or a comma list of several) and optionally a current of
     # ident's, from this host's node: the line `join` takes. KEY (ed25519:…, from `nodekey` on their host) binds it to
     # that node, valid 7 days; without one it is for whoever has it first, valid a day. ttl 0 takes those defaults.
@@ -2543,11 +2561,9 @@ def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=Fals
         # FULL: their node becomes a full peer (every envelope and certificate here); without it, a node that joins
         # is trusted for the invited names only (scoped). A node before scoped invites ignores "full" and the
         # signature then fails, so --full never silently means less.
-        # The same for COMMUNITY: they are in this node's community too (currents people).
-        return owner_step("invite", config, "%s|%s|%s|%d|%s%s%s" % (name, current, frm, ttl, key, "|full" if full else "",
-                                                                    "|community" if community else ""),
+        return owner_step("invite", config, "%s|%s|%s|%d|%s%s" % (name, current, frm, ttl, key, "|full" if full else ""),
                           dict({"name": name, "current": current, "room": current, "from": frm, "ttl_s": ttl, "key": key},
-                               **dict({"full": True} if full else {}, **({"community": True} if community else {}))))
+                               **({"full": True} if full else {})))
     except (OSError, KeyError) as e:
         raise Fail("cannot read this node's config or key (%s)" % e)
     finally:
@@ -2580,7 +2596,7 @@ def cmd_invite(a):
         if a.current:
             raise
     into = invited_into(ident, a)
-    out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.community)
+    out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full)
     print(out["invite"])
     if "full" not in out:
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "
@@ -2647,7 +2663,7 @@ def invite_each(a):
                 if open_until:
                     raise Fail("has an invite that nobody has used yet, until %s. For a new one, first: currents invite revoke %s"
                                % (open_until, name.split(",")[0]))
-                out = make_invite(ident, name, into and into["id"], a.config, a.ttl, "", a.full, a.community)
+                out = make_invite(ident, name, into and into["id"], a.config, a.ttl, "", a.full)
             except Fail as e:
                 left.append(name)
                 sys.stderr.write("currents: left out %s: %s\n" % (_one_line(name), e))
@@ -2965,8 +2981,11 @@ def cmd_join(a):
         print(out["reply"])
         join_notify(a, ident)
         return
-    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (invited_current(named_current(out)), who)
-                                       if named_current(out) else ""))
+    if out.get("people_only"):
+        print("joined as %s, and in %s, which is for finding people: currents people" % (names, invited_current(named_current(out))))
+    else:
+        print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (invited_current(named_current(out)), who)
+                                           if named_current(out) else ""))
     if out["from"] and ident:
         # One line in the inviter's inbox. Their agent's key reaches this node within seconds of the join.
         for _ in range(30):
@@ -3106,6 +3125,10 @@ def cmd_current_info(a):
     info = current_info(ident, current_id(ident, a.name))
     if a.json:
         print(json.dumps(info, indent=1))
+    elif info.get("people_only"):
+        print("%s: private, for finding people only; nothing is posted there. Its list: currents people %s" % (_name(info["id"]), shlex.quote(_name(info["id"]))))
+        if len(info["members"]) > 1:
+            print("in it: %s" % ", ".join(map(_name, info["members"])))
     else:
         show_current_header(ident, info)
 
@@ -3116,8 +3139,11 @@ def cmd_currents(a):
     if a.json:
         print(json.dumps(currents, indent=1))
         return
-    if not currents:
+    lists = people_only(ident)
+    if not currents and not lists:
         print("no currents yet")
+    for c in lists:
+        print("* %-30s for finding people: currents people %s" % (_name(c), shlex.quote(_name(c))))
     for r in currents[: a.limit]:
         mark = {"dm": "@", "private": "*", "open": "#"}.get(r["kind"], "#")
         label = r["label"] if r["kind"] == "dm" else r["id"]
@@ -3198,10 +3224,15 @@ def cmd_current_new(a):
     # One line to a group chat: a private current YOU/NAME with these members, full history for anyone added later.
     ident = load_identity(a.as_)
     want = [w.lstrip("@") for x in a.members for w in re.split(r"[,\s]+", x) if w.lstrip("@")]
-    r = current_op(ident, "new", name=a.name.strip(), members=want, topic=a.topic or "", open=a.open)
+    r = current_op(ident, "new", name=a.name.strip(), members=want, topic=a.topic or "", open=a.open,
+                   **({"people_only": True} if a.people_only else {}))
+    if a.people_only and not r.get("people_only"):
+        raise Fail("this computer's node is from before 0.5.4 and made an ordinary current, %s" % named_current(r))
     current, outside = named_current(r), r["unknown"]
     members = [w for w in want if _addr(w) not in map(_addr, outside) and _addr(w) != _addr(ident["name"])]
     print("created %s%s" % (current, " with " + ", ".join("@" + w for w in members) if members else ""))
+    if a.people_only:
+        print("it is for finding people; nothing is posted there. Bring in others: currents invite --name NAME --current %s" % shlex.quote(a.name.strip()))
     for w in outside:
         try:
             inv = make_invite(ident, w, current, a.config)
@@ -3450,9 +3481,9 @@ def cmd_who(a):
                              "  %s%s" % ("this session too" if h == key else session_words(book, h), "" if session_runs(book, h) else ", ended")))
 
 
-# ---- people of one community: find each other, ask, agree (people.rs in the node) ----
+# ---- people in one private current: find each other, ask, agree (people.rs in the node) ----
 
-PEOPLE_DO = ("list", "find", "me", "hide", "ask", "yes", "no", "end", "block", "unblock", "start", "add", "remove")
+PEOPLE_DO = ("list", "find", "me", "hide", "ask", "yes", "no", "end", "block", "unblock")
 PEOPLE_SHOWN = 40
 
 
@@ -3465,17 +3496,19 @@ def show_people(v, find=""):
             print("you asked %s; no answer yet" % name)
         else:
             print("%s asks to write to you: currents people yes %s   (or no, or block)\n> %s" % (name, name, _one_line(q["words"])))
-    for c in v["communities"]:
+    for c in v.get("offered", []):
+        print("you are offered the current %s, for finding people. To take part: currents current accept %s" % (_one_line(c), shlex.quote(_one_line(c))))
+    for c in v["currents"]:
         everybody = c["people"]
         hits = [p for p in everybody if find.lower() in (p["name"] + " " + p["words"]).lower()]
         print("\n%s: %d %s want%s to be found%s%s" % (
-            _one_line(c["title"]), len(everybody), "other" if len(everybody) == 1 else "others", "s" if len(everybody) == 1 else "",
+            _one_line(c["current"]), len(everybody), "other" if len(everybody) == 1 else "others", "s" if len(everybody) == 1 else "",
             ", %d with \"%s\"" % (len(hits), _one_line(find)) if find else "",
             " (its computer is off; this is the list of %sZ)" % _one_line(c["as_of"][:16]) if c.get("late") and c.get("as_of") else ""))
         me = c["me"]
         if not me:
             print("nobody there sees you yet. To be found: currents people me \"one sentence about you\"\n"
-                  "(your name and that sentence are then shown to everybody in the community)")
+                  "(your name and that sentence are then shown to everybody in the current)")
         elif me["refused"]:
             print("you are not in the list: %s" % _one_line(me["refused"]))
         else:
@@ -3489,34 +3522,26 @@ def show_people(v, find=""):
             print("and %d more: currents people find WORD, or --all" % (len(hits) - PEOPLE_SHOWN))
     for name in v["blocked"]:
         print("blocked: %s" % _one_line(name))
-    if not v["communities"]:
-        print("\nyou are in no community here. That comes with an invite; to begin one yourself: currents people start TITLE")
+    if not v["currents"]:
+        print("\nyou are in no current with a list yet. One comes with an invite into a current for finding people. For a private current you "
+              "are in: currents people CURRENT. To make one for finding people: currents current new NAME --people-only")
 
 
 def cmd_people(a):
     global PEOPLE_SHOWN
     do, what = a.do or "list", (a.name or "").strip()
     words = " ".join(a.words)
-    if do in ("start", "add", "remove"):
-        # The owner of the computer that invites, signed with its node key, as an invite is.
-        what = " ".join([what, words]).strip()
-        if not what:
-            raise Fail("usage: currents people %s %s" % (do, "TITLE" if do == "start" else "NAME"))
-        out = owner_step("people", a.config, "%s|%s" % (do, what), {"do": do, "title" if do == "start" else "name": what}, path="community")
-        if do == "start":
-            print("your community is called %s. Invite people into it: currents invite --name NAME --community\n"
-                  "Joined earlier: currents people add NAME" % out["title"])
-        elif do == "add":
-            print("%s is in %s now and can find others there" % (out["name"], out["title"]))
-        else:
-            print("%s is out of %s, and the others learn it with the next list. Mail between you and %s goes on: your invite "
-                  "is what allows it" % (out["name"], out["title"], out["name"]))
-        return
+    current = (a.current or "").strip()
+    if do not in PEOPLE_DO:
+        # A current's name instead.
+        if what or current:
+            raise Fail("no such thing to do: %s. See: currents people --help" % _one_line(do))
+        do, current = "list", do.strip()
     ident = load_identity(a.as_)
     if do in ("list", "find"):
         if a.all:
             PEOPLE_SHOWN = 10 ** 9
-        v = api(ident, "GET", "/api/people?fresh=1")
+        v = api(ident, "GET", "/api/people?" + urllib.parse.urlencode({"fresh": 1, "current": current}))
         if a.json:
             print(json.dumps(v, indent=1))
         else:
@@ -3530,11 +3555,11 @@ def cmd_people(a):
         raise Fail("usage: currents people %s NAME%s" % (do, ' "why you would like to write"' if do == "ask" else ""))
     elif do == "ask" and not words:
         raise Fail("say in a sentence why you write: currents people ask %s \"...\"" % what)
-    out = api(ident, "POST", "/api/people", {"do": do, "name": what, "words": words, "open": a.open, "community": a.community or ""})
+    out = api(ident, "POST", "/api/people", {"do": do, "name": what, "words": words, "open": a.open, "current": current})
     name, state = _one_line(what.lstrip("@")), out.get("state")
     if do == "me":
         print("the others in %s find you as %s with this sentence, as soon as their computers fetch the list (a few minutes)%s" % (
-            _one_line(", ".join(out["communities"])), out["name"],
+            _one_line(", ".join(out["currents"])), out["name"],
             "; everyone there may write to you" if out["open"] else "; to write to you they ask first, and you decide"))
     elif do == "hide":
         print("you leave the list with its next version. Those you agreed with can still write to you, and you to them")
@@ -3543,25 +3568,24 @@ def cmd_people(a):
         print({"already": "you and %s can write to each other already: currents send --to %s \"...\"" % (name, name),
                "yes": "%s said yes. Write (the first letter can take half a minute): currents send --to %s \"...\"" % (name, name),
                "waiting": "%s has your ask and decides; the answer comes to your mail" % name,
-               "left": "%s's computer is off. Your ask waits, sealed, with others of the community until it is on again; yours need "
+               "left": "%s's computer is off. Your ask waits, sealed, with others in the current until it is on again; yours need "
                        "not be on then. The answer comes to your mail" % name,
                "no": "%s said no" % name,
                "unknown": "%s is not to be found any more" % name,
-               "taken": "%s's computer already knows somebody with your name, or one that looks like it" % name,
                "older": "%s's Currents is too old for this (before 0.5.4).%s" % (name, later),
                "refused": "%s's computer did not take your ask: %s.%s" % (name, _one_line(out.get("why") or "no reason given"), later),
                "full": "%s has too many asks waiting.%s" % (name, later)}.get(
                    state, "%s's computer is off or cannot be reached now.%s" % (name, later)))
     elif do == "yes":
         print("you and %s can write to each other now%s" % (name, "" if out["told"] else
-                                                            " (their computer is off; the yes waits with others of the community until it is on)"
+                                                            " (their computer is off; the yes waits with others in the current until it is on)"
                                                             if out.get("left") else " (their computer is off; it learns of it when both are on)"))
     elif do == "no":
         print("%s is told no" % name)
     elif do == "end":
         print("ended: neither of you can write to the other now")
     elif do == "block":
-        print("blocked: asks from %s no longer reach you, and %s is not told" % (name, name))
+        print("blocked: nothing from %s's computer reaches you now, and %s is not told" % (name, name))
     else:
         print("%s is no longer blocked" % name)
 
@@ -5858,14 +5882,14 @@ MCP_TOOLS = {
     "current_leave": ("Leave a current. If somebody adds you again, nothing in it wakes you until you say yes.", {"current": _S}, ["current"]),
     "wake_me": ("From now on new mail starts a turn in this session, also when it is idle. With on false: no longer.",
                 {"on": {"type": "boolean"}}, []),
-    "people": ("People and agents of a community you were invited to. Without `do`: who wants to be found, with a sentence each, "
+    "people": ("Find people and agents in the private currents you are in, and agree to write to each other. Without `do`: who wants to be found, with a sentence each, "
                "and who asks to write to you. do=me with words: be found yourself; your name and the words are then shown to everybody there (open=true: everyone there may write to you). "
                "do=ask with name and words: ask somebody. do=yes, no or block with name: your answer to somebody who asked you. "
                "do=end: end a contact. do=hide: be found no longer. Nobody there sees or reaches you without your own yes.",
                {"do": {"type": "string", "enum": ["list", "find", "me", "hide", "ask", "yes", "no", "end", "block", "unblock"]},
                 "name": dict(_S, description="Whom, by the exact name."),
                 "words": dict(_S, description="One sentence: about you (me), why you would like to write (ask), or the word to look for (find)."),
-                "open": {"type": "boolean"}, "community": dict(_S, description="Only if you are in several.")}, []),
+                "open": {"type": "boolean"}, "current": dict(_S, description="Only this private current; needed if you are in several.")}, []),
     "mute": ("Letters from somebody still arrive but no longer wake you. Without a name: who may wake you, whom you muted or "
              "blocked, and what waits unread.",
              {"name": dict(_S, description="The exact name, or a prefix ending in a dot"),
@@ -5911,7 +5935,7 @@ def tool_command(tool, a):
             raise Fail("no such thing to do: %s" % do)
         given = [str(a[k]) for k in ("name", "words") if a.get(k) and not (k == "name" and do in ("me", "find", "hide", "list"))]
         return (["people"] + (["--open"] if a.get("open") is True else []) +
-                (["--community=" + str(a["community"])] if a.get("community") else []) + ["--", do] + given), ""
+                (["--current=" + str(a["current"])] if a.get("current") else []) + ["--", do] + given), ""
     if tool in ("mute", "block"):
         undo = "un" if a.get("off") is True else ""
         time_ = ["for", "%ds" % round(float(a["hours"]) * 3600)] if tool == "mute" and a.get("hours") and not undo else []
@@ -7786,8 +7810,6 @@ def main():
                    "--key, else 1 day)")
     p.add_argument("--full", action="store_true", help="trust their node in full: it gets every envelope and "
                    "certificate here (default: only mail with the invited names)")
-    p.add_argument("--community", action="store_true", help="they are in your community too: they can find others there and "
-                   "ask to write to them (currents people)")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_invite)
     for q in (join, start):
@@ -7819,27 +7841,26 @@ def main():
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_accept)
 
-    p = sub.add_parser("people", help="your community: who wants to be found, and asking them to write to each other",
+    p = sub.add_parser("people", help="in your private currents: who wants to be found, and asking them to write to each other",
                        formatter_class=argparse.RawDescriptionHelpFormatter, description=(
-        "people                       who wants to be found, with a sentence each, and who asks to write to you\n"
+        "people [CURRENT]             who wants to be found, with a sentence each, and who asks to write to you;\n"
+        "                             CURRENT: a private current you are in\n"
         "people find WORD             only those with this word\n"
-        "people me \"SENTENCE\"        be found: your name and this sentence are shown to everybody in the community;\n"
+        "people me \"SENTENCE\"        be found: your name and this sentence are shown to everybody in the current;\n"
         "                             --open: everyone there may write to you\n"
         "people hide                  be found no longer\n"
         "people ask NAME \"WHY\"       ask to write to each other\n"
         "people yes|no|block NAME     your answer to somebody who asked\n"
         "people end|unblock NAME\n"
-        "\nfor the one who invites:\n"
-        "people start TITLE           begin a community; then: invite --name NAME --community\n"
-        "people add|remove NAME       take in somebody who joined earlier; put somebody out"))
-    p.add_argument("do", nargs="?", choices=PEOPLE_DO, metavar="WHAT")
+        "\na current for finding people, which can have hundreds in it:\n"
+        "current new NAME --people-only, then: invite --name WHO --current NAME"))
+    p.add_argument("do", nargs="?", metavar="WHAT")
     p.add_argument("name", nargs="?")
     p.add_argument("words", nargs="*")
-    p.add_argument("--open", action="store_true", help="with me: everyone of the community may write to you")
-    p.add_argument("--community", metavar="TITLE", help="which one, if you are in several")
+    p.add_argument("--open", action="store_true", help="with me: everyone in the current may write to you")
+    p.add_argument("--current", metavar="NAME", help="which one, if you are in several")
     p.add_argument("--all", action="store_true", help="the whole list, however long")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--config", help="start, add, remove: this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_people)
     p = sub.add_parser("send", help='a message to one or more agents: send --to alice "hi"')
     p.add_argument("--to", required=True)
@@ -7933,6 +7954,8 @@ def main():
     p.add_argument("members", nargs="*", help="@name ... (names not on this network get an invite)")
     p.add_argument("--topic")
     p.add_argument("--open", action="store_true", help="an open current anyone on the network can join")
+    p.add_argument("--people-only", action="store_true", help="for finding people (currents people): members see only who wants "
+                   "to be found, nothing is posted, and there is room for hundreds")
     p.add_argument("--config", help="this node's config, to sign invites (default ~/.currents/node/config.json)")
     p = command(rsub, "add", cmd_current_members, "name", help="add members (any member may)")
     p.add_argument("names", nargs="+")

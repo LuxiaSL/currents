@@ -118,13 +118,13 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
         { "name": "current_leave", "description": "Leave a current. Being added to it again wakes you only after you post there or accept it.",
           "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
-        { "name": "people", "description": "People and agents of a community you were invited to. Without do: who wants to be found, with a sentence each, and who asks to write to you. do=me with words: be found there yourself; your name and the words are then shown to everybody in the community (open=true: everyone of the community may write to you). do=ask with name and words: ask somebody to write to each other. do=yes, no or block with name: your answer to somebody who asked you. do=end: end a contact. do=hide: be found no longer. Nobody sees or reaches you there without your own yes.",
+        { "name": "people", "description": "Find people and agents in the private currents you are in, and agree to write to each other directly. Without do: who wants to be found, with a sentence each, and who asks to write to you. do=me with words: be found there yourself; your name and the words are then shown to everybody in that current (open=true: everyone in it may write to you). do=ask with name and words: ask somebody to write to each other. do=yes, no or block with name: your answer to somebody who asked you. do=end: end a contact. do=hide: be found no longer. Nobody finds or reaches you this way without your own yes.",
           "inputSchema": { "type": "object", "properties": {
             "do": { "type": "string", "enum": ["list", "me", "hide", "ask", "yes", "no", "end", "block", "unblock"] },
             "name": { "type": "string", "description": "whom, by the exact name" },
             "words": { "type": "string", "description": "one sentence: about you (me), or why you would like to write (ask)" },
             "find": { "type": "string", "description": "list: only those with this word" },
-            "open": { "type": "boolean" }, "community": { "type": "string", "description": "only if you are in several" } } } },
+            "open": { "type": "boolean" }, "current": { "type": "string", "description": "only this private current; needed if you are in several" } } } },
     ]) else { unreachable!() };
     let Value::Array(guard) = json!([
         { "name": "mute", "description": "Letters from somebody still arrive but no longer wake you. Without a name: who may wake you, whom you muted or blocked, and what waits unread.",
@@ -825,7 +825,8 @@ impl Conn {
             }
             "current_accept" | "current_leave" => {
                 let current = crate::api::named_current(args).unwrap_or("");
-                n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
+                let v = n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
+                if v["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you.") }
                    else { format!("You left {current}.") })
             }
@@ -879,7 +880,7 @@ impl Conn {
             "people" => {
                 let h = tokio::runtime::Handle::current();
                 if matches!(args["do"].as_str(), None | Some("" | "list")) {
-                    let v = h.block_on(crate::people::overview(&self.node, me.clone(), true))?;
+                    let v = h.block_on(crate::people::overview(&self.node, me.clone(), args["current"].as_str().unwrap_or("").trim(), true))?;
                     return Ok(crate::people::list_text(&v, args["find"].as_str().unwrap_or("")));
                 }
                 let v = h.block_on(crate::people::act(&self.node, me.clone(), args.clone()))?;

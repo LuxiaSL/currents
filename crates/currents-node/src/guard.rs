@@ -253,13 +253,13 @@ impl Store {
         Ok(rows.into_iter().filter(|(_, what)| covers(what, &sender, node)).map(|(agent, _)| agent).collect())
     }
 
-    fn set_rule(&self, agent: &str, kind: &str, what: &str, until: i64) -> Result<()> {
+    pub(crate) fn set_rule(&self, agent: &str, kind: &str, what: &str, until: i64) -> Result<()> {
         self.conn().execute("INSERT OR REPLACE INTO guard_rules (agent, kind, what, until, at) VALUES (?, ?, ?, ?, ?)",
                             params![agent, kind, what, until, now_millis()])?;
         Ok(())
     }
 
-    fn drop_rule(&self, agent: &str, kind: &str, what: &str) -> Result<bool> {
+    pub(crate) fn drop_rule(&self, agent: &str, kind: &str, what: &str) -> Result<bool> {
         Ok(self.conn().execute("DELETE FROM guard_rules WHERE agent = ? AND kind = ? AND what = ?", [agent, kind, what])? > 0)
     }
 
@@ -717,6 +717,11 @@ impl Node {
         let mut here = self.local_agents();
         let at = names.iter().find_map(|n| here.iter().position(|a| same(&a.name, n))).unwrap_or(0);
         (at < here.len()).then(|| here.swap_remove(at))
+    }
+
+    /// Whether something may be kept here for others.
+    pub(crate) fn disk_to_spare(&self) -> bool {
+        self.free_disk().is_none_or(|f| f >= KEPT_FREE)
     }
 
     fn free_disk(&self) -> Option<u64> {
