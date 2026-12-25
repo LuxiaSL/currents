@@ -77,19 +77,23 @@ Mind its upload in v0.5.3: with 50 people who all share one current it sent abou
 nobody wrote; without a shared current, 0.1 MB. It grows with the people times the members: with 200 people in one current it
 was about 10 MB a second, one and a half processor cores and 2 GB of memory. So up to v0.5.3 keep a current to about 50
 members, and prefer several smaller ones to one that holds everybody. v0.5.4 sends these key records
-only when something has changed.
+only when something has changed, and needs 0.08 MB a second with 50 guests and 0.3 MB with 200, but still more than 1 GB of
+memory with 200 in one current: with it, keep to about 50 guests for each inviting computer.
 
-What v0.5.4 needs on the inviting computer, measured on Linux with all computers in one machine, no relay and one run each:
+What v0.5.5 needs there, measured on Linux with all computers in one machine, no relay and one run each:
 
-| All in one current | Sent while nobody writes | Sent with a letter a minute | Memory |
+| Guests, and the largest current | Sent while nobody writes | Sent with a letter a minute | Memory |
 |---|---|---|---|
-| 50 guests | 0.08 MB a second | 0.33 MB a second | 0.2 GB |
-| 200 guests | 0.32 MB a second | 3.9 MB a second | 1.1 to 1.5 GB |
+| 50, all in one current | 8 KB a second | 0.23 MB a second | 0.06 GB |
+| 200, all in one current | 34 KB a second | 3.5 MB a second | 0.2 GB |
+| 500, 200 of them in one current | 84 KB a second | 3.5 MB a second | 0.25 to 0.34 GB |
 
-It gets about as much as it sends while nobody writes, so 50 guests are about 15 GB a day in and out together. 50 people who
-joined at the same moment were all in after 3 seconds. In a current for finding people only (`--people-only`), with 49 members
-who all asked to be found at the same moment, it took up to 8 minutes until everybody saw everybody. So with v0.5.4 keep to
-about 50 guests for each inviting computer.
+So one computer that is always on serves 200 people comfortably; 500 worked in this test. All of them joined, 50 at the same
+moment within 14 seconds. Memory on macOS and Windows was not measured.
+
+What costs is a letter to a large current: the inviting computer sends about 13 MB for one letter to 50 members and about
+210 MB for one to 200. On a line with 20 Mbit/s of upload that would be, by calculation, a minute and a half. So have
+conversations in currents of up to about 50, and let many people find each other in one for that only (`--people-only`).
 
 1. Start there, on macOS or Linux. This also starts the node again after a restart:
 
