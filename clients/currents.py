@@ -1537,9 +1537,8 @@ def proof_nonce(at):
 def not_its_address():
     # Our own words: what the server says may come from a program in between. No line to copy that would let it through.
     at = urllib.parse.urlsplit(MAIL).netloc
-    return Fail("the node that answers at %s says that this is not its address, so another program stands in between; nothing "
-                "was sent. If the node has another port now, set CURRENTS_URL to it. If you forward this address to the node "
-                "yourself: docs/node.md, api_also" % at)
+    return Fail("the node says that %s is not its address, so something else may stand there; nothing was sent. If the node has "
+                "another port now, set CURRENTS_URL to it. If you forward the node's port yourself: docs/node.md" % at)
 
 
 def check_proof(info, nonce, expected):

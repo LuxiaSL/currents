@@ -87,8 +87,8 @@ def main():
 
         rc, out = net.client("a", "--as", "fern", "send", "--to", "moss", "the made-up secret")
         check("a letter: refused, and what to do is said", rc != 0 and "not its address" in out and "CURRENTS_URL" in out
-              and "docs/node.md, api_also" in out, out[-600:])
-        check("but no line to copy that would let the program in between through", '"api_also"' not in out and "[" not in out, out[-600:])
+              and "docs/node.md" in out, out[-600:])
+        check("but no setting that would let the program in between through", "api_also" not in out, out[-600:])
         rc, out = net.client("a", "--as", "fern", "ui", "--post")
         check("ui --post: refused", rc != 0 and "not its address" in out, out[-300:])
 
