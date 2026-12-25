@@ -3,7 +3,8 @@
 //!
 //! - the agents the guest was invited to: `share` in the trust file, and their own sessions (moss.tests for moss),
 //! - an agent that has itself written to the guest, or added it to a current: writing back is a yes,
-//! - in a private current, its members of today. A guest makes only agents of the two kinds above members (`current_state`).
+//! - in a private current, and in an open one that somebody other than a guest made and the guest is a member of, the
+//!   members of today. A guest makes only agents of the two kinds above members (`current_state`).
 //!
 //! Every other agent here is taken out of the letter's audience, so it neither sees the letter nor is woken. A letter that
 //! then has no reader left here is refused, and the guest's node is told that it was, but not who else is here.
@@ -81,6 +82,14 @@ impl Node {
         }
         let current = meta.current.as_deref().filter(|c| *c == o.header.thread);
         let state = current.map(|c| self.current_state(c)).transpose()?.flatten();
+        let by_guest = |name: &str| members.scoped.iter().filter_map(|s| members.scope(&parse_key(&s.key).ok()?))
+            .any(|g| g.names.iter().any(|e| entry_covers(e, name)));
+        // Who only reads along in an open current is no member of it, and gets nothing from guests.
+        let talk = state.as_ref().filter(|s| match s.kind {
+            Kind::Private => true,
+            Kind::Open => s.is_member(&o.header.from) && s.creator.as_deref().is_some_and(|c| !by_guest(c)),
+            Kind::Dm => false,
+        });
         let audience: HashSet<&str> = o.header.audience.iter().map(|k| k.trim_end_matches('=')).collect();
         let (mut out, mut reached) = (HashSet::new(), false);
         for a in self.reader_agents(&self.agents()).iter().filter(|a| self.is_here(a)) {
@@ -88,7 +97,7 @@ impl Node {
             if !audience.contains(key.as_str()) {
                 continue;
             }
-            let member = state.as_ref().is_some_and(|s| s.kind == Kind::Private && s.is_member(&a.name));
+            let member = talk.is_some_and(|s| s.is_member(&a.name));
             if member || self.may_write_to(&guest, a)? { reached = true } else { out.insert(key); }
         }
         if out.is_empty() {
@@ -345,6 +354,56 @@ mod tests {
         // Removed here; the guest's node has not heard of it.
         n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["h.heron"] })).unwrap();
         assert_eq!(n.readers(&post("hello again")), ["moss"]);
+    }
+
+    #[test]
+    fn in_an_open_current_made_here_a_guest_reaches_its_members_only() {
+        let n = net();
+        n.mac.new_current(&n.moss, "town", &["dana".into(), "h.heron".into()], "", true).unwrap();
+        sync(&n.mac, &n.pod);
+        let post = |current: &str, text: &str| {
+            let p = n.pod.current_send(&n.dana, current, json!({ "text": text }), None).unwrap();
+            give(&n.pod, &n.mac, &p).unwrap();
+            p
+        };
+        assert_eq!(n.readers(&post("h.bob/town", "hello")), ["moss", "tests", "heron"], "h.pickle only reads along");
+        n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/town", "members": ["dana"] })).unwrap();
+        assert_eq!(n.readers(&post("h.bob/town", "hello again")), ["moss", "tests"], "the guest is no member any more");
+        // One that the guest made: members it may not write to get nothing, whoever added them.
+        n.pod.new_current(&n.dana, "square", &["h.bob".into()], "", true).unwrap();
+        sync(&n.pod, &n.mac);
+        n.mac.current_add(&n.moss, "dana/square", &["h.heron".into()]).unwrap();
+        assert_eq!(n.readers(&post("dana/square", "hello")), ["moss", "tests"]);
+    }
+
+    /// Nothing that goes back to a guest names an agent it may not write to: no receipt, nor any answer in sync.
+    #[test]
+    fn no_receipt_and_no_answer_names_another_agent() {
+        let n = net();
+        let refused = n.letter("h.heron").0;
+        // Sealed for h.heron too: the guest's node takes it for a member.
+        n.pod.new_current(&n.dana, "pizza", &["h.bob".into(), "h.heron".into()], "", false).unwrap();
+        sync(&n.pod, &n.mac);
+        let post = n.pod.current_send(&n.dana, "dana/pizza", json!({ "text": "hello" }), None).unwrap();
+        assert!(n.pod.receipt_readers(&post.row).contains(&"h.heron".into()));
+        give(&n.pod, &n.mac, &post).unwrap();
+        let owed = |p: &Posted| -> Vec<String> {
+            n.mac.store.conn().prepare("SELECT agent FROM receipts_waiting WHERE of = ? ORDER BY agent").unwrap()
+                .query_map([&p.row.env_id], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(owed(&post), ["h.bob"]);
+        assert!(owed(&refused).is_empty());
+        let row = n.mac.store.row_of(&post.row.env_id).unwrap().unwrap();
+        assert_eq!(n.mac.receipt_readers(&row), ["h.bob"]);
+        let network = n.mac.members.read().unwrap().network.clone();
+        for ask in [json!("certs"), json!("days"), json!({ "receipts": { "ack": [] } }), json!({ "get": { "ids": [refused.row.env_id] } }),
+                    json!({ "certsfor": { "issuer": fmt_key(&n.mac.me()) } })] {
+            let raw = crate::net::answer(&n.mac, &n.pod.me(), &serde_json::to_vec(&(&network, &ask)).unwrap()).unwrap();
+            let raw = String::from_utf8(raw).unwrap();
+            for name in ["h.heron", "h.pickle"] { assert!(!raw.contains(name), "{ask}: {name}"); }
+            if ask.get("receipts").is_some() { assert!(raw.contains("h.bob"), "the receipt of who got it is there: {raw}"); }
+        }
+        assert!(!NOT_INVITED.contains("h."));
     }
 
     #[test]
