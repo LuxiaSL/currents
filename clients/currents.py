@@ -675,8 +675,11 @@ def nobody_there(key):
 
 def session_runs(book, key):
     s = book["sessions"].get(key) or {}
-    if key.startswith("codex:") and any(t.get("id") == key[6:] and waiter_pid(n, "push") for n, t in attached_targets().items()):
-        return True  # mail starts a turn in it at any time
+    if key.startswith("codex:"):
+        mine = [n for n, t in attached_targets().items() if t.get("id") == key[6:] and not t.get("by_itself")]
+        if any(waiter_pid(n, "push") for n in mine):
+            return True  # attached by hand: mail starts a turn in it at any time
+        return time.time() - s.get("seen", 0) < SESSION_IDLE  # nobody says when a thread is closed for good
     if key.startswith("claude-code:") or s.get("pids"):
         return any(proc_start(int(p)) == t != "" for p, t in s.get("pids", {}).items() if p.isdigit())
     return time.time() - s.get("seen", 0) < SESSION_IDLE
@@ -736,7 +739,7 @@ def seen_session(book, key, pid=None, goes_on=None):
     if pid:
         pids[str(pid)] = proc_start(pid)
     s["pids"] = pids
-    if time.time() - s.get("seen", 0) > 60:
+    if time.time() - s.get("seen", 0) > 60 or key.startswith("codex:"):
         s["seen"] = int(time.time())
     if key.startswith("claude-code:"):
         s["config"] = claude_dir()  # whose hooks wake it
@@ -769,6 +772,10 @@ def take_name(book, name, key, own):
                     x["own"] = False
         book["sessions"].setdefault(key, {}).pop("had", None)
     book["names"][name] = {"session": key, "own": own}
+    # What woke the session that had the name goes with that session: its letters are this one's now.
+    t = attached_targets().get(name)
+    if t and t.get("harness") == "codex" and key != "codex:" + str(t.get("id")):
+        change_notify_state(lambda state: state.get("attached", {}).pop(name, None))
 
 
 def identities_here():
@@ -4829,6 +4836,7 @@ def wake_thread(ident, thread):
     if t and t.get("id") == thread:
         target = t  # attached before, by hand perhaps: only its waiter is gone
     else:
+        target["by_itself"] = True  # after a day without mail its name is free for another session
         target.update({"home": codex_home()} if codex_home() else {})
         if not hasattr(socket, "AF_UNIX"):
             target["via"] = "queue"

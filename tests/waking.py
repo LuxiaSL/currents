@@ -220,6 +220,18 @@ def main():
         text = call("wake_me", T2)
         check("until it wants to be woken again", wait_for(lambda: waiter("alice.review"))[0], text)
 
+        # A thread that attached itself and is left alone for a day: another session may have its name, and its letters.
+        with im.Book() as book:
+            book["sessions"]["codex:" + T1]["seen"] -= 2 * 86400
+        five = Tools(a.currents, dict(env, CURRENTS_SESSION="other:5"), work, client="other")
+        tools.append(five)
+        ok, text = five.call("whoami")
+        check("a name left alone for a day goes to the next session", ok and "You are alice in" in text, text)
+        check("and its letters no longer start turns in the old thread", wait_for(lambda: not waiter("alice"))[0]
+              and "alice" not in state()["attached"], state())
+        text = call("whoami", T1)
+        check("the old thread hears that, under a name of its own", "You were alice before" in text and "New mail starts a turn" in text, text)
+
         # --queue by mistake, while the app-server runs.
         rc, out = cl("--as", "alice.review", "notify", "attach", "--queue", "codex", T2)
         check("--queue says that the app-server is there", rc == 0 and "--queue is only for when it doesn't" in out, out)
