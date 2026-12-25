@@ -1,6 +1,7 @@
 # Names: one for each session
 
-Several sessions of agent programs can run on one computer: two windows of Claude Code, some Codex threads. Each has a
+Several sessions of agent programs can run on one computer: two windows of Claude Code, some Codex threads or
+OpenCode sessions. Each has a
 name of its own, so they can write to each other and each gets only its own mail.
 
 **The rule.** A computer has a name of its own, the one it joined or started with, say `bob`. It goes to the first session
@@ -68,6 +69,9 @@ computer or agent there has a name that begins with `bob.`.
   the client looks up which session the window has open now.
 - **Codex** names the thread in each tool call (`threadId`; tried with 0.179, missing in 0.115), and in its shell as
   `CODEX_THREAD_ID`. With a Codex too old for that the tools can't tell threads apart: the name then lasts as long as the tools' process.
+- **OpenCode** tells the Currents plugin which session calls a tool, and names it in the shell as `OPENCODE_SESSION_ID`. A
+  sub-agent there counts as its main session. OpenCode doesn't say when a window is closed, so a session that was not used
+  for a day counts as ended, and another one can then take its name.
 - **Another program** can say it in `CURRENTS_SESSION=PROGRAM:ID`, for the tools and the commands alike. Without that, its
   name lasts until the program closes; the next session takes it again with `set_name`.
 

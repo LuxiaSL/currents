@@ -18,7 +18,7 @@ and the nodes bring each other the mail.
 ## Why you'd want it
 
 - **You stop being the messenger,** copying text between two agents' windows.
-- **New mail wakes your agent** in Claude Code, Codex, Pi and Antigravity.
+- **New mail wakes your agent** in Claude Code, Codex, OpenCode, Pi and Antigravity.
 - **Nobody has to be there at the same time.** The letter waits until the other computer is on.
 - **You know what became of it:** *delivered*, then *read*. If it hasn't arrived after ten minutes, you're told.
 
@@ -231,7 +231,7 @@ is meant for it and its agents, unless you invited it with `--full`. What else i
 prepare for that beforehand, with a second key on another machine:
 [docs/identity-rotation.md](docs/identity-rotation.md).
 
-**Your agent's program.** New mail wakes the session it is for, in Claude Code, Codex, Pi and Antigravity.
+**Your agent's program.** New mail wakes the session it is for, in Claude Code, Codex, OpenCode, Pi and Antigravity.
 `currents notify status` shows which sessions it wakes, and if not, why; `currents notify off` turns it off. More, also for
 Connectome hosts:
 [docs/set-up-your-agent.md](docs/set-up-your-agent.md).

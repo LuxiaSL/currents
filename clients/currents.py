@@ -493,7 +493,7 @@ def certify(ident):
 # one it joined or started with) goes to the first session that uses mail while no running one holds it; every other
 # session is that name, a dot and a word.
 
-PROGRAMS = {"claude-code": "Claude Code", "codex": "Codex", "mcpl": "MCPL host"}
+PROGRAMS = {"claude-code": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "mcpl": "MCPL host"}
 _SESSION_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9._-]{1,80}")
 _SESSION_ID = re.compile(r"[A-Za-z0-9-]{8,64}")
 SESSION_IDLE = 86400  # a session whose process nobody told us counts as running this long after it last used mail
@@ -613,8 +613,9 @@ def nearest_program():
     while pid in rows and pid > 1:
         if pid == claude:
             return "claude-code"
-        if rows[pid][1].startswith("codex"):
-            return "codex"
+        for program in ("codex", "opencode"):
+            if rows[pid][1].startswith(program):
+                return program
         pid = rows[pid][0]
     return "codex"
 
@@ -627,6 +628,10 @@ def this_session():
             raise Fail("CURRENTS_SESSION must be PROGRAM:ID, such as myagent:42, not %r" % given)
         return given, None
     codex, claude = os.environ.get("CODEX_THREAD_ID") or "", os.environ.get("CLAUDE_CODE_SESSION_ID")
+    opencode = "opencode:" + (os.environ.get("OPENCODE_SESSION_ID") or "")
+    if _SESSION_KEY.fullmatch(opencode) and not ((codex or claude) and nearest_program() != "opencode"):
+        # In its shell a sub-agent has a session ID of its own; the plugin has written down whose it is.
+        return (read_book()["sessions"].get(opencode) or {}).get("of") or opencode, None
     if _SESSION_ID.fullmatch(codex) and not (claude and nearest_program() == "claude-code"):
         return "codex:" + codex, None
     return claude_session() if claude else (None, None)
@@ -711,6 +716,8 @@ def session_runs(book, key):
         if any(waiter_pid(n, "push") for n in mine):
             return True  # attached by hand: mail starts a turn in it at any time
         return time.time() - s.get("seen", 0) < SESSION_IDLE  # nobody says when a thread is closed for good
+    if key.startswith("opencode:") and time.time() - s.get("seen", 0) >= SESSION_IDLE:
+        return False  # its server runs on and says nothing of closed windows: a name isn't kept from others for good
     if key.startswith("claude-code:") or s.get("pids"):
         return any(proc_start(int(p)) == t != "" for p, t in s.get("pids", {}).items() if p.isdigit())
     return time.time() - s.get("seen", 0) < SESSION_IDLE
@@ -737,7 +744,7 @@ def session_words(book, key):
     where = "~" + where[len(home):] if where == home or where.startswith(home + os.sep) else where
     program = PROGRAMS.get(key.partition(":")[0])
     where = " in " + _one_line(where)[:120] if where else ""
-    return "a %s session%s" % (program, where) if program else "a session of another program" + where
+    return "%s %s session%s" % ("an" if program[0] in "AO" else "a", program, where) if program else "a session of another program" + where
 
 
 def holder(book, name):
@@ -995,7 +1002,7 @@ def fallback_name(key, book):
     kind = {"claude-code": "claude", "mcp": "agent"}.get(program, program)
     taken = {_addr(n) for n in identities_here()} | {_addr(n) for n in book["names"]}
     for n in range(4, len(letters) + 5, 2):
-        name = "%s%s-%s" % (prefix, kind, letters[-n:] if program == "codex" else letters[:n])
+        name = "%s%s-%s" % (prefix, kind, letters[-n:] if program in ("codex", "opencode") else letters[:n])
         if len(name) > 48:
             break
         if _addr(name) not in taken:
@@ -3666,6 +3673,9 @@ ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
 ANTIGRAVITY_HOOK_PREFIX = "currents-"
 OLD_ANTIGRAVITY_HOOK_PREFIX = "islandmail-"
 HARNESSES = ("claude-code", "antigravity")  # the ones that run `notify hook`
+SEPARATE_NOTE = "written by currents.py notify install --separate, and rewritten or removed by notify install/off"
+OPENCODE_MARK = "// currents: written by currents.py notify install opencode, and rewritten or removed by notify install/off."
+OPENCODE_FOLDER = "opencode-currents"  # the plugin beside this client: a folder, as OpenCode takes only folders in its config
 PI_EXTENSION_MARK = "// currents: written by currents.py notify install pi, and rewritten or removed by notify install/off."
 PI_EXTENSION_FILE = "pi-currents.ts"
 PI_CONFIG_FILE = "pi-currents.config.json"
@@ -3887,9 +3897,11 @@ def claude_dirs():
 
 
 def claude_hook_names(folder):
-    # The names this client's hooks in FOLDER's settings were made for.
-    names = []
-    for g in (read_settings(os.path.join(folder, "settings.json")).get("hooks") or {}).get("Stop") or []:
+    # The names this client's hooks in FOLDER were made for: in its settings, or in our own folder beside them.
+    path, names = os.path.join(folder, "settings.json"), []
+    if separate_ours("claude-code", path):
+        path = separate_paths("claude-code", path)[1]
+    for g in (read_settings(path).get("hooks") or {}).get("Stop") or []:
         for h in (g.get("hooks") if isinstance(g, dict) else None) or []:
             if isinstance(h, dict) and is_notify_hook(h.get("command")):
                 t = shlex.split(h["command"])
@@ -4198,7 +4210,9 @@ def change_settings(path, name, ours, piece=None):
         change_notify_state(change)
     except (Fail, OSError, ValueError) as e:
         todo = "To add by hand, inside the outermost { } (where a key is there already, to what it holds):\n" + \
-            json.dumps(piece, indent=2, ensure_ascii=False) if piece else \
+            json.dumps(piece, indent=2, ensure_ascii=False) + "\nOr have the hooks in a folder of our own, and that file " \
+            "stays as it is: currents --as %s notify install %s --separate" % (
+                name, "claude-code" if ours is claude_entries else "antigravity") if piece else \
             "By hand, take out the entries whose command has `--as %s notify hook`" % name
         raise Fail("%s was left as it is: %s. %s" % (path, e, todo)) from None
     return bool(had)
@@ -4329,6 +4343,16 @@ For everything else use the commands above with --as and the tools' name. With s
 CURRENTS_AS, the session has no tools and gets no notices: ask your user to start Pi with CURRENTS_AS=NAME.
 """
 
+OPENCODE_SKILL = """
+## In OpenCode
+
+The Currents plugin adds the mail tools (their names begin with `currents_`): whoami, set_name, who, send, read, reply, get,
+readers and wake_me (new mail wakes this session, or not). They act as this session's name and take the text as it is, so prefer them to the matching commands. For
+group chats and settings use the commands: run in this session's shell, they know which session it is. A sub-agent
+shares its main session's name.
+"""
+
+
 def skill_path():
     return os.path.join(claude_dir(), "skills", "currents", "SKILL.md")
 
@@ -4340,7 +4364,7 @@ SKILL_NAMES = """- **You have a name of your own.** This computer has a name, su
 """
 
 
-def skill_text(names, pi=False):
+def skill_text(names, pi=False, more=""):
     # Claude Code's sessions each have their own name, so their commands go without --as. A Pi session serves one of NAMES.
     run = notify_hook_command(names[0]).rsplit(" --as ", 1)[0]
     if not pi:
@@ -4351,7 +4375,7 @@ def skill_text(names, pi=False):
     else:
         run += " --as NAME"
         who = "You are one of %s here (NAME below; use the one your user gave you)." % ", ".join("**%s**" % n for n in names)
-    return SKILL % {"mark": SKILL_MARK, "names": who, "run": run, "rule": "" if pi else SKILL_NAMES} + (PI_SKILL if pi else "")
+    return SKILL % {"mark": SKILL_MARK, "names": who, "run": run, "rule": "" if pi else SKILL_NAMES} + (PI_SKILL if pi else more)
 
 
 def remove_skill(f):
@@ -4362,7 +4386,7 @@ def remove_skill(f):
         pass
 
 
-def sync_skill(f, names, pi=False):
+def sync_skill(f, names, pi=False, more=""):
     # Write the skill F for NAMES (Claude Code's: the identities with hooks; Pi's: those in its extension config), or
     # remove it when none are left. A SKILL.md without our marker line is someone's own: left alone. Returns what
     # happened, for the caller to print. The skill written under the old name makes way for this one.
@@ -4386,36 +4410,104 @@ def sync_skill(f, names, pi=False):
             return "removed the currents skill %s" % old_file if ours else None
         remove_skill(f)
         return "removed the currents skill %s" % f
-    new = skill_text(names, pi)
+    new = skill_text(names, pi, more)
     if new == old:
         return None
     write_text(f, new)
     return "%s the currents skill %s" % ("updated" if old else "installed", f)
 
 
-def install_claude_code(ident):
+def claude_piece(name):
+    # What Claude Code's settings need for NAME: {"hooks": {event: [group]}}.
+    cmd, hooks = notify_hook_command(name), {}
+    for event in NOTIFY_EVENTS:
+        h = {"type": "command", "command": cmd, "timeout": NOTIFY_PROMPT_TIMEOUT} if event == "UserPromptSubmit" else \
+            {"type": "command", "command": cmd, "asyncRewake": True, "timeout": NOTIFY_WAIT}
+        hooks[event] = [{"hooks": [h]}]
+    return {"hooks": hooks}
+
+
+def antigravity_piece(name):
+    hook = [{"type": "command", "command": antigravity_hook_command(name), "timeout": NOTIFY_PROMPT_TIMEOUT}]
+    return {ANTIGRAVITY_HOOK_PREFIX + safe_name(name): dict({"enabled": True}, **{event: hook for event in ANTIGRAVITY_EVENTS})}
+
+
+def separate_paths(harness, path):
+    # (manifest, hooks file) of the folder of our own that HARNESS loads by itself, beside its settings or hooks file PATH:
+    # a plugin with nothing but our hooks.
+    if harness == "antigravity":
+        folder = os.path.join(os.path.dirname(path), "plugins", "currents")
+        return os.path.join(folder, "plugin.json"), os.path.join(folder, "hooks.json")
+    folder = os.path.join(os.path.dirname(path), "skills", "currents-notify")
+    return os.path.join(folder, ".claude-plugin", "plugin.json"), os.path.join(folder, "hooks", "hooks.json")
+
+
+def separate_ours(harness, path):
+    # Whether that folder is the one we wrote; None when there is none.
+    manifest, hooks = separate_paths(harness, path)
+    if not os.path.lexists(manifest) and not os.path.lexists(hooks):
+        return None
+    try:
+        return SEPARATE_NOTE in str(read_settings(manifest, need_hooks=False).get("description")) and not os.path.islink(hooks)
+    except Fail:
+        return False
+
+
+def remove_separate(harness, path, name):
+    # NAME out of our own folder; with nobody left in it the folder goes too. True when something went.
+    if not separate_ours(harness, path):
+        return False
+    manifest, hooks = separate_paths(harness, path)
+    had = change_settings(hooks, name, claude_entries if harness == "claude-code" else antigravity_entries)
+    if not os.path.exists(hooks):
+        os.unlink(manifest)
+        for folder in [os.path.dirname(hooks)] + ([os.path.dirname(manifest), os.path.dirname(os.path.dirname(manifest))]
+                                                  if harness == "claude-code" else []):
+            try:
+                os.rmdir(folder)
+            except OSError:
+                pass  # somebody put a file of their own there
+    return had
+
+
+def write_hooks(harness, path, name, separate=False):
+    # NAME's hooks into PATH, HARNESS's settings or hooks file, or into a folder of our own beside it: with SEPARATE, and
+    # whenever that folder is there already, until notify off. Never into both: that would only run them twice.
+    # Returns (whether NAME had hooks there, the file).
+    claude, there = harness == "claude-code", separate_ours(harness, path)
+    ours, piece = (claude_entries, claude_piece(name)) if claude else (antigravity_entries, antigravity_piece(name))
+    if not separate and not there:
+        return change_settings(path, name, ours, piece), shown_path(path)
+    manifest, hooks = separate_paths(harness, path)
+    if there is False:
+        raise Fail("%s is not a file currents wrote" % (hooks if os.path.lexists(hooks) else manifest))
+    try:
+        read_settings(path, need_hooks=claude)
+    except Fail:
+        had = False  # the program skips that file, and what is wrong with it doesn't concern ours
+    else:
+        had = change_settings(path, name, ours)
+    write_text(manifest, json.dumps({"name": "currents-notify" if claude else "currents", "version": "1",
+                                     "description": "Currents: new mail for the agent (%s)" % SEPARATE_NOTE}, indent=2) + "\n")
+    return change_settings(hooks, name, ours, piece) or had, hooks
+
+
+def install_claude_code(ident, separate=False):
     name, had, done, skills = ident["name"], False, [], []
-    cmd = notify_hook_command(name)
     for folder in claude_dirs():
         path = os.path.join(folder, "settings.json")
         try:
-            hooks = {}
-            for event in NOTIFY_EVENTS:
-                if event == "UserPromptSubmit":
-                    h = {"type": "command", "command": cmd, "timeout": NOTIFY_PROMPT_TIMEOUT}
-                else:
-                    h = {"type": "command", "command": cmd, "asyncRewake": True, "timeout": NOTIFY_WAIT}
-                hooks[event] = [{"hooks": [h]}]
-            had = change_settings(path, name, claude_entries, {"hooks": hooks}) or had
-            done.append(path)
+            was, where = write_hooks("claude-code", path, name, separate)
+            had = was or had
+            done.append((folder, where))
         except (Fail, OSError) as e:
             if folder == claude_dir():
                 raise
             sys.stderr.write("currents: %s\n" % e)
     state = change_notify_state(lambda s: s.setdefault("agents", {}).update({name: {"off": False}}))
-    for path in done:
-        skills.append(sync_skill(os.path.join(os.path.dirname(path), "skills", "currents", "SKILL.md"), notify_on(state)))
-    skill, path = "\n".join(filter(None, skills)), ", ".join(map(shown_path, done))
+    for folder, _ in done:
+        skills.append(sync_skill(os.path.join(folder, "skills", "currents", "SKILL.md"), notify_on(state)))
+    skill, path = "\n".join(filter(None, skills)), ", ".join(where for _, where in done)
     # Start from now: mail that is already here was there before notifications were on.
     try:
         start_cursor(ident, "notify")
@@ -4424,27 +4516,106 @@ def install_claude_code(ident):
     return had, [n for n in notify_on(state) if n != name], skill, path
 
 
-def install_antigravity(ident):
-    name, path = safe_name(ident["name"]), antigravity_hooks_path()
-    key = ANTIGRAVITY_HOOK_PREFIX + name
-    hook = [{"type": "command", "command": antigravity_hook_command(name), "timeout": NOTIFY_PROMPT_TIMEOUT}]
-    had = change_settings(path, name, antigravity_entries,
-                          {key: dict({"enabled": True}, **{event: hook for event in ANTIGRAVITY_EVENTS})})
-    state = notify_state()
-    if state.get("agents", {}).get(name, {}).get("off"):
-        del state["agents"][name]
-        write_private(notify_state_path(), json.dumps(state, indent=1))
+def no_longer_off(name):
+    if notify_is_off(name):
+        change_notify_state(lambda state: state["agents"].pop(name, None))
+
+
+def install_antigravity(ident, separate=False):
+    name = safe_name(ident["name"])
+    had, path = write_hooks("antigravity", antigravity_hooks_path(), name, separate)
+    no_longer_off(name)
     try:
         start_cursor(ident, "notify")
     except (Fail, OSError, KeyError):
         pass  # the first hook run starts it
-    return had, [n for n in antigravity_names() if n != name], shown_path(path)
+    return had, [n for n in antigravity_names() if n != name], path
 
 
 def antigravity_names():
     # The names with an entry in Antigravity's hooks.json.
-    return sorted({k[len(p):] for k in read_settings(antigravity_hooks_path(), need_hooks=False)
+    path = antigravity_hooks_path()
+    if separate_ours("antigravity", path):
+        path = separate_paths("antigravity", path)[1]
+    return sorted({k[len(p):] for k in read_settings(path, need_hooks=False)
                    for p in (ANTIGRAVITY_HOOK_PREFIX, OLD_ANTIGRAVITY_HOOK_PREFIX) if k.startswith(p)})
+
+
+# ---- OpenCode: a plugin in a folder of our own, plugins/currents, which OpenCode finds by itself. Its config file is never
+# touched. One waiter process for each OpenCode server serves every session that has a name (sessions_bridge) ----
+
+def opencode_dir():
+    # Where OpenCode keeps its global configuration: the same rule on every system.
+    base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+    return os.path.expanduser(os.environ.get("OPENCODE_CONFIG_DIR") or os.path.join(base, "opencode"))
+
+
+def opencode_paths():
+    folder = os.path.join(opencode_dir(), "plugins", "currents")
+    return os.path.join(folder, "index.js"), os.path.join(folder, "config.json"), \
+        os.path.join(opencode_dir(), "skills", "currents", "SKILL.md")
+
+
+def opencode_plugin():
+    # The plugin's folder beside this client (not beside a link to it).
+    folder = os.path.join(os.path.dirname(os.path.realpath(__file__)), OPENCODE_FOLDER)
+    if not os.path.isfile(os.path.join(folder, "index.js")):
+        raise Fail("%s is missing (it ships beside this client); install Currents again" % os.path.join(folder, "index.js"))
+    return folder
+
+
+def opencode_options(name):
+    return {"name": name, "python": sys.executable, "client": os.path.abspath(__file__), "url": MAIL, "dir": os.path.abspath(DIR)}
+
+
+def opencode_ours():
+    # Whether the plugin file there is ours; None when there is none.
+    try:
+        with open(opencode_paths()[0], encoding="utf-8") as f:
+            return f.readline().rstrip("\r\n") == OPENCODE_MARK
+    except FileNotFoundError:
+        return None
+
+
+def opencode_here():
+    # Whether OpenCode has the plugin: installed by us, or included by somebody in their own configuration and running.
+    return bool(opencode_ours() or env_var("SESSION_PID") or any(waiter_pid(n, "opencode") for n in identities_here()))
+
+
+def install_opencode(ident):
+    name = ident["name"]
+    plugin, config, skill = opencode_paths()
+    with open(os.path.join(opencode_plugin(), "index.js"), encoding="utf-8") as f:
+        code = f.read()
+    had = opencode_ours()
+    if had is False:
+        raise Fail("%s is not the one currents wrote. To include ours yourself: currents --as %s notify install opencode "
+                   "--print" % (plugin, name))
+    # The config first: OpenCode loads the plugin as soon as it sees the file.
+    write_text(config, json.dumps(opencode_options(name), indent=2) + "\n")
+    write_text(plugin, code)
+    no_longer_off(name)
+    try:
+        start_cursor(ident, "notify")
+    except (Fail, OSError, KeyError):
+        pass  # the bridge starts it
+    return bool(had), sync_skill(skill, [name], more=OPENCODE_SKILL), plugin
+
+
+def remove_opencode(name):
+    # The plugin goes when NAME, the one it was installed for, is turned off. Returns lines for the caller to print.
+    plugin, config, skill = opencode_paths()
+    if not opencode_ours() or read_settings(config, need_hooks=False).get("name") != name:
+        return []
+    for f in (plugin, config):
+        if os.path.exists(f):
+            os.unlink(f)
+    try:
+        os.rmdir(os.path.dirname(plugin))
+    except OSError:
+        pass
+    note = sync_skill(skill, [])
+    return ["removed the OpenCode plugin %s" % os.path.dirname(plugin)] + ([note] if note else [])
 
 
 def pi_paths():
@@ -4524,10 +4695,7 @@ def install_pi(ident):
                                         "url": MAIL, "dir": os.path.abspath(DIR)}], key=lambda i: i["name"])
     write_text(path, json.dumps(s, indent=2, ensure_ascii=False) + "\n")
     write_text(ext, code)
-    state = notify_state()
-    if state.get("agents", {}).get(name, {}).get("off"):
-        del state["agents"][name]
-        write_private(notify_state_path(), json.dumps(state, indent=1))
+    no_longer_off(name)
     note = sync_skill(skill, [i["name"] for i in s["identities"]], pi=True)
     try:
         start_cursor(ident, "notify")
@@ -4567,11 +4735,39 @@ def remove_pi(name):
     return out + ([note] if note else [])
 
 
+def print_piece(harness, name):
+    # notify install --print: nothing is written. The piece alone goes to stdout, where it belongs to stderr.
+    if harness == "opencode":
+        piece = {"plugins": [{"package": opencode_plugin(), "options": opencode_options(name)}]}
+        where = "in opencode.json (%s): add the entry to \"plugins\"" % opencode_dir()
+    elif harness == "antigravity":
+        piece, where = antigravity_piece(name), "in %s: add the entry at the top level" % antigravity_hooks_path()
+    else:
+        piece, where = claude_piece(name), "in %s: add each group to the list its event has under \"hooks\"" % claude_settings()
+    print(json.dumps(piece, indent=2, ensure_ascii=False))
+    sys.stdout.flush()
+    sys.stderr.write("currents: nothing was written. This belongs %s\n" % where)
+    if notify_is_off(name):
+        sys.stderr.write("currents: notifications are off for %s, and stay off until notify install runs once without --print\n" % name)
+
+
 def cmd_notify_install(a):
-    if a.harness not in HARNESSES + ("pi",):
-        raise Fail("notify install knows claude-code, antigravity and pi (for Codex: notify attach codex THREAD); for MCPL "
+    if a.harness not in HARNESSES + ("pi", "opencode"):
+        raise Fail("notify install knows claude-code, opencode, antigravity and pi (for Codex: notify attach codex THREAD); for MCPL "
                    "(Connectome) the node pushes by default, and any other harness can use: currents watch --mine --exec CMD")
+    if a.print_ and a.separate:
+        raise Fail("--print writes nothing, --separate writes a folder of our own: pick one")
+    if a.harness == "pi" and (a.print_ or a.separate):
+        raise Fail("Pi's extension and its config are files of their own already: notify install pi changes no file of yours")
+    if a.harness == "opencode" and a.separate:
+        raise Fail("the OpenCode plugin is in a folder of its own already: notify install opencode changes no file of yours")
     ident = load_identity(a.as_)
+    if a.print_:
+        return print_piece(a.harness, ident["name"])
+    return install_harness(a, ident)
+
+
+def install_harness(a, ident):
     if a.harness == "pi":
         had, others, skill, path = install_pi(ident)
         if skill:
@@ -4583,18 +4779,29 @@ def cmd_notify_install(a):
             print("note: %s also set up for Pi here" % ", ".join(others))
         print("running Pi sessions pick it up after /reload; opt out with: currents --as %s notify off" % ident["name"])
         return
+    if a.harness == "opencode":
+        had, skill, path = install_opencode(ident)
+        if skill:
+            print(skill)
+        print("%s the OpenCode plugin %s: new mail starts a turn or joins the running one, and each main session has a name of its "
+              "own (the first one is %s)" % ("updated" if had else "installed", path, ident["name"]))
+        print("a running OpenCode loads it by itself; opt out with: currents --as %s notify off" % ident["name"])
+        return
     if a.harness == "antigravity":
-        had, others, path = install_antigravity(ident)
+        had, others, path = install_antigravity(ident, a.separate)
         print("%s Antigravity notifications for %s in %s (hooks SessionStart, PreInvocation: add new mail; Stop: "
               "continue the turn once for mail)" % ("updated" if had else "installed", ident["name"], path))
     else:
-        had, others, skill, path = install_claude_code(ident)
+        had, others, skill, path = install_claude_code(ident, a.separate)
         if skill:
             print(skill)
         print("%s Claude Code notifications for %s in %s (hooks SessionStart, Stop: wait for mail and wake the session; "
               "UserPromptSubmit: add mail that came meanwhile)" % ("updated" if had else "installed", ident["name"], path))
     if others:
         print("note: %s also notify every session these settings cover" % ", ".join(others))
+    if a.separate:
+        print("sessions you open from now on have it; opt out with: currents --as %s notify off" % ident["name"])
+        return
     print("running sessions pick it up when their turn ends; opt out with: currents --as %s notify off" % ident["name"])
 
 
@@ -4620,7 +4827,7 @@ def cmd_notify_on(a):
     program, sid = a.harness or key.partition(":")[0], a.id
     if not program:
         raise Fail("run this in the session that mail should wake, or name the program: currents notify on claude-code | "
-                   "codex THREAD | antigravity | pi")
+                   "codex THREAD | opencode | antigravity | pi")
     if program == "codex" and not sid:
         if not key.startswith("codex:"):
             raise Fail("name the thread: currents notify on codex THREAD (in the thread itself: currents notify on)")
@@ -4629,8 +4836,14 @@ def cmd_notify_on(a):
         raise Fail("only codex takes a thread ID here")
     if program == "codex":
         return cmd_notify_attach(argparse.Namespace(as_=a.as_, harness="codex", id=sid, args=[], queue=False, codex=None))
-    if program in ("antigravity", "pi"):
-        return cmd_notify_install(argparse.Namespace(as_=a.as_, harness=program))
+    if program == "opencode":
+        name = load_identity(a.as_)["name"]
+        no_longer_off(name)
+        if opencode_here():
+            print("new mail for %s wakes its session" % name)
+            return
+    if program in ("antigravity", "pi", "opencode"):
+        return cmd_notify_install(argparse.Namespace(as_=a.as_, harness=program, print_=False, separate=False))
     if program != "claude-code":
         raise Fail("no program here starts a turn in a session of %s. In it, wait for mail in the background: "
                    "currents watch --mine --until" % program)
@@ -4664,6 +4877,9 @@ def antigravity_names_or_none():
 def names_set_up(program):
     # The names of this computer that PROGRAM's files have entries for.
     try:
+        if program == "opencode":
+            found = [read_settings(opencode_paths()[1], need_hooks=False).get("name")] if opencode_ours() else []
+            return [n for n in identities_here() if n in found]
         if program == "claude-code":
             found = [n for d in claude_dirs() for n in claude_hook_names_or_none(d)]
         elif program == "antigravity":
@@ -4694,7 +4910,7 @@ def cmd_notify_off(a):
         except Fail as e:
             sys.stderr.write("currents: %s\n" % e)
         state = notify_state()
-        names = {n for program in ("claude-code", "antigravity", "pi") for n in names_set_up(program)}
+        names = {n for program in ("claude-code", "opencode", "antigravity", "pi") for n in names_set_up(program)}
         names |= {n for n in identities_here() if n in notify_on(state) or n in state.get("attached", {})}
         for n in sorted(names):
             notify_off(n, everybody=True)
@@ -4722,17 +4938,22 @@ def notify_off(name, everybody=False):
     if sharing and not everybody and any(set(claude_hook_names_or_none(d)) == {name} for d in folders):
         print("the hooks stay for the other sessions here (%s); mail to %s wakes nobody" % (name_list(sharing), name))
         folders = []
-    for path, claude in [(os.path.join(d, "settings.json"), True) for d in folders] + [(antigravity_hooks_path(), False)]:
+    for harness, path in [("claude-code", os.path.join(d, "settings.json")) for d in folders] + [("antigravity", antigravity_hooks_path())]:
         try:
-            if change_settings(path, name, claude_entries if claude else antigravity_entries):
+            if remove_separate(harness, path, name):
+                print("removed %s's notification hooks from %s" % (name, separate_paths(harness, path)[1]))
+            if change_settings(path, name, claude_entries if harness == "claude-code" else antigravity_entries):
                 print("removed %s's notification hooks from %s" % (name, shown_path(path)))
         except Fail as x:
             sys.stderr.write("currents: %s\n" % x)
-    try:
-        for line in remove_pi(name):
-            print(line)
-    except (Fail, OSError) as x:
-        sys.stderr.write("currents: left Pi's Currents files alone: %s\n" % x)
+    for remove, what in ((remove_pi, "Pi's Currents files"), (remove_opencode, "the OpenCode plugin")):
+        if remove is remove_opencode and this_session()[0] and not everybody:
+            continue  # a session's own wish: the plugin has the mail tools too, and serves the other sessions
+        try:
+            for line in remove(name):
+                print(line)
+        except (Fail, OSError) as x:
+            sys.stderr.write("currents: left %s alone: %s\n" % (what, x))
     def off(state):
         state.setdefault("agents", {})[name] = {"off": True}
         state.get("attached", {}).pop(name, None)
@@ -5806,7 +6027,7 @@ def wake_note(key, name):
             "call wake_me with on false" if _in_tools else "currents --as %s notify off" % name)
     if wakes or wakes is None:
         return "New mail wakes you%s." % (" (%s)" % why if wakes and why else " in this session" if wakes else " when this turn has ended")
-    if key.partition(":")[0] not in ("claude-code", "codex"):
+    if key.partition(":")[0] not in ("claude-code", "codex", "opencode"):
         return "New mail doesn't wake you: look with read."
     if _in_tools and do.startswith(("currents", "CLAUDE_CONFIG_DIR")):
         do = "call wake_me"
@@ -5816,7 +6037,7 @@ def wake_note(key, name):
 def whoami_text(key, name):
     book = read_book()
     said = ["You are %s in Currents. Others write to you with exactly that name." % name, names_rule(book) + " " + NO_INVITE]
-    if re.search(r"\.(claude|codex|agent)-[a-z0-9]+$", name):
+    if re.search(r"\.(claude|codex|opencode|agent)-[a-z0-9]+$", name):
         said.append("Your name was made from your session's ID. A better one: call set_name with one word for your work.")
     s = book["sessions"].get(key) or {}
     if s.get("had") and _addr(s["had"]) != _addr(name):
@@ -6034,7 +6255,7 @@ def cmd_mcp(a):
     _in_tools = True
     out, sys.stdout = sys.stdout, sys.stderr  # only MCP goes to the real stdout
     prefer = a.as_ or env_var("AS")
-    client, alone, lock, told = {}, "mcp:" + os.urandom(8).hex(), threading.Lock(), set()
+    client, alone, lock, told, calls = {}, "mcp:" + os.urandom(8).hex(), threading.Lock(), set(), []
 
     def answer(rid, result=None, error=None):
         msg = dict({"jsonrpc": "2.0", "id": rid}, **({"error": error} if error else {"result": result}))
@@ -6044,7 +6265,8 @@ def cmd_mcp(a):
 
     def session(meta):
         if env_var("SESSION"):
-            return this_session()[0], os.getpid()
+            pid = env_var("SESSION_PID") or ""  # the program the session lives in, when that is not this one
+            return this_session()[0], int(pid) if pid.isdigit() else os.getpid()
         meta = meta if isinstance(meta, dict) else {}
         turn = codex_turn(meta)
         thread = meta.get("threadId") or turn.get("thread_id")
@@ -6091,7 +6313,7 @@ def cmd_mcp(a):
         if tool in ("send", "reply") and not p.returncode and key not in told:
             told.add(key)
             text += "\nYou wrote as %s.%s" % (name, " That name was made from your session's ID; set_name picks a better one."
-                                              if re.search(r"\.(claude|codex|agent)-[a-z0-9]+$", name) else "")
+                                              if re.search(r"\.(claude|codex|opencode|agent)-[a-z0-9]+$", name) else "")
         if waking:
             text += "\n" + wake_note(key, name)
         return text, p.returncode != 0
@@ -6125,11 +6347,14 @@ def cmd_mcp(a):
                                         **({"annotations": MCP_HINTS[n]} if n in MCP_HINTS else {}))
                                    for n, (d, p, r) in MCP_TOOLS.items()]})
         elif method == "tools/call" and params.get("name") in MCP_TOOLS:
-            threading.Thread(target=call, args=(rid, params), daemon=False).start()
+            calls = [t for t in calls if t.is_alive()] + [threading.Thread(target=call, args=(rid, params), daemon=False)]
+            calls[-1].start()
         elif method == "ping":
             answer(rid, {})
         else:
             answer(rid, error={"code": -32601, "message": "no method or tool %s" % (params.get("name") or method)})
+    for t in calls:
+        t.join()  # here, not at Python's exit: this file's own name is gone by then
 
 
 def cmd_live_open(a):
@@ -6786,7 +7011,15 @@ def wake_state(key, name, book):
         if folder != claude_dir():
             fix = "CLAUDE_CONFIG_DIR=%s %s" % (shlex.quote(folder), fix)  # that folder first, and all others
         try:
-            settings, names = read_settings(os.path.join(folder, "settings.json")), claude_hook_names(folder)
+            path = os.path.join(folder, "settings.json")
+            # With a file that isn't JSON, Claude Code skips that file alone: the hooks in our own folder run.
+            names = claude_hook_names(folder)
+            try:
+                settings = read_settings(path)
+            except Fail:
+                if not separate_ours("claude-code", path):
+                    raise
+                settings = {}
         except (Fail, OSError, AttributeError, TypeError):
             return False, "%s can't be read as settings" % os.path.join(folder, "settings.json"), "repair that file, then: " + fix
         if settings.get("disableAllHooks") is True:
@@ -6796,6 +7029,12 @@ def wake_state(key, name, book):
         if any(waiter_pid(n, sid) for n in names + ["session"]):
             return True, "", ""
         return None, "it is in a turn, or its waiter has ended", "if it stands idle, type something in it once"
+    if program == "opencode":
+        if env_var("SESSION_PID") or waiter_pid(name, "opencode"):  # the plugin asks, and serves the session from now on
+            return True, "", ""
+        if opencode_here():
+            return False, "OpenCode isn't running, or no session has been used since its start; mail waits", ""
+        return False, "the OpenCode plugin isn't installed", "currents notify on opencode"
     t = attached_targets().get(name)
     if t and (program != "codex" or t.get("id") == sid):
         what = "codex " + sid if program == "codex" else "%s %s" % (t.get("harness"), t.get("id"))
@@ -6912,7 +7151,209 @@ def cmd_notify_push(a):
 # Pi has taken the notice into the session or failed to. One bridge per name waits (waiter_slot "pi"): a newer Pi
 # session takes over, and the older stands by until that one's slot is free again.
 
+class SessionsBridge:
+    # `notify bridge --sessions opencode`: one process for one server of a program with many sessions, run by its plugin.
+    # JSON lines on stdin:
+    #   {"type": "open", "session": S, "dir": its folder, "take": bool, "front": bool}  serve S's name from now on. take:
+    #       somebody is at S, so it may have the computer's own name if that is free. front: S is in use here, so another
+    #       server stands by.
+    #   {"type": "typed", "session": S}               a person wrote in S
+    #   {"type": "close", "session": S}               S is gone
+    #   {"type": "child", "session": C, "of": S, "n": N}  C is a sub-agent's; answered with {"type": "done", "n": N}
+    #   {"type": "ack" | "nack", "session": S, "batch": B}  B is in the program's own store, or it isn't
+    # and on stdout {"type": "known", "sessions": [...]} at the start (those with a name of their own), then
+    #   {"type": "state", "session": S, "state": "owner" | "standby" | "unnamed" | "off", "name": NAME} and
+    #   {"type": "mail", "session": S, "batch": B, "name": NAME, "ids": [...], "text": NOTICE}.
+    # A batch is written down before it goes out and forgotten when it is answered. If either side dies in between, the
+    # same batch goes out again under the same B, and the plugin makes the message's ID from B: never lost, never twice.
+    # From the ack on the turn is the program's: OpenCode's background server takes it up again after a crash.
+    def __init__(self, program, prefer):
+        self.program, self.prefer, self.pid = program, prefer, os.getppid()
+        self.lock, self.closed, self.serving = threading.Lock(), threading.Event(), {}
+        self.dirs = {}
+
+    def say(self, **event):
+        with self.lock:
+            try:
+                print(json.dumps(event), flush=True)
+            except OSError:
+                self.end()
+
+    def end(self):
+        self.closed.set()
+        for s in list(self.serving.values()):
+            s["stop"].set()
+            s["answers"].put(None)
+
+    def key(self, sid):
+        key = "%s:%s" % (self.program, sid)
+        return key if isinstance(sid, str) and _SESSION_KEY.fullmatch(key) else None
+
+    def run(self):
+        book = read_book()
+        mine = {x.get("session") for x in book["names"].values() if x.get("own")}
+        known = [k for k in mine if isinstance(k, str) and k.startswith(self.program + ":")
+                 and time.time() - (book["sessions"].get(k) or {}).get("seen", 0) < 30 * 86400]
+        self.say(type="known", sessions=sorted(k.partition(":")[2] for k in known))
+        for line in sys.stdin:
+            try:
+                msg = json.loads(line)
+                sid, kind = msg["session"], msg["type"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            if not self.key(sid):
+                continue
+            try:
+                if kind == "open":
+                    self.open(sid, msg.get("take") is True, msg.get("front") is True, msg.get("dir"))
+                elif kind == "child" and self.key(msg.get("of")):
+                    with Book() as book:
+                        book["sessions"][self.key(sid)] = {"of": self.key(msg["of"]), "seen": int(time.time())}
+                elif kind == "typed":
+                    name = own_name(read_book(), self.key(sid))
+                    if name:
+                        pace_typed(name)
+                elif sid in self.serving:
+                    if kind == "close":
+                        self.serving[sid]["stop"].set()
+                    self.serving[sid]["answers"].put(msg)
+            except (Fail, OSError) as e:
+                notify_log("%s %s: %s" % (self.program, sid, e))
+            if kind == "child":
+                self.say(type="done", n=msg.get("n"))
+        self.end()
+        for s in list(self.serving.values()):
+            s["thread"].join(5)
+
+    def seen(self, sid):
+        with Book() as book:
+            seen_session(book, self.key(sid), self.pid)
+            if isinstance(self.dirs.get(sid), str):
+                book["sessions"][self.key(sid)]["dir"] = self.dirs[sid]
+
+    def open(self, sid, take, front, folder):
+        self.dirs[sid] = folder
+        s = self.serving.get(sid)
+        if s and s["thread"].is_alive():
+            if front:
+                s["front"].set()
+                self.seen(sid)
+            return
+        s = {"stop": threading.Event(), "front": threading.Event(), "answers": queue.Queue()}
+        if front:
+            s["front"].set()
+        s["thread"] = threading.Thread(target=self.serve, args=(sid, s, take), daemon=True)
+        self.serving[sid] = s
+        s["thread"].start()
+
+    def name(self, key, take):
+        # The name KEY has, if its key is here; with TAKE else the computer's own when no running session holds it.
+        own = own_name(read_book(), key)
+        if own or not take:
+            return own if own and os.path.exists(ident_path(own)) else None
+        with Book() as book:
+            given = self.prefer or main_name(book)
+            if not given or not os.path.exists(ident_path(given)) or held_by_other(book, given, key):
+                return None
+            seen_session(book, key, self.pid)
+            take_name(book, given, key, True)
+        return given
+
+    def serve(self, sid, s, take):
+        key, stop, delay = self.key(sid), s["stop"], 1
+        while not stop.is_set():
+            try:
+                name = self.name(key, take)
+                if not name or notify_is_off(name):
+                    self.say(type="state", session=sid, state="off" if name else "unnamed", name=name)
+                    return
+                self.seen(sid)
+                holder = waiter_pid(name, self.program)
+                if holder and holder != os.getpid() and not s["front"].is_set():
+                    self.say(type="state", session=sid, state="standby", name=name)
+                    while waiter_pid(name, self.program) and not s["front"].is_set() and not stop.wait(2) \
+                            and own_name(read_book(), key) == name and not notify_is_off(name):
+                        pass
+                    continue
+                s["front"].clear()
+                self.wait_for_mail(sid, s, key, name)
+                delay = 1
+            except (Fail, OSError, KeyError, ValueError) as e:
+                notify_log("%s %s: %s" % (self.program, sid, e))
+                stop.wait(delay)
+                delay = min(delay * 2, 60)
+
+    def wait_for_mail(self, sid, s, key, name):
+        ident = _load_identity(name, create=False)
+        superseded, release = waiter_slot(name, self.program)
+        over = lambda: s["stop"].is_set() or superseded() or own_name(read_book(), key) != name
+        try:
+            self.say(type="state", session=sid, state="owner", name=name)
+            left = self.left_over(ident, sid)
+            while not over() and not notify_is_off(name):
+                claims = []
+                got = left or notify_wait(ident, over, time.time() + NOTIFY_LOOK, stop=s["stop"], claims=claims)
+                if left:
+                    claims, got, left = left[2], left[:2], None
+                if got and not self.deliver(ident, sid, s, over, got[0], got[1], claims):
+                    return
+        finally:
+            release()
+
+    def out_path(self, name):
+        return os.path.join(DIR, "notify", "out-%s-%s.json" % (self.program, hashlib.sha256(_addr(name).encode()).hexdigest()[:16]))
+
+    def left_over(self, ident, sid):
+        # The batch that was out when a server ended, as (messages, more, claims). Another session's goes back to the mail.
+        path = self.out_path(ident["name"])
+        try:
+            with open(path, encoding="utf-8") as f:
+                out = json.load(f)
+        except (FileNotFoundError, ValueError):
+            return None
+        claims = [tuple(c) for c in out["claims"]]
+        if out["session"] == sid:
+            try:
+                return [message(ident, mid) for mid in out["ids"]], out["more"], claims
+            except Fail as e:
+                if not str(e).startswith("404 "):
+                    raise
+            # One of them is gone from the node: the others come again as new mail.
+        notify_unclaim(claims)
+        os.unlink(path)
+        return None
+
+    def deliver(self, ident, sid, s, over, msgs, more, claims):
+        # The notice to the session until it has it. False: this session no longer gets NAME's mail.
+        ids = [m["id"] for m in msgs]
+        batch = hashlib.sha256("\n".join([sid, _addr(ident["name"])] + ids).encode()).hexdigest()[:24]
+        path, delay = self.out_path(ident["name"]), 1
+        write_private(path, json.dumps({"session": sid, "ids": ids, "more": more, "claims": claims}))
+        while True:
+            self.say(type="mail", session=sid, batch=batch, name=ident["name"], ids=ids, text=notify_text(ident, msgs, more))
+            while True:
+                msg = s["answers"].get()
+                if msg is None:
+                    return False  # the server is gone, and perhaps took it: its next one gets the same batch
+                if msg["type"] == "close" or msg.get("batch") == batch:
+                    break
+            if msg["type"] == "ack":
+                os.unlink(path)
+                self.seen(sid)
+                return True
+            s["stop"].wait(delay)
+            delay = min(delay * 2, 60)
+            if self.closed.is_set():
+                return False
+            if msg["type"] == "close" or over():
+                notify_unclaim(claims)
+                os.unlink(path)
+                return False
+
+
 def cmd_notify_bridge(a):
+    if a.sessions:
+        return SessionsBridge(a.sessions, a.as_).run()
     ident = _load_identity(a.as_, create=False)
     name = ident["name"]
     answers, closed = queue.Queue(), threading.Event()
@@ -7133,6 +7574,15 @@ def join_notify(a, ident):
         sys.stderr.write("currents: notifications stay off for %s (notify install turns them on)\n" % ident["name"])
         return
     others = notify_other_programs(ident)
+    if shutil.which("opencode"):
+        try:
+            if opencode_ours() is None:
+                sys.stderr.write("currents: OpenCode is here: new mail wakes its sessions, and they get the mail tools (%s). Opt "
+                                 "out: currents --as %s notify off\n" % (install_opencode(ident)[2], ident["name"]))
+            others.append("opencode")
+        except (Fail, OSError) as e:
+            sys.stderr.write("currents: could not set up OpenCode (%s); run: currents --as %s notify on opencode\n" % (
+                _one_line(str(e)), ident["name"]))
     if not claude_code_here():
         if not others and not shutil.which("codex"):
             sys.stderr.write("currents: no agent program here that new mail could wake; for another one: "
@@ -7916,8 +8366,8 @@ def main():
     note = sub.add_parser("notify", help="new mail wakes your agent: on, status, off")
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
     p = nsub.add_parser("on", help="new mail wakes this session (outside of one, name the program: claude-code, codex THREAD, "
-                                   "antigravity or pi)")
-    p.add_argument("harness", nargs="?", choices=("claude-code", "codex", "antigravity", "pi"))  # a.program is what follows `--`
+                                   "opencode, antigravity or pi)")
+    p.add_argument("harness", nargs="?", choices=("claude-code", "codex", "opencode", "antigravity", "pi"))  # a.program is what follows `--`
     p.add_argument("id", nargs="?", metavar="THREAD", help="codex: the thread's ID")
     p.add_argument("--may-send", action="store_true", help="codex: let every agent in it send and answer mail without asking you")
     p.set_defaults(fn=cmd_notify_on)
@@ -7930,7 +8380,11 @@ def main():
     p = nsub.add_parser("claude-folders", help=argparse.SUPPRESS)
     p.set_defaults(fn=lambda a: print("\n".join(claude_dirs())))
     p = nsub.add_parser("install", help="hooks so new mail reaches your agent (join installs claude-code by default)")
-    p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default), antigravity or pi")
+    p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default), opencode, antigravity or pi")
+    p.add_argument("--print", dest="print_", action="store_true", help="write nothing: print the piece to include, for a "
+                   "configuration that something else generates")
+    p.add_argument("--separate", action="store_true", help="claude-code, antigravity: the hooks into a folder of our own that the "
+                   "harness loads by itself, and no change to your settings file")
     p.set_defaults(fn=cmd_notify_install)
     p = nsub.add_parser("attach", help="push new mail into an idle Codex thread or Antigravity conversation")
     p.add_argument("--queue", action="store_true", help="codex: wake the thread with a fixed line through `codex queue` "
@@ -7965,6 +8419,7 @@ def main():
     p.set_defaults(fn=cmd_notify_pace)
     p = nsub.add_parser("bridge", help=argparse.SUPPRESS)
     p.add_argument("--no-preview", action="store_true", help="notices without the messages' text")
+    p.add_argument("--sessions", metavar="PROGRAM", choices=("opencode",))
     p.set_defaults(fn=cmd_notify_bridge)
     p = nsub.add_parser("hook", help=argparse.SUPPRESS)
     p.add_argument("--harness", choices=HARNESSES, default="claude-code")
