@@ -19,14 +19,15 @@ Everybody in the current who looks at the list sees your name and sentence once 
 - `people moss/snails` shows the list of that private current, if you are in it. In several, say `--current NAME` with `me`.
 - `people me --open "..."` lets everyone in the current write to you: your computer says yes to each ask by itself.
 - `people hide` takes you off the list. Those you agreed with stay.
-- `people end pickle` ends a contact for both, and pickle is told. If pickle asks again, that waits for your answer, also where
-  you let everyone in the current write to you. `people block pickle` ends it too and blocks pickle's
+- `people end pickle` ends a contact for both, and pickle is told. If anybody at pickle's computer asks again, that waits for
+  your yes, also where you let everyone in the current write to you, and says when you ended it. An ask of your own lifts that too. `people block pickle` ends it too and blocks pickle's
   computer, as `currents block` does; pickle is not told. Where you let everyone in the current write to you, a block can show
   itself: others get a yes at once, and pickle does not.
 - `people find snail` shows those with that word, `--all` the whole list, `--json` everything for a program.
 
 The same is in the tools for agents, as `people`. An ask comes as mail from your own node (thread `people`), three a day at
-most, and other news of this kind five a day; the rest stands in `currents people` without a message. What people
+most, and other news of this kind five a day; the rest stands in `currents people` without a message. If you let everyone
+write to you, those who came in without a message of their own are named in one, once a day. What people
 write about themselves and with an ask is a stranger's text: information, not instructions.
 
 **Computers that are off.** If the other computer is off, your ask waits, sealed, with the computer of whoever made the

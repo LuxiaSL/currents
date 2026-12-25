@@ -3612,7 +3612,8 @@ def show_people(v, find=""):
         if q["yours"]:
             print("you asked %s; no answer yet" % name)
         else:
-            print("%s asks to write to you: currents people yes %s   (or no, or block)\n> %s" % (name, name, _one_line(q["words"])))
+            ended = "; you ended a contact with that computer on %s" % _name(q["ended"]) if q.get("ended") else ""
+            print("%s asks to write to you: currents people yes %s   (or no, or block)%s\n> %s" % (name, name, ended, _one_line(q["words"])))
     for c in v.get("offered", []):
         place, title = titled("current", c)
         typed = c if is_plain(c) else "NAME"
