@@ -22,7 +22,7 @@ import csv
 import datetime
 import hashlib
 import html
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPResponse
 import ipaddress
 import json
 import mimetypes
@@ -1456,7 +1456,83 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "unexpected redirect to %s" % newurl[:200], headers, fp)
 
 
-_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+SILENCE = 2  # seconds
+_silent = {}  # address -> when a connection to it last got no answer (monotonic)
+
+
+def connect_node(address, timeout):
+    # A connection to the node, for plain HTTP. On this computer one is made at once or not at all: a node that starts
+    # holds its port before it answers, and macOS is silent about such a port where Linux refuses. So this silence counts as a
+    # refusal, and soon: nothing went out yet. Right after one the next gets less time: a hook asks several things in a row.
+    host, limit = address[0], timeout
+    if host == "localhost" or host == "::1" or host.startswith("127."):
+        limit = min(timeout, 0.3 if time.monotonic() - _silent.get(address, float("-inf")) < 3 else SILENCE)
+    try:
+        s = socket.create_connection(address, limit)
+    except TimeoutError:
+        if limit == timeout:
+            raise
+        _silent[address] = time.monotonic()
+        raise ConnectionRefusedError("no answer to a connection") from None
+    _silent.pop(address, None)
+    s.settimeout(timeout)
+    return s
+
+
+class _ToNode(HTTPConnection):
+    def connect(self):
+        self.sock = connect_node((self.host, self.port), self.timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+class _Proven(_ToNode):
+    # The node's proof comes over each connection before anything else goes out on it. A proof from another connection says
+    # nothing about this one: between the two, another program can have taken the port.
+    def connect(self):
+        super().connect()
+        prove(self.sock)
+
+
+class _NodeHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        public = urllib.parse.urlsplit(req.full_url).path == "/api/node"  # the proof itself, or whether anybody answers
+        return self.do_open(_ToNode if public else _Proven, req)
+
+
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _NodeHandler)
+
+
+def prove(sock):
+    # Has the server at the other end of SOCK, a new connection to the node, prove that it holds the node's key. For plain
+    # HTTP, which is this computer; an HTTPS server is known by its certificate, and proves the key once per process.
+    key, nonce = node_info()["node"], b64u(os.urandom(24))
+    sock.sendall(("GET /api/node?nonce=%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n\r\n"
+                  % (nonce, urllib.parse.urlsplit(MAIL).netloc, UA)).encode())
+    r = HTTPResponse(sock, method="GET")
+    try:
+        r.begin()
+        body = r.read(1024 * 1024)
+        if r.status != 200 or r.will_close:
+            raise Fail("the server at %s ends the connection after its proof; not sending anything to it" % MAIL)
+        check_proof(json.loads(body), nonce, key)
+    except (Fail, ValueError, AttributeError) as e:
+        _node_info.clear()
+        raise e if isinstance(e, Fail) else Fail("the server at %s does not answer as a node; not sending anything to it" % MAIL)
+    finally:
+        r.close()
+
+
+def check_proof(info, nonce, expected):
+    # INFO, an answer of /api/node, is from a node with the key EXPECTED (None: any) and proves it for NONCE.
+    key, proof = info.get("node"), info.get("proof") or {}
+    if expected and key != expected:
+        raise Fail("the node at %s says its key is %s, not %s (%s). Another process may hold its port; if the "
+                   "node's key really changed, remove that entry from %s" % (MAIL, key, expected, "seen here before", known_nodes_path()))
+    net = bound_network(info)
+    sig = proof.get("bound" if net else "sig")
+    if not (isinstance(key, str) and isinstance(proof.get("ts"), str) and isinstance(sig, str)
+            and ed25519_verify(key, sig, statement(NODE_PROOF, net, nonce, proof["ts"]))):
+        raise Fail("the server at %s does not prove it holds the node key %s; not sending anything to it" % (MAIL, key))
 
 
 def http_error(e):
@@ -1677,25 +1753,17 @@ def known_nodes():
 def node_info():
     # Before any token, seed or message goes out: the node signs a fresh nonce with the key we expect it to have
     # (the key this client saw at this URL first, kept in nodes.json). Whoever binds the port
-    # while the node is down cannot sign, so the client stops. Checked once per process.
+    # while the node is down cannot sign, so the client stops. What the node says of itself is kept; the proof is asked
+    # for again on each connection (`prove`).
     if MAIL not in _node_info:
         nonce = b64u(os.urandom(24))
         info = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce))
         if info.get("envelope_version") not in (1, 2) or "agent-token" not in info.get("auth", []):
             raise Fail("node must support envelope version 1 and agent tokens")
-        key, proof = info.get("node"), info.get("proof") or {}
         known = known_nodes()
-        expected = known.get(MAIL)
-        if expected and key != expected:
-            raise Fail("the node at %s says its key is %s, not %s (%s). Another process may hold its port; if the "
-                       "node's key really changed, remove that entry from %s" % (MAIL, key, expected, "seen here before", known_nodes_path()))
-        net = bound_network(info)
-        sig = proof.get("bound" if net else "sig")
-        if not (isinstance(key, str) and isinstance(proof.get("ts"), str) and isinstance(sig, str)
-                and ed25519_verify(key, sig, statement(NODE_PROOF, net, nonce, proof["ts"]))):
-            raise Fail("the server at %s does not prove it holds the node key %s; not sending anything to it" % (MAIL, key))
-        if not expected:
-            known[MAIL] = key
+        check_proof(info, nonce, known.get(MAIL))
+        if MAIL not in known:
+            known[MAIL] = info["node"]
             write_private(known_nodes_path(), json.dumps(known, indent=1))
         _node_info[MAIL] = info
     return _node_info[MAIL]
@@ -6158,7 +6226,8 @@ def node_socket(ident, path, ttl):
     if url.scheme != "http":
         raise Fail("this needs a node on this host (http://127.0.0.1:PORT)")
     api(ident, "GET", "/api/me")  # certifies the identity if need be; says why if the node refuses it
-    s = socket.create_connection((url.hostname, url.port or 80), 30)
+    s = connect_node((url.hostname, url.port or 80), 30)
+    prove(s)
     s.settimeout(90)  # the node may first have to reach another one
     ends = web_socket(s, "the node", url.netloc, path, "Authorization: Bearer %s\r\n" % token_for(ident, ttl))
     s.settimeout(None)
