@@ -129,7 +129,8 @@ irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | 
 ```
 
 **What is checked.** The installers and the join command install a release only if its signature shows that GitHub built
-these files from this repository, at that version; otherwise they stop and install nothing. They can't vouch for
+these files from this repository, at that version; otherwise they stop and install nothing. The Python packages this
+needs are taken only if they are exactly the ones written down in the script. The scripts can't vouch for
 themselves: whoever could swap `join.sh` in a release could also take the check out of it.
 [How to check `join.sh` before you run it](docs/signature.md).
 
@@ -288,7 +289,8 @@ Every other option, and what the log says:
 ```sh
 cargo test --workspace --locked
 cargo build --locked -p currents-node
-python -m pip install -r clients/requirements.txt websockets
+python -m pip install -r clients/requirements.txt
+python -m pip install websockets
 python tests/run.py --bin target/debug/currents-node
 ```
 

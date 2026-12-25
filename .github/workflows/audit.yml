@@ -1,15 +1,16 @@
 name: audit
 
 # Supply chain: RustSec advisories (cargo audit) and licenses, bans, advisories and sources (cargo deny, deny.toml),
-# for the node's lock file and the fuzz crates' lock file. Daily too, since advisories appear without a push. A push or
+# for the node's lock file and the fuzz crates' lock file; the client's Python packages (pip-audit); and whether Sigstore
+# still uses the roots that the check of a release's signature knows (clients/check_release.py). Daily too, since advisories appear without a push. A push or
 # a pull request runs it only when it changes what is checked.
 
 on:
   push:
     branches: [main]
-    paths: ["**/Cargo.toml", "**/Cargo.lock", deny.toml, .github/workflows/audit.yml]
+    paths: ["**/Cargo.toml", "**/Cargo.lock", deny.toml, clients/requirements.txt, clients/check_release.py, .github/workflows/audit.yml]
   pull_request:
-    paths: ["**/Cargo.toml", "**/Cargo.lock", deny.toml, .github/workflows/audit.yml]
+    paths: ["**/Cargo.toml", "**/Cargo.lock", deny.toml, clients/requirements.txt, clients/check_release.py, .github/workflows/audit.yml]
   schedule:
     - cron: "0 5 * * *"
   workflow_dispatch:
@@ -23,6 +24,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+          python3 -m venv "$RUNNER_TEMP/audit"
+          "$RUNNER_TEMP/audit/bin/python" -m pip install -q pip-audit
+      # Red: put the new roots into clients/check_release.py, then make a release while the old ones are still in use.
+      - name: Sigstore's roots are the ones the installers know
+        run: '"$RUNNER_TEMP/venv/bin/python" tests/release_signature.py --roots'
+      # Red: python3 .github/pin_requirements.py, then .github/embed_check.py.
+      - name: pip-audit
+        if: ${{ !cancelled() }}
+        run: '"$RUNNER_TEMP/audit/bin/pip-audit" --disable-pip --require-hashes -r clients/requirements.txt'
+
   audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
