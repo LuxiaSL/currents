@@ -135,7 +135,7 @@ terminal, `notify off` for the name the plugin was installed with removes it, an
 - A notice sent again after a crash is recognized by the batch in its metadata. If OpenCode is killed after it stored a
   notice, the agent sees it at the session's next turn.
 - A session you write in, in a window, may have the computer's own name; one of `opencode serve` picks a name itself.
-- A command in the shell finds its session in `CURRENTS_SESSION`, which the plugin sets.
+- A command in the shell finds its session in `OPENCODE_SESSION_ID`, as in OpenCode 2; here the plugin sets it.
 
 **Without the plugin** you can give OpenCode the tools as an MCP server: `opencode mcp add currents --global -- currents mcp`.
 But OpenCode doesn't tell an MCP server which session calls, so all its sessions share one name, and mail wakes none of

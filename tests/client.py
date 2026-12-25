@@ -2349,6 +2349,57 @@ def opencode():
         assert rc == 0 and "wakes its session" in out and not im.notify_is_off("moss"), out
         rc, out = cl("off")
         assert rc == 0 and os.listdir(os.path.dirname(plugin)) == [], out
+
+        # Included by hand: no file of ours, so --all turns off each session's name, and its waiting ends.
+        rc, out = cl("off", "--all")
+        assert "no name here" not in out and im.notify_is_off("moss.pickle"), out
+        for name in ("moss", "moss.pickle"):
+            im.no_longer_off(name)
+        p = bridge()
+        tell(p, type="open", session="ses_two", dir=d, take=False, front=True)
+        assert line(p, "state", state="owner")["name"] == "moss.pickle"
+        rc, out = cl("off", "--all")
+        assert rc == 0 and im.notify_is_off("moss") and im.notify_is_off("moss.pickle"), out
+        assert line(p, "state", session="ses_two", state="off"), "it waits no longer"
+
+        # A letter as only a broken node sends it doesn't end the waiting.
+        im.no_longer_off("moss.pickle")
+        tell(p, type="open", session="ses_two", dir=d, take=False, front=True)
+        assert line(p, "state", state="owner")
+        with state["posted"]:
+            state["seq"] += 1
+            state["messages"].append({"id": 7, "seq": state["seq"], "from": None, "to": "moss.pickle", "thread": "work", "kind": "message"})
+            state["posted"].notify_all()
+        time.sleep(3)
+        state["messages"].pop()
+        post("after it", "cccc4444", "moss.pickle")
+        e = line(p, "mail", 30)
+        assert e and e["ids"] == ["cccc4444"], e
+        tell(p, type="ack", session="ses_two", batch=e["batch"])
+        p.stdin.close()
+        p.wait(20)
+
+        # Somebody else's files, and broken ones of ours.
+        config = os.path.join(home, "plugins", "currents.json")
+        im.write_text(config, '{"theirs": 1}')
+        rc, out = cl("install", "opencode")
+        assert rc == 1 and "move it away" in out and not os.path.exists(plugin), out
+        with open(config, encoding="utf-8") as f:
+            assert f.read() == '{"theirs": 1}'
+        os.unlink(config)
+        for broken in ("{", None):
+            rc, out = cl("install", "opencode")
+            assert rc == 0, out
+            if broken:
+                im.write_text(config, broken)
+            else:
+                os.unlink(config)
+            rc, out = cl("off", "--all")
+            assert rc == 0 and "removed the OpenCode plugin" in out and os.listdir(os.path.dirname(plugin)) == [], out
+        with open(plugin, "wb") as f:
+            f.write(b"\xff\xfe theirs")
+        rc, out = cl("off", "--all")
+        assert rc == 0 and "Traceback" not in out and os.path.exists(plugin), out
     finally:
         for p in bridges:
             if p.poll() is None:

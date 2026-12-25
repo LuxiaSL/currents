@@ -4582,7 +4582,7 @@ def opencode_is_1():
 def opencode_ours():
     # Whether the plugin file there is ours; None when there is none.
     try:
-        with open(opencode_paths()[0], encoding="utf-8") as f:
+        with open(opencode_paths()[0], encoding="utf-8", errors="replace") as f:
             return f.readline().rstrip("\r\n") == OPENCODE_MARK
     except FileNotFoundError:
         return None
@@ -4602,6 +4602,13 @@ def install_opencode(ident):
     if had is False:
         raise Fail("%s is not the one currents wrote. To include ours yourself: currents --as %s notify install opencode "
                    "--print" % (plugin, name))
+    if not had and os.path.lexists(config):
+        try:
+            ours = {"name", "client", "url", "dir"} <= set(read_settings(config, need_hooks=False))
+        except (Fail, OSError):
+            ours = False
+        if not ours:
+            raise Fail("%s is there already and not the one currents wrote; move it away, then run it again" % config)
     # The config first: OpenCode loads the plugin as soon as it sees the file.
     write_text(config, json.dumps(opencode_options(name), indent=2) + "\n")
     write_text(plugin, code)
@@ -4613,13 +4620,20 @@ def install_opencode(ident):
     return bool(had), sync_skill(skill, [name], more=OPENCODE_SKILL), plugin
 
 
+def opencode_names():
+    # The names that sessions of OpenCode have, and those a waiter of its plugin serves now.
+    held = {n for n, x in read_book()["names"].items() if x.get("own") and str(x.get("session")).startswith("opencode:")}
+    return {n for n in held if os.path.exists(ident_path(n))} | {n for n in identities_here() if waiter_pid(n, "opencode")}
+
+
 def remove_opencode(name):
-    # The plugin goes when NAME, the one it was installed for, is turned off. Returns lines for the caller to print.
+    # The plugin goes when NAME, the one it was installed for, is turned off; with None it goes whoever that was, also when its
+    # config can't be read. Returns lines for the caller to print.
     plugin, config, skill = opencode_paths()
-    if not opencode_ours() or read_settings(config, need_hooks=False).get("name") != name:
+    if not opencode_ours() or name and read_settings(config, need_hooks=False).get("name") != name:
         return []
     for f in (plugin, config):
-        if os.path.exists(f):
+        if os.path.lexists(f):
             os.unlink(f)
     note = sync_skill(skill, [])
     return ["removed the OpenCode plugin %s" % plugin] + ([note] if note else [])
@@ -4923,9 +4937,21 @@ def cmd_notify_off(a):
         state = notify_state()
         names = {n for program in ("claude-code", "opencode", "antigravity", "pi") for n in names_set_up(program)}
         names |= {n for n in identities_here() if n in notify_on(state) or n in state.get("attached", {})}
+        try:
+            if not opencode_ours():  # without our file: somebody included the plugin, and only the names can be turned off
+                names |= {n for n in opencode_names() if not notify_is_off(n)}
+        except (Fail, OSError) as e:
+            sys.stderr.write("currents: OpenCode: %s\n" % e)
         for n in sorted(names):
             notify_off(n, everybody=True)
-        if not names:
+        try:
+            left = remove_opencode(None)
+        except (Fail, OSError) as e:
+            left = []
+            sys.stderr.write("currents: left the OpenCode plugin alone: %s\n" % e)
+        for line in left:
+            print(line)
+        if not names and not left:
             print("notifications are on for no name here")
         return
     name = load_identity(a.as_, create=False)["name"]
@@ -7289,8 +7315,8 @@ class SessionsBridge:
                 s["front"].clear()
                 self.wait_for_mail(sid, s, key, name)
                 delay = 1
-            except (Fail, OSError, KeyError, ValueError) as e:
-                notify_log("%s %s: %s" % (self.program, sid, e))
+            except Exception as e:  # noqa: BLE001 - nothing a node sends may end a session's waiting
+                notify_log("%s %s: %s: %s" % (self.program, sid, type(e).__name__, e))
                 stop.wait(delay)
                 delay = min(delay * 2, 60)
 

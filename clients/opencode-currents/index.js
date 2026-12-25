@@ -124,6 +124,9 @@ class Mail {
 
 	start() {
 		if (this.stopped) return;
+		// `notify off` removes the file. OpenCode 1 doesn't unload the plugin then, and OpenCode 2 only when it sees that.
+		this.gone ??= setInterval(() => existsSync(HERE) || this.stop(), 2_000);
+		this.gone.unref?.();
 		let stderr = "";
 		const child = spawn(this.config.python, [this.config.client, "--as", this.config.name, "notify", "bridge", "--sessions", "opencode"], {
 			env: clientEnv(this.config), stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
@@ -183,17 +186,18 @@ class Mail {
 			});
 			this.tell({ type: "ack", session, batch });
 		} catch (error) {
-			const there = await this.ctx.session.get({ sessionID: session }).then(() => true, () => false);
-			if (there) {
-				console.error(`currents: a notice for ${name} did not go in: ${error}`);
-				this.tell({ type: "nack", session, batch });
-			} else this.drop(session);
+			// Only if OpenCode says so is the session gone; when it can't answer now, the notice goes in later.
+			const gone = await this.ctx.session.get({ sessionID: session }).then(() => false, (e) => /^(Session)?NotFoundError$/.test(e?.name));
+			if (gone) return this.drop(session);
+			console.error(`currents: a notice for ${name} did not go in: ${error}`);
+			this.tell({ type: "nack", session, batch });
 		}
 	}
 
 	stop() {
 		this.stopped = true;
 		clearTimeout(this.timer);
+		clearInterval(this.gone);
 		this.child?.stdin.end(); // it ends by itself then
 	}
 }
@@ -220,7 +224,7 @@ async function call(mail, sessionID, name, input, signal) {
  */
 function sessionsOf1(client, stored) {
 	const data = ({ data, error }) => {
-		if (data === undefined) throw new Error(JSON.stringify(error) ?? "OpenCode did not answer");
+		if (data === undefined) throw Object.assign(new Error(JSON.stringify(error) ?? "OpenCode did not answer"), { name: error?.name ?? "Error" });
 		return data;
 	};
 	const get = async ({ sessionID }) => {
@@ -327,10 +331,6 @@ export default {
 		if (command === "run") mail.stopped = true; // it ends with its turn, so nobody is there to wake
 		if (!mail.child && !mail.timer) mail.start();
 
-		// OpenCode 1 doesn't unload a plugin whose file `notify off` removed.
-		const gone = setInterval(() => existsSync(HERE) || mail.stop(), 2_000);
-		gone.unref?.();
-
 		const tools = new Map((await toolsOf(mail)).map((tool) => [`currents_${tool.name}`, tool]));
 		return {
 			tool: Object.fromEntries([...tools].map(([id, { name, description, inputSchema }]) => [id, {
@@ -346,7 +346,8 @@ export default {
 				if (!sessionID) return;
 				const root = await mail.root(sessionID).catch(() => sessionID);
 				const { url, dir } = mail.config; // what the tools use, so that a command acts on the same node
-				Object.assign(env, { CURRENTS_URL: url, CURRENTS_DIR: dir, CURRENTS_SESSION: `opencode:${root}`, CURRENTS_SESSION_PID: String(process.pid) });
+				// As OpenCode 2 names it, and not in CURRENTS_SESSION: a Claude Code or Codex started in this shell is a session of its own.
+				Object.assign(env, { CURRENTS_URL: url, CURRENTS_DIR: dir, CURRENTS_SESSION: "", OPENCODE_SESSION_ID: root });
 			},
 			"tool.execute.after": async ({ tool, sessionID }) => {
 				if (tool === "bash") mail.serve(await mail.root(sessionID).catch(() => sessionID)); // `currents name WORD`
@@ -362,7 +363,6 @@ export default {
 				else if (type === "session.deleted") mail.drop(properties.info.id);
 			},
 			dispose: async () => {
-				clearInterval(gone);
 				if (!existsSync(HERE)) mail.stop();
 			},
 		};

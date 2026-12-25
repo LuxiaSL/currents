@@ -77,13 +77,13 @@ const plugin = (await import(pathToFileURL(file).href)).default;
 // A fake OpenCode: its sessions, one context for each open folder.
 const sessions = { ses_a: { location: { directory: "/a" } }, ses_b: { location: { directory: "/b" } }, ses_kid: { parentID: "ses_a" }, ses_old: { time: { archived: 1 } } };
 const inbox = [];
-let refuse = 0;
+let refuse = 0, silent = false;
 function open() {
 	const ctx = { options: {}, hooks: {}, tools: {}, events: [] };
 	let wake = () => {};
 	ctx.fire = (type, data) => { ctx.events.push({ type, data }); wake(); };
 	ctx.session = {
-		get: async ({ sessionID }) => { if (!sessions[sessionID]) throw new Error("no such session"); return { id: sessionID, ...sessions[sessionID] }; },
+		get: async ({ sessionID }) => { if (silent) throw new Error("busy"); if (!sessions[sessionID]) throw Object.assign(new Error("no such session"), { name: "SessionNotFoundError" }); return { id: sessionID, ...sessions[sessionID] }; },
 		synthetic: async (message) => { if (refuse-- > 0 || !sessions[message.sessionID]) throw new Error("refused"); inbox.push(message); },
 		hook: async (name, run) => { ctx.hooks[name] = run; },
 	};
@@ -132,6 +132,11 @@ check("the same batch has the same message ID", inbox[0].id === inbox[1]?.id && 
 refuse = 1;
 emit({ type: "mail", session: "ses_b", batch: "b2", name: "moss.pickle", ids: ["m2"], text: "later" });
 check("a notice OpenCode refuses goes back", await until(() => told("nack", "ses_b").length === 1), told("nack"));
+refuse = 1;
+silent = true;
+emit({ type: "mail", session: "ses_b", batch: "b2", name: "moss.pickle", ids: ["m2"], text: "later" });
+check("OpenCode can't answer at all: the session is not taken for gone", await until(() => told("nack", "ses_b").length === 2) && told("close", "ses_b").length === 0, told("close"));
+silent = false;
 delete sessions.ses_b;
 emit({ type: "mail", session: "ses_b", batch: "b2", name: "moss.pickle", ids: ["m2"], text: "later" });
 check("a session that is gone is no longer served", await until(() => told("close", "ses_b").length === 1), told("close"));
@@ -173,7 +178,7 @@ await hooks["tool.definition"]({ toolID: "bash" }, {});
 check("1: the client's own schema, so that nothing optional is required", definition.jsonSchema?.type === "object" && !definition.jsonSchema.required, definition);
 const shell = { env: {} };
 await hooks["shell.env"]({ sessionID: "ses_kid" }, shell);
-check("1: a command acts for the main session, on the same node", shell.env.CURRENTS_SESSION === "opencode:ses_a" && shell.env.CURRENTS_URL === "http://127.0.0.1:1" && shell.env.CURRENTS_DIR === work, shell.env);
+check("1: a command acts for the main session, on the same node", shell.env.OPENCODE_SESSION_ID === "ses_a" && !shell.env.CURRENTS_SESSION && shell.env.CURRENTS_URL === "http://127.0.0.1:1" && shell.env.CURRENTS_DIR === work, shell.env);
 await hooks["chat.message"]({ sessionID: "ses_kid" }, { parts: [{ type: "text", text: "go" }] });
 await hooks["chat.message"]({ sessionID: "ses_b" }, { parts: [{ type: "text", text: "notice", synthetic: true }] });
 await hooks["chat.message"]({ sessionID: "ses_a" }, { parts: [{ type: "text", text: "hello" }] });
