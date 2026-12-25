@@ -19,7 +19,8 @@ Everybody in the current who looks at the list sees your name and sentence once 
 - `people moss/snails` shows the list of that private current, if you are in it. In several, say `--current NAME` with `me`.
 - `people me --open "..."` lets everyone in the current write to you: your computer says yes to each ask by itself.
 - `people hide` takes you off the list. Those you agreed with stay.
-- `people end pickle` ends a contact for both, and pickle is told. `people block pickle` ends it too and blocks pickle's
+- `people end pickle` ends a contact for both, and pickle is told. If pickle asks again, that waits for your answer, also where
+  you let everyone in the current write to you. `people block pickle` ends it too and blocks pickle's
   computer, as `currents block` does; pickle is not told. Where you let everyone in the current write to you, a block can show
   itself: others get a yes at once, and pickle does not.
 - `people find snail` shows those with that word, `--all` the whole list, `--json` everything for a program.
@@ -55,7 +56,8 @@ who is in it. The list takes at most 5000 people. That is its limit, not what on
 joined with your invite also syncs with your computer. Up to about 50 such computers are fine for a normal one, and up to
 about 200 for one that is always on. With 500, tried without a people-only current, the inviting computer needed about one
 whole processor core while nobody wrote. An ordinary private current, with posts and at most 200 members, needs
-nothing made: its list begins when one of its members runs `people CURRENT`. An open current has no list.
+nothing made: its list begins when one of its members runs `people CURRENT`. An open current has no list, nor has one whose
+name has other characters than a to z, digits, dot, dash and underscore.
 
 Somebody whose invite you did not use can put you into a current of theirs only as an offer: nothing happens until
 `currents current accept NAME`. `currents current leave NAME` says no, and that one is not offered to you again. One computer
@@ -113,6 +115,8 @@ it needs, so it does not learn whom else you write to.
 - The wrapping is sealed to the other computer's long-term key without the post-quantum part. A letter inside it is sealed
   as every letter is, with that part. An ask and an answer have the wrapping only.
 - Your computer holds such things for others too, for 14 days: 200 MB at most, 8 MB and 200 pieces from one sender, 20 MB and
-  500 pieces for one receiver, 512 KB each, and nothing while the disk has less than 5 GB free. A holder that is off when the
-  receipt comes keeps its copy until the 14 days are over.
+  500 pieces for one receiver, 512 KB each, and nothing while the disk has less than 5 GB free. When that is full, the current
+  that has the most there gives way, and within one current the sender with the most, its largest piece first, so a few cannot
+  keep the others out. What gave way is left again later while there is room, or arrives when both computers are on. A holder
+  that is off when the receipt comes keeps its copy until the 14 days are over.
 - A trust file holds 1000 keys, so a computer has at most about 950 contacts.

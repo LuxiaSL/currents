@@ -42,9 +42,8 @@ pub fn current_of(list: &str) -> &str {
 }
 
 pub fn valid_list(list: &str) -> bool {
-    let name = |n: &str| !n.is_empty() && n.len() <= 80 && n.chars().all(|c| c.is_alphanumeric() || "._-".contains(c));
     list.split_once('#').is_some_and(|(key, current)| parse_key(key).is_ok_and(|k| fmt_key(&k) == key)
-        && current.split_once('/').is_some_and(|(creator, n)| valid_name(creator) && name(n)))
+        && crate::current::creator_of(current).is_some())
 }
 
 /// A new mark (see `Pass`): 128 bits from the system's random source, so it tells nobody a name or a key. Each is for one
@@ -359,8 +358,8 @@ mod tests {
     #[test]
     fn a_lists_name_cannot_end_the_sentence_it_stands_in() {
         let k = fmt_key(&Seed::generate().public());
-        for good in ["moss/tidepool", "moss.x/käfer-2"] { assert!(valid_list(&list_id(&k, good)), "{good}"); }
-        for bad in ["", "tidepool", "/x", "moss/", "moss/a b", "moss/a\nb", "moss/a:b", "moss/a\u{202e}b", "moss/a/b", "moss/x#y"] { assert!(!valid_list(&list_id(&k, bad)), "{bad}"); }
+        for good in ["moss/tidepool", "moss.x/snails_2-3.b"] { assert!(valid_list(&list_id(&k, good)), "{good}"); }
+        for bad in ["", "moss/käfer", "tidepool", "/x", "moss/", "moss/a b", "moss/a\nb", "moss/a:b", "moss/a\u{202e}b", "moss/a/b", "moss/x#y"] { assert!(!valid_list(&list_id(&k, bad)), "{bad}"); }
         assert!(!valid_list("moss/tidepool") && !valid_list("x#moss/tidepool"));
         let id = list_id(&k, "moss/tidepool");
         assert_eq!((home_of(&id), current_of(&id)), (k.as_str(), "moss/tidepool"));

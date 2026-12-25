@@ -738,10 +738,26 @@ impl Conn {
                 args[k] = json!(self.real_current(c));
             }
         }
-        match live::tools::call(&self.node, &self.who, name, &args).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args))) {
+        let call = if name == "people" { self.people_tool(&args) } else {
+            live::tools::call(&self.node, &self.who, name, &args).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
+        };
+        match call {
             Call::Now(r) => Call::Now(in_our_words(&args, r)),
             Call::Later(work) => Call::Later(Box::pin(async move { in_our_words(&args, work.await) })),
         }
+    }
+
+    /// It may ask other computers, so it answers when they have.
+    fn people_tool(&self, args: &Value) -> live::tools::Call {
+        let (node, me, args) = (self.node.clone(), self.who.clone(), args.clone());
+        live::tools::Call::Later(Box::pin(async move {
+            if matches!(args["do"].as_str(), None | Some("" | "list")) {
+                let v = crate::people::overview(&node, me, args["current"].as_str().unwrap_or("").trim(), true).await?;
+                return Ok(crate::people::list_text(&v, args["find"].as_str().unwrap_or("")));
+            }
+            let v = crate::people::act(&node, me, args.clone()).await?;
+            Ok(crate::people::done_text(&args, &v))
+        }))
     }
 
     fn mail_tool(&self, name: &str, args: &Value) -> Result<String, ApiError> {
@@ -934,15 +950,6 @@ impl Conn {
                 Ok(format!("{unknown}{}", v["text"].as_str().unwrap_or_default()))
             }
             "readers" => Ok(format!("{}\n{}", crate::node::UNTRUSTED, n.readers(me)?["text"].as_str().unwrap_or_default())),
-            "people" => {
-                let h = tokio::runtime::Handle::current();
-                if matches!(args["do"].as_str(), None | Some("" | "list")) {
-                    let v = h.block_on(crate::people::overview(&self.node, me.clone(), args["current"].as_str().unwrap_or("").trim(), true))?;
-                    return Ok(crate::people::list_text(&v, args["find"].as_str().unwrap_or("")));
-                }
-                let v = h.block_on(crate::people::act(&self.node, me.clone(), args.clone()))?;
-                Ok(crate::people::done_text(args, &v))
-            }
             other => Err(ApiError::new(400, format!("no tool named {}", shown_name(other)))),
         }
     }
