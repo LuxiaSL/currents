@@ -341,6 +341,13 @@ def main():
         got, dt = wait_for(lambda: "> answer to the second" in cl("b", "--as", "bob.docs", "read", "--to-me")[1], timeout=90, every=2)
         check("alice.tests answers bob.docs", ok and got, "%.0fs %s" % (dt, text))
     finally:
+        try:
+            with open(os.path.join(folder("a"), "notify.json")) as f:
+                attached = list(json.load(f).get("attached") or {})
+        except (OSError, ValueError):
+            attached = []
+        for name in attached:  # the Codex threads attached themselves: their waiters end here
+            cl("a", "--as", name, "notify", "off")
         for p in running:
             if p.poll() is None:
                 p.kill()
