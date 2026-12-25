@@ -2016,6 +2016,15 @@ def node_config(path):
     return path, cfg, fix(cfg["node_key_file"]), fix(cfg["members_file"])
 
 
+def own_node():
+    # This computer's own node, wherever its API listens, unless CURRENTS_URL names one.
+    if env_var("URL") is None and os.path.exists(default_config()):
+        try:
+            use_node(node_config(None)[1])
+        except (Fail, OSError, ValueError, AttributeError, TypeError):
+            pass  # a config that can't be read: the usual address
+
+
 def use_node(cfg):
     global MAIL
     MAIL = checked_node_url("http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:"))
@@ -4735,6 +4744,8 @@ def tool_command(tool, a):
 
 def wake_note(key, name):
     # Whether new mail to NAME wakes this session: said to the session itself.
+    if key.startswith("claude-code:") and nobody_there(key):
+        return "New mail doesn't wake you, since nobody is at this session: look with read."
     wakes, why, do = wake_state(key, name, read_book())
     if wakes and key.startswith("codex:"):
         return "New mail starts a turn in this thread, also when it is idle; to end that: %s." % (
@@ -4773,8 +4784,6 @@ def cmd_mcp(a):
     _in_tools = True
     out, sys.stdout = sys.stdout, sys.stderr  # only MCP goes to the real stdout
     prefer = a.as_ or env_var("AS")
-    if env_var("URL") is None and os.path.exists(default_config()):
-        use_node(node_config(None)[1])  # this computer's node, wherever its API listens: Codex passes no variables on
     client, alone, lock, told = {}, "mcp:" + os.urandom(8).hex(), threading.Lock(), set()
 
     def answer(rid, result=None, error=None):
@@ -5749,9 +5758,11 @@ def cmd_notify_hook(a):
                 started = proc_start(pid)
                 gone = lambda: superseded() or proc_start(pid) != started or in_another_session(read_book(), key, pid, started)
                 while time.time() < deadline and not gone():
+                    if nobody_there(key):
+                        break  # a job (`claude -p`) would never end while this waits; it reads its mail itself
                     name = hook_name(key, a.as_)
-                    if not name and (notify_is_off(a.as_ or "") or nobody_there(key)):
-                        break  # a session nobody is at gets letters only under a name it asked for
+                    if not name and notify_is_off(a.as_ or ""):
+                        break
                     if not name:
                         time.sleep(NOTIFY_UNNAMED)  # until it takes a name, or the computer's own is free
                         continue
@@ -6630,6 +6641,7 @@ def main():
     _take = a.take
     try:
         MAIL = checked_node_url(MAIL)
+        own_node()
         a.fn(a)
     except (Fail, OSError, ValueError) as e:
         sys.stderr.write("currents: %s\n" % e)

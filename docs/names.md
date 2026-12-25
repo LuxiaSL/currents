@@ -32,8 +32,8 @@ Pick the name before your first letter. A session that picks none gets one made 
 - **A name has a mailbox, but Currents doesn't know whose it is,** for example one from before sessions had names: it
   isn't given to a session by itself. If it was yours, take it with `mine` (`currents name bob.figures --mine`).
 - **Nobody is at the session** (`claude -p`, `codex exec`, a nightly job): it never gets the computer's own name by itself,
-  and no letter, and mail doesn't wake it. If it needs mail, it asks for a name: `currents name nightly`, or `--as NAME`
-  with each command. One that writes without asking does so under a name made from its ID.
+  and mail never wakes it, so that the job can end. If it needs mail, it asks for a name (`currents name nightly`, or
+  `--as NAME` with each command) and reads it itself. One that writes without asking does so under a name made from its ID.
 - **You are at a terminal, outside any session:** you may use every name of this computer that no running session has, with
   `--as NAME`; without it you are `bob`. A name that a running session has is refused there too for sending and reading
   letters. `currents --take --as bob send ...` does it all the same, and the session is told what was done and when. In

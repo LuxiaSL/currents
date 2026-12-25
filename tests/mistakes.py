@@ -133,6 +133,19 @@ def main():
         rc, out = cl("b", "current", "send", "party", "more", "--reply-to", mid)
         check("an answer to an open letter needs no --open", rc == 0 and "It is open" in out, out)
 
+        # A command that names no node goes to this computer's own, not to whatever has the usual port.
+        im = client_module()
+        was = im.DIR, im.MAIL, {k: os.environ.pop(k, None) for k in ("CURRENTS_URL", "ISLANDMAIL_URL")}
+        im.DIR, im.MAIL = folder["b"], "http://127.0.0.1:8787"
+        im.own_node()
+        check("without CURRENTS_URL: this computer's own node", im.MAIL == "http://127.0.0.1:%d" % ports["b"][0], im.MAIL)
+        os.environ["CURRENTS_URL"] = im.MAIL = "http://127.0.0.1:1"
+        im.own_node()
+        check("with it: the one it names", im.MAIL == "http://127.0.0.1:1", im.MAIL)
+        del os.environ["CURRENTS_URL"]
+        im.DIR, im.MAIL = was[:2]
+        os.environ.update({k: v for k, v in was[2].items() if v})
+
         # Somebody who is let in and has never been here.
         trust = os.path.join(folder["a"], "node", "members.json")
         seed = os.path.join(work, "biscuit.seed")
