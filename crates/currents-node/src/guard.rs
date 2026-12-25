@@ -728,10 +728,13 @@ impl Node {
         if most.is_some_and(|m| own + bytes > m) || r.free < LAST_DISK { return Ok(false); }
         if (guest || by_itself) && (r.all_most.is_some_and(|m| r.all + bytes > m) || r.free < KEPT_FREE + bytes as u64) { return Ok(false); }
         if !guest || set.is_some() { return Ok(true); }
-        self.warn_room(GUESTS, r.guests.values().sum::<i64>() + bytes, r.guests_most)?;
         let part = part_of(members, &key);
         let others: Vec<i64> = r.guests.iter().filter(|(k, _)| **k != part).map(|(_, b)| *b).collect();
-        Ok(guest_fits(r.guests.get(&part).copied().unwrap_or(0), bytes, &others, r.guests_most))
+        let fits = guest_fits(r.guests.get(&part).copied().unwrap_or(0), bytes, &others, r.guests_most);
+        // It is full for this one, too, when only what is kept for the others is left.
+        let used = r.guests.values().sum::<i64>() + bytes;
+        self.warn_room(GUESTS, if fits { used } else { used.max(r.guests_most + 1) }, r.guests_most)?;
+        Ok(fits)
     }
 
     /// Tells the owner's agent once when a room is four fifths full, and once when it is full.
@@ -750,8 +753,8 @@ impl Node {
             (80, _) => format!("Mail from {name} takes up {} here, of {} it may.", size(used), size(most)),
             (_, ALL) => format!("Mail from {name} has filled the {} it may take up here. New mail from computers that joined by invite now \
                                  waits there, and attachments are fetched only when somebody opens them.", size(most)),
-            (_, GUESTS) => format!("Mail from {name} has filled the {} it may take up here. Those that have taken more than their share \
-                                    now keep their new letters.", size(most)),
+            (_, GUESTS) => format!("Mail from {name} has filled the {} it may take up here, but for what is kept for those that have little. \
+                                    Those that have taken more than their share now keep their new letters.", size(most)),
             _ => format!("Mail from {name} has filled the {} it may take up here. Its new letters now wait on that computer.", size(most)),
         };
         self.tell_owner(&format!("{what} Nothing stored is deleted. To give more room: currents storage {word} {}. What takes it up: currents storage", size(most * 2)))
@@ -1244,6 +1247,8 @@ mod tests {
         let r = node.room(&members).unwrap();
         assert_eq!((r.guests.len(), r.guests[OTHERS]), (2, 4000 * MIB));
         assert!(!node.fits(&brought[0], MIB, &members, false).unwrap(), "they have taken what is free for all");
+        let told: String = node.store.read().query_row("SELECT group_concat(text) FROM messages WHERE thread = 'storage'", [], |r| r.get(0)).unwrap();
+        assert!(told.contains("joined by invite has filled"), "and that is told, though not all of the room is taken: {told}");
         assert!(node.fits(&b.public(), 200 * MIB, &members, false).unwrap(), "the invited one still has room");
 
         // They are gone: what they left takes no room from the next ones, and after a month it doesn't count at all.
