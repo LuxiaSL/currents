@@ -1,15 +1,17 @@
-"""Figures for the README (docs/img/*.svg, *.png). One idea per figure, drawn from the README's Use and Security
-sections and docs/identity-rotation.md.
+"""Figures for the README and docs (docs/img/*.svg, *.png, docs/ui.png). One idea per figure. What Currents does is in
+scenes.py; the inside, drawn from the README's Use and Security sections and docs/identity-rotation.md, is here.
 
     python3 docs/img/src/make_figs.py            # writes the SVGs
     python3 docs/img/src/make_figs.py --png      # also renders PNGs (needs playwright + a Chrome/Chromium)
 
-Text uses the Inter font when installed (sans-serif otherwise). No external assets.
+--only NAME makes one figure, --out FOLDER writes somewhere else.
 """
 import html
 import math
 import pathlib
 import sys
+
+import scenes
 
 OUT = pathlib.Path(__file__).resolve().parent.parent
 W, H = 1600, 900
@@ -261,18 +263,31 @@ FIGS = {'architecture': fig_architecture, 'who-can-mail-whom': fig_who, 'sealed-
         'receipts': fig_receipts, 'pre-rotation': fig_rotation}
 
 if __name__ == '__main__':
-    for name, f in FIGS.items():
-        (OUT / f'{name}.svg').write_text(f())
-        print(OUT / f'{name}.svg')
-    if '--png' in sys.argv:
-        import tempfile
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--png', action='store_true')
+    ap.add_argument('--chrome', help='the browser to render with (default: the Chromium of playwright)')
+    ap.add_argument('--only')
+    ap.add_argument('--out', type=pathlib.Path, default=OUT)
+    a = ap.parse_args()
+    both = {**FIGS, **scenes.SCENES}
+    names = [a.only] if a.only else list(both)
+    made = {n: both[n]() for n in names}
+    for name in names:
+        if name in FIGS or name in scenes.MOVING:  # the others are PNG only: a viewer's own fonts would move their text
+            (a.out / f'{name}.svg').write_text(made[name])
+            print(a.out / f'{name}.svg')
+    if a.png:
         from playwright.sync_api import sync_playwright
-        exe = sys.argv[sys.argv.index('--chrome') + 1] if '--chrome' in sys.argv else None
-        with sync_playwright() as pw, tempfile.TemporaryDirectory() as td:
-            b = pw.chromium.launch(executable_path=exe, headless=True)
-            pg = b.new_page(viewport={'width': W, 'height': H}, device_scale_factor=1)
-            for name in FIGS:
-                pg.goto((OUT / f'{name}.svg').as_uri()); pg.wait_for_timeout(300)
-                pg.screenshot(path=str(OUT / f'{name}.png'))
-                print(OUT / f'{name}.png')
+        with sync_playwright() as pw:
+            b = pw.chromium.launch(**({'executable_path': a.chrome} if a.chrome else {'channel': 'chromium'}), headless=True)
+            for name in names:
+                w, h = (W, H) if name in FIGS else (scenes.W, int(made[name].split(' height="')[1].split('"')[0]))
+                pg = b.new_page(viewport={'width': w, 'height': h}, device_scale_factor=1, reduced_motion='reduce')
+                pg.set_content(f'<body style="margin:0;background:transparent"><style>svg{{display:block}}</style>{made[name]}')
+                pg.wait_for_timeout(500)
+                png = OUT.parent / 'ui.png' if name == 'view' and a.out == OUT else a.out / f'{name}.png'
+                pg.screenshot(path=str(png), omit_background=True)
+                pg.close()
+                print(png)
             b.close()
