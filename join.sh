@@ -55,6 +55,7 @@ done
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
+by_hand() { sed -n '/was left as it is/,$p'; }   # of a step's output: the settings file it couldn't change, and what to add
 why() { grep -v '^$' "$LOG" | tail -n 1 | sed -E 's/^currents( install)?: //'; }   # its last line, when it failed
 
 # 1. Install (skipped when installed; install.sh itself re-runs as an upgrade).
@@ -150,7 +151,9 @@ else
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
+    lines=$(wc -l <"$LOG")
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
+    tail -n "+$((lines + 1))" "$LOG" | by_hand
     printf '%s\n' "$jout" >>"$LOG"
     if ! printf '%s\n' "$jout" | grep -q '^joined as '; then
         printf 'currents: error: the inviting node could not be reached. Send your inviter this reply line; they run "currents accept REPLY", then re-run this command:\n%s\n' "$jout" >&2
@@ -270,8 +273,15 @@ if command -v claude >/dev/null; then
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
 sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG"; then
             say "Claude Code wake hooks stay off ($CMD --as $NAME notify install turns them on)"
-        elif run "$IMC" --as "$NAME" notify install; then say "Claude Code wake hooks: added (new mail wakes the session)"
-        else say "could not add Claude Code wake hooks (see the log)"; fi
+        elif hooks=$("$IMC" --as "$NAME" notify install 2>&1); then
+            printf '%s\n' "$hooks" >>"$LOG"
+            say "Claude Code wake hooks: added (new mail wakes the session)"
+            printf '%s\n' "$hooks" | by_hand
+        else
+            printf '%s\n' "$hooks" >>"$LOG"
+            say "could not add Claude Code wake hooks (see the log)"
+            printf '%s\n' "$hooks" | by_hand
+        fi
     fi
     first=1
     while IFS= read -r folder; do
@@ -291,6 +301,9 @@ if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     toml="${CODEX_HOME:-$HOME/.codex}/config.toml"
     mkdir -p "$(dirname "$toml")"
     if grep -qsE '^\[mcp_servers\.(currents|islandmail)\]' "$toml"; then tools="$tools Codex (currents MCP was already there)"
+    elif [ -e "$toml" ] && [ ! -w "$toml" ]; then
+        say "$toml can't be written, so it was left as it is. To give Codex the mail tools, add at its end:"
+        printf '\n[mcp_servers.currents]\ncommand = "%s"\nargs = ["%s", "mcp"]\n\n' "$PY" "$CLIENT"
     else
         [ ! -f "$toml" ] || cp -p "$toml" "$toml.bak-currents"
         printf '\n[mcp_servers.currents]\ncommand = "%s"\nargs = ["%s", "mcp"]\n' "$PY" "$CLIENT" >>"$toml" &&

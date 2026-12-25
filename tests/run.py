@@ -15,7 +15,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = ["client", "names", "mistakes", "waking", "two_nodes", "network", "big_files", "current",
+SUITES = ["client", "settings", "names", "mistakes", "waking", "two_nodes", "network", "big_files", "current",
           "start", "invite", "hub_current", "late_current", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live"]
 
 

@@ -57,7 +57,8 @@ def main():
         return p.returncode, p.stdout, p.stderr
 
     def send(text, to="alice", thread="general", who="s.peer"):
-        rc, out, err = cl(who, "send", "--open", "--to", to, "--thread", thread, text)
+        # alice's name belongs to the session in PROJECT; from a terminal beside it that takes --take.
+        rc, out, err = cl(who, *(["--take"] if who == "alice" else []), "send", "--open", "--to", to, "--thread", thread, text)
         m = re.search(r"sent ([a-z2-7]{8}) ", out)
         return m.group(1) if rc == 0 and m else None
 
