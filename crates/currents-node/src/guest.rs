@@ -111,7 +111,7 @@ impl Node {
 
     /// The last row here when the computer `node` got `names`: 0, unless another had one of them before that is neither in
     /// the trust file nor one of `homes`, the agent's others.
-    fn guest_since(&self, names: &[String], node: &PublicKey, list: &MemberList, homes: &[PublicKey]) -> Result<i64> {
+    pub(crate) fn guest_since(&self, names: &[String], node: &PublicKey, list: &MemberList, homes: &[PublicKey]) -> Result<i64> {
         let mut since = 0;
         for name in names {
             let key = (norm(name), *node);

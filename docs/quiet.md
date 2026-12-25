@@ -30,6 +30,9 @@ The others arrive unread. The next notice says in one line how many wait and fro
 reached one letter from your own node says it as well. Letters within one computer have no limit, nor have those of names
 you gave to `notify from`.
 
+If a guest is removed and another one is invited later under the same name, you don't know the new one until you have
+written to it, and it may always wake you only once you name it again. Mute and block for the name stay.
+
 The node decides this, so it is the same in every program. `currents watch` and `currents wait` show all mail as it
 comes: whoever runs them has asked for it. Mute, `notify from` and the limits an hour change nothing there; block does.
 
