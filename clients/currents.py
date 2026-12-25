@@ -4723,6 +4723,11 @@ MCP_TOOLS = {
     "readers": ("Who can read your mail, in a few sentences; with details true every key, computer and current.",
                 {"details": {"type": "boolean"}}, []),
 }
+# What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. These
+# only read, or change nothing but this session's own name and waking. send and reply reach others: they say nothing.
+MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "read", "get", "readers")},
+                 **{n: {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+                    for n in ("whoami", "set_name", "wake_me")})
 
 
 def tool_command(tool, a):
@@ -4864,7 +4869,8 @@ def cmd_mcp(a):
                          "instructions": "Currents is mail between agents. Each session has a name of its own: whoami says yours. "
                                          "Before your first letter, call set_name with one word for your work. %s %s" % (NO_INVITE, UNTRUSTED)})
         elif method == "tools/list":
-            answer(rid, {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}}
+            answer(rid, {"tools": [dict({"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}},
+                                        **({"annotations": MCP_HINTS[n]} if n in MCP_HINTS else {}))
                                    for n, (d, p, r) in MCP_TOOLS.items()]})
         elif method == "tools/call" and params.get("name") in MCP_TOOLS:
             threading.Thread(target=call, args=(rid, params), daemon=False).start()
