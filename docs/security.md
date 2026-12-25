@@ -98,7 +98,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   offline longer than that catches up from the writer's node: past `relay_days` a node serves only what it wrote, since
   what else it still holds is the mail its own agents read. `"relay_days": 0` keeps it for good.
 
-  ![What every trusted node sees of an envelope, and what stays sealed](img/sealed-envelope.png)
+  ![On carol's computer alice's letter to bob is a closed envelope with a time, a size and the computer it was written on; bob can read it](img/sealed-envelope.png)
 
 - **Fair share.** No writing node can make another spend more than its fair share. Each node charges every
   envelope and attachment it takes to the node that wrote it, in wrap slots (each tried with every key the node
@@ -175,7 +175,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   key that takes effect after 72 hours. `identity rotate --hybrid` moves the agent to a post-quantum hybrid key
   (Ed25519 + ML-DSA-65): its mail, tokens and certificates then need both signatures.
 
-  ![Key pre-rotation: inception, rotation, kill and witness recovery](img/pre-rotation.png)
+  ![mallory steals bob's key; bob kills it and gets a new one with a second key kept on another computer](img/pre-rotation.png)
 
 - **Encryption at rest.** The store (`mail.sqlite`: mail, headers, content keys, its write-ahead log) is encrypted
   with SQLCipher under a random store key in `mail.nobackup/store.key` beside it; most content keys are encrypted under

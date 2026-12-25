@@ -18,4 +18,4 @@ never synced with directly, such as the node of a member of a current, met only 
 from its node` and raise no undelivered notice. A node your node did sync with but can no longer reach is treated
 like one that is down: its readers raise the notice.
 
-![Receipts are held by the reader's node and fetched by the sender's node alone](img/receipts.png)
+![alice's letter goes to bob, and only alice's computer gets the receipt; carol's learns nothing of it](img/receipts.png)

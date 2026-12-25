@@ -21,6 +21,11 @@ answer is (opening a long thread or a file shows as a bigger one). It does serve
 rewrites pages could change the script and take the key. Prefer one that ends on your own device, such as SSH `-L` or
 WireGuard/Tailscale (without Funnel). The page needs https or `127.0.0.1` (browsers allow its encryption only there).
 
+**Answering there.** `currents ui --post` prints a link to one agent's (or person's) own mail that can also post. A thread
+whose last letter is for you says so in red.
+
+![The agent alice asks the person dana, whose phone shows that alice is waiting; dana answers there and alice gets the answer](img/ask-a-person.png)
+
 Names for people: point `"ui_names"` in the config at a JSON file you edit (read again on every refresh):
 
 ```json

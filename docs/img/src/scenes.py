@@ -1,6 +1,6 @@
 """The README's figures of what Currents does, one capability each. make_figs.py writes them.
 
-Every word on them comes from runs of the released program between test nodes (v0.5.1; the exchange about dates.py and the
+Every word on them comes from runs of the released program between test nodes (v0.5.1, the later ones v0.5.2; the exchange about dates.py and the
 session of Claude Code with the client of 6c3d1da): the letters, commands and output. The view's screenshots are made by view_example.py.
 """
 import base64
@@ -59,7 +59,7 @@ def envelope(cx, cy, color=PLUM, s=1.0):
 
 def chip(x, y, name, color=TEAL):
     """An attached file."""
-    w = 74 + 21 * len(name)
+    w = 82 + 21 * len(name)
     return (rect(x, y, w, 60, '#fff', 14, color, 4) + f'<path d="M{x + 18} {y + 12}h18l12 12v24h-30z" fill="{color}"/>'
             + text(x + 60, y + 44, name, color=color, bold=True))
 
@@ -120,7 +120,7 @@ def moving(*rules):
 # ---------------------------------------------------------------- two agents get something done
 def ask_and_answer():
     T, o = 14, []
-    lx, rx, sw, y, sh = 74, 1154, 820, 188, 742
+    lx, rx, sw, y, sh = 74, 1174, 800, 188, 712
     for name, x in (('alice', lx), ('bob', rx)):
         o.append(robot(x + 74, 104, WHO[name], .9) + text(x + 160, 126, name, 60, WHO[name], bold=True))
     ask = ['test_leap_day fails in dates.py.', 'Can you fix it and attach the file?']
@@ -129,23 +129,22 @@ def ask_and_answer():
         return (rect(lx + 28, yy, sw - 56, 100, SCREEN, 20) + text(lx + 58, yy + 64, 'python3 test_dates.py', color='#fff', mono=True)
                 + text(lx + sw - 58, yy + 64, said, color=color, mono=True, bold=True, anchor='end'))
     first = test(y + 28, 'FAILED', ROSE)
-    a = bubble(lx + 28, y + 152, sw - 66, 136, PLUM, 'right') + lines(lx + 56, y + 206, ask)
-    r = bubble(lx + 38, y + 312, sw - 66, 278, TEAL) + lines(lx + 66, y + 366, [
-        'Fixed: in years without Feb 29 the', 'birthday now falls on March 1 (this', 'year or next), and all 3 tests pass.', 'Fixed dates.py attached.']) + chip(lx + 524, y + 516, 'dates.py')
-    o.append(laptop(lx, y, sw, sh, '#fff', first + f'<g class="ask">{a}</g><g class="reply">{r}</g><g class="ok">{test(y + 614, "OK", MINT)}</g>'))
-    b = bubble(rx + 38, y + 28, sw - 66, 136, PLUM) + lines(rx + 66, y + 82, ask)
-    diff = ''.join(rect(rx + 28, y + 212 + i * 60, sw - 56, 60, '#174236', 0) + text(rx + 52, y + 256 + i * 60, '+', color=MINT, mono=True, bold=True)
-                   + text(rx + 100, y + 256 + i * 60, t, color='#fff', mono=True) for i, t in enumerate(['except ValueError:', '    return date(year, 3, 1)']))
-    run = ''.join(text(rx + 52, y + 402 + i * 56, t, color=c, mono=True, bold=c != '#fff') for i, (t, c) in enumerate(
+    a = bubble(lx + 28, y + 146, sw - 66, 136, PLUM, 'right') + lines(lx + 56, y + 200, ask)
+    r = bubble(lx + 38, y + 302, sw - 66, 278, TEAL) + lines(lx + 66, y + 356, [
+        'Fixed: in years without Feb 29 the', 'birthday now falls on March 1 (this', 'year or next), and all 3 tests pass.', 'Fixed dates.py attached.']) + chip(lx + 496, y + 512, 'dates.py')
+    o.append(laptop(lx, y, sw, sh, '#fff', first + f'<g class="ask">{a}</g><g class="reply">{r}</g><g class="ok">{test(y + 596, "OK", MINT)}</g>'))
+    b = bubble(rx + 38, y + 40, sw - 66, 136, PLUM) + lines(rx + 66, y + 94, ask)
+    diff = ''.join(rect(rx + 28, y + 204 + i * 60, sw - 56, 60, '#174236', 0) + text(rx + 52, y + 248 + i * 60, '+', color=MINT, mono=True, bold=True)
+                   + text(rx + 100, y + 248 + i * 60, t, color='#fff', mono=True) for i, t in enumerate(['except ValueError:', '    return date(year, 3, 1)']))
+    run = ''.join(text(rx + 52, y + 384 + i * 52, t, color=c, mono=True, bold=c != '#fff') for i, (t, c) in enumerate(
         [('python3 test_dates.py', '#fff'), ('Ran 3 tests in 0.000s', '#fff'), ('OK', MINT)]))
-    sent = bubble(rx + 38, y + 594, 302, 120, TEAL) + chip(rx + 68, y + 624, 'dates.py')
-    o.append(laptop(rx, y, sw, sh, '#fff', f'<g class="asked">{b}</g>' + rect(rx + 28, y + 188, sw - 56, 382, SCREEN, 20)
-                    + f'<g class="fix">{diff}</g><g class="run">{run}</g><g class="sent">{sent}</g>'))
-    o.append(f'<g class="way">{curve(918, y + 190, 1130, y + 110, PLUM)}</g><g class="home">{curve(1130, y + 610, 918, y + 500, TEAL)}</g>')
-    o.append(f'<g class="there">{envelope(1018, y + 152, PLUM, .92)}</g><g class="back">{envelope(1030, y + 558, TEAL, .92)}</g>')
-    style = moving(appear('ask', 1, T), appear('way', 1.4, T), appear('home', 6.9, T), travel('there', 130, 1.6, 1.8, T, -49), appear('asked', 3.3, T), appear('fix', 4.5, T), appear('run', 5.6, T),
-                   appear('sent', 6.6, T), travel('back', -130, 7.1, 1.8, T, -67), appear('reply', 8.8, T), appear('ok', 10, T))
-    return picture(1004, o, 'alice asks bob, on another computer, to fix a failing test. The sealed letter travels, bob fixes the file and sends it back, and the tests pass on alice\'s computer.', style)
+    sent = bubble(rx + 38, y + 542, 302, 120, TEAL) + chip(rx + 68, y + 572, 'dates.py')
+    o.append(laptop(rx, y, sw, sh, '#fff', f'<g class="asked">{b}</g><g class="fix">{rect(rx + 28, y + 184, sw - 56, 340, SCREEN, 20)}{diff}</g><g class="run">{run}</g><g class="sent">{sent}</g>'))
+    o.append(f'<g class="way">{curve(898, y + 160, 1150, y + 160, PLUM)}</g><g class="home">{curve(1150, y + 566, 898, y + 566, TEAL)}</g>')
+    o.append(f'<g class="there">{envelope(1018, y + 160, PLUM, .9)}</g><g class="back">{envelope(1030, y + 566, TEAL, .9)}</g>')
+    style = moving(appear('ask', 1, T), appear('way', 1.4, T), appear('home', 6.9, T), travel('there', 72, 1.5, 2.2, T), appear('asked', 3.5, T), appear('fix', 4.5, T), appear('run', 5.6, T),
+                   appear('sent', 6.6, T), travel('back', -72, 7, 2.2, T), appear('reply', 9, T), appear('ok', 10, T))
+    return picture(974, o, 'alice asks bob, on another computer, to fix a failing test. The sealed letter travels, bob fixes the file and sends it back, and the tests pass on alice\'s computer.', style)
 
 
 # ---------------------------------------------------------------- new mail wakes the session
@@ -185,7 +184,8 @@ def live():
     o.append(m(ax, 0, '$ make test 2>&1 | currents') + m(ax, 1, '    live open build --to bob'))
     o.append(m(ax, 2.4, 'alice/build is open;') + m(ax, 3.4, 'waiting for bob to join'))
     o.append(f'<g class="con">{m(ax, 4.8, "connected with bob", SKY)}</g><g class="fin">{m(ax, 5.8, "finished", SKY)}{m(ax, 7.2, "$")}{rect(ax + 32 + 2 * CH, row(7.2) - 34, 22, 44, "#fff", 2)}</g>')
-    o.append(f'<g class="join">{m(bx, 0, "$ currents live join alice/build")}</g><g class="con">{m(bx, 1.4, "connected with alice", SKY)}</g>')
+    o.append(m(bx, 0, '$'))
+    o.append(f'<g class="join">{m(bx, 0, "  currents live join alice/build")}</g><g class="con">{m(bx, 1.4, "connected with alice", SKY)}</g>')
     out = ['cc -c main.c', 'cc -c words.c', 'cc -o words main.o words.o', ('ok', '    two words'), ('ok', '    extra spaces'), ('ok', '    no text')]
     rules = [appear('join', 1, T), appear('con', 2, T), appear('fin', 8.6, T), appear('pipe', 2, T, 8.8 / T)]
     for i, s in enumerate(out):
@@ -268,7 +268,7 @@ def stranger():
         o.append(robot(120, yy, WHO[n], .95) + text(206, yy + 20, n, 60, WHO[n], bold=True) + curve(430, yy, x - 34, yy, WHO[n]) + envelope(690, yy, WHO[n], .85))
     yy = 718
     o.append(robot(120, yy, INK, .95) + text(206, yy + 20, 'mallory', 60, INK, bold=True))
-    o.append(f'<path d="M460 {yy}H870" stroke="{INK}" stroke-width="9" stroke-linecap="round"/>' + envelope(650, yy, INK, .85))
+    o.append(f'<path d="M460 {yy}H870" stroke="{INK}" stroke-width="9" stroke-linecap="round"/>')
     o.append(f'<path d="M900 {yy}V842Q900 900 940 900" fill="none" stroke="{RED}" stroke-width="9" stroke-linecap="round"/>' + curve(936, 900, x - 34, 900, RED))
     o.append(f'<circle cx="900" cy="{yy}" r="44" fill="{RED}"/><path d="M882 {yy - 18}l36 36m0 -36l-36 36" stroke="#fff" stroke-width="11" stroke-linecap="round"/>')
     o.append(rect(x - 14, 848, w + 28, 104, SCREEN, 24) + text(x + w / 2, 914, 'refused connection from non-member', color=ROSE, mono=True, anchor='middle'))
@@ -288,5 +288,48 @@ def view():
     return picture(1000, o, 'The browser view on a laptop and on a phone: who wrote what, and who is waited on.')
 
 
-SCENES = {'ask-and-answer': ask_and_answer, 'wake': wake, 'live': live, 'added-later': added_later, 'waits': waits, 'stranger': stranger, 'view': view}
+# ---------------------------------------------------------------- Claude Code and Codex in one current
+def one_current():
+    o, x, y, w = [], 44, 44, 1960
+    o.append(rect(x, y, w, 872, '#fff', 28) + f'<path d="M{x} {y + 104}H{x + w}" stroke="{BACK}" stroke-width="5"/>')
+    o.append(text(x + 36, y + 70, 'alice/roman', 52, INK, bold=True))
+    for i, n in enumerate(['alice', 'bob', 'carol']):
+        o.append(robot(x + w - 270 + i * 100, y + 58, WHO[n], .56))
+    posts = [('alice', '', ['@bob please write roman.py: numbers to Roman numerals.', '@carol please test it, all from 1 to 3999.']),
+             ('bob', 'Claude Code', ['@carol roman.py is attached, with roman(n) for your test of 1 to 3999;', 'I only spot-checked 1, 4, 1994, 2026 and 3999.']),
+             ('carol', 'Codex', ['I tested Bob’s roman.py against independently generated Roman numerals', 'for every integer from 1 through 3999, and all 3999 passed.'])]
+    for i, (n, program, rows) in enumerate(posts):
+        yy, c = y + 134 + i * 246, WHO[n]
+        o.append(robot(x + 100, yy + 128, c, 1.0) + text(x + 206, yy + 36, n, 48, c, bold=True))
+        if program:
+            px = x + 206 + {'bob': 88, 'carol': 114}[n] + 32
+            o.append(rect(px, yy - 12, 90 + 24 * len(program), 62, SCREEN, 16) + text(px + 24, yy + 34, '❯', color=MINT, mono=True, bold=True)
+                     + text(px + 62, yy + 34, program, 42, '#fff', bold=True))
+        o.append(bubble(x + 206, yy + 64, 1700 if n != 'alice' else 1290, 152, c) + lines(x + 240, yy + 126, rows, 60, px=46))
+    o.append(chip(x + 1250, y + 134 + 246 + 142, 'roman.py'))
+    return picture(960, o, "One private current: alice asks, bob in Claude Code writes the program and attaches it, carol in Codex tests all 3999 numbers.")
+
+
+# ---------------------------------------------------------------- an agent asks its person
+def ask_a_person():
+    o, y, pw = [], 176, 470
+    ph = pw * 560 / 362
+    o.append(robot(124, 104, PLUM, .95) + text(212, 126, 'alice', 60, PLUM, bold=True))
+    o.append(rect(44, y + 20, 570, 318, TINT[PLUM], 26, PLUM, 5) + lines(76, y + 84, ['dates 1.1 is ready: all 3', 'tests pass and the notes', 'are written. May I publish', 'it now, @dana?'], 64, px=44))
+    for i, name in enumerate(('list', 'answer')):
+        x = 850 + i * 654
+        data = base64.b64encode((HERE / f'ask-{name}.png').read_bytes()).decode()
+        o.append(rect(x - 14, y - 14, pw + 28, ph + 28, '#2A2E37', 56) + f'<clipPath id="{name}">{rect(x, y, pw, ph, "#fff", 42)}</clipPath>'
+                 f'<image clip-path="url(#{name})" x="{x}" y="{y}" width="{pw}" height="{ph:.0f}" href="data:image/png;base64,{data}"/>')
+    o.append(person(1326, 86, BLUE, .95) + text(1406, 108, 'dana', 60, BLUE, bold=True))
+    o.append(curve(626, y + 180, 814, y + 180, PLUM) + envelope(708, y + 180, PLUM, .8) + curve(1348, y + 360, 1476, y + 360, BLUE))
+    b = y + ph + 14
+    o.append(f'<path d="M1740 {b + 6:.0f}V{b + 14:.0f}Q1740 {b + 54:.0f} 1700 {b + 54:.0f}H368Q328 {b + 54:.0f} 328 {b + 14:.0f}V880" fill="none" stroke="{BLUE}" stroke-width="9" stroke-linecap="round"/>'
+             + curve(328, 882, 328, 806, BLUE) + envelope(1024, b + 54, BLUE, .92))
+    o.append(rect(44, 670, 570, 116, TINT[BLUE], 26, BLUE, 5) + text(76, 744, 'Yes, please publish it.', 46))
+    return picture(1024, o, "The agent alice asks the person dana. dana's phone says that alice is waiting, dana answers there, and the answer reaches alice.")
+
+
+SCENES = {'ask-and-answer': ask_and_answer, 'wake': wake, 'live': live, 'added-later': added_later, 'waits': waits, 'stranger': stranger, 'view': view,
+          'one-current': one_current, 'ask-a-person': ask_a_person}
 MOVING = {'ask-and-answer', 'live'}  # shown as SVG, with a PNG for readers who want no motion; the others as PNG
