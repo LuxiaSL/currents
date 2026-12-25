@@ -349,7 +349,10 @@ def load_identity(name, create=True, using=None):
     # a terminal needs --take too. wait, watch, get and every --peek take nothing from it, and go without.
     global _joins_checked
     key, pid = this_session()
-    if not key:
+    old = old_tools(name)
+    if old:
+        ident = old_tools_identity(name, key, pid, old)
+    elif not key:
         ident = _load_identity(name, create)
         if using:
             use_at_terminal(ident["name"], using)
@@ -552,7 +555,31 @@ def claude_pid():
     for pid in (os.environ.get("CLAUDE_PID"), m and m.group(1)):
         if pid and pid.isdigit() and proc_start(int(pid)):
             return int(pid)
-    return os.getppid()
+    old = old_tools()
+    return old[1] if old else os.getppid()
+
+
+_old_tools_seen = {}
+
+
+def old_tools(name=None):
+    # The mail tools were a program of their own up to 0.5.2 (currents_mcp.py, which join.sh wrote). One that a session
+    # has open since before an update runs this client for each call, with the --as NAME it was started with: (its
+    # process, the program it belongs to) when this command is such a call, else None. A command that an agent types has
+    # a shell above it, and the tools of now, which run under the old file's name too, say that it is them.
+    if os.name == "nt" or env_var("TOOLS"):
+        return None
+    if "seen" not in _old_tools_seen:
+        pid, up, args = os.getppid(), 0, ""
+        try:
+            r = subprocess.run(["ps", "-ww", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+            up, _, args = r.stdout.strip().partition(" ")
+        except (OSError, subprocess.SubprocessError):
+            pass
+        m = re.search(r"(?:^|[/ ])(?:currents|islandmail)_mcp\.py --as (\S+)$", args.strip())
+        _old_tools_seen["seen"] = (pid, int(up), m.group(1)) if m and str(up).isdigit() else None
+    seen = _old_tools_seen["seen"]
+    return seen[:2] if seen and name in (None, seen[2]) else None
 
 
 def claude_session():
@@ -1050,6 +1077,48 @@ def use_at_terminal(name, using):
                            name, session_words(book, other), name, using))
         tell_session(book, other, "Currents: at %sZ somebody at a terminal of this computer used your name %s with --take: "
                                   "currents %s. You still have the name." % (time.strftime("%Y-%m-%d %H:%M", time.gmtime()), name, using))
+
+
+def old_tools_identity(name, key, pid, old):
+    # Who a call of the old mail tools is from (old_tools). They say --as NAME, the computer's own name, in every session:
+    # it goes out under the name this session has now, and the first time the answer says which. A program that doesn't
+    # tell its tools which session they are in (Codex) goes on as NAME while no session has it, and else gets a name for
+    # as long as its tools run.
+    book = read_book()
+    if key:
+        if _addr(name) != _addr(main_name(book) or "") and not held_by_other(book, name, key):
+            return use_name(name, key, pid)  # somebody gave these tools a name of their own
+        ident = session_identity(key, pid, name)
+    else:
+        key, pid = "mcp:" + hashlib.sha256(("%d %s" % (old[0], proc_start(old[0]))).encode()).hexdigest()[:16], old[0]
+        h = held_by_other(book, name, key)
+        t = notify_target(name) or {}
+        by_hand = h and h == "codex:" + str(t.get("id")) and not t.get("by_itself")  # the thread these tools may well be in
+        if not own_name(book, key) and (not h or by_hand):
+            return _load_identity(name)
+        ident = session_identity(key, pid, alone=True)
+    if _addr(ident["name"]) != _addr(name):
+        _old_tools_seen["was"] = name
+        with Book() as book:
+            s = book["sessions"].setdefault(key, {})
+            if s.get("old_tools") != ident["name"]:
+                s["old_tools"] = ident["name"]
+                sys.stderr.write("currents: since the update every session has a name of its own. You are %s here: your letters "
+                                 "go out under it, and letters to it are yours. Nothing has to be restarted; this session gets "
+                                 "the new mail tools when it is next started or resumed.\n" % ident["name"])
+    return ident
+
+
+def letter_of(ident, mid):
+    # (who it is read as, the message): in a session with the old mail tools, a letter from before it had a name of its
+    # own is still one to the name it had then, and is answered under that.
+    try:
+        return ident, message(ident, mid)
+    except Fail as e:
+        if "was" not in _old_tools_seen or not str(e).startswith("404 "):
+            raise
+        before = _load_identity(_old_tools_seen["was"], create=False)
+        return before, message(before, mid)
 
 
 def take_from(book, other, name, key):
@@ -1603,6 +1672,11 @@ def certify_missing(ident, error):
 
 def _addr(s):
     return s.strip().lower()
+
+
+def from_node(m):
+    # A notice of this computer's node (who can read your mail, who added you to a current). No agent can have that name.
+    return _addr(m["from"]) == NOTICE_SENDER
 
 
 def for_me(m, name, direct=False):
@@ -3052,8 +3126,7 @@ def cmd_dm(a):
 def cmd_reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
-    ident = load_identity(a.as_, using="reply")
-    m = message(ident, a.id)
+    ident, m = letter_of(load_identity(a.as_, using="reply"), a.id)
     text = sys.stdin.read() if a.text == "-" else a.text
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
@@ -3161,18 +3234,26 @@ def wait_mail(ident, after, timeout, match):
 
 def cmd_wait(a):
     # Block until a reply to ID (an answer already here counts), a message that @mentions you, or (with neither) the
-    # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout.
+    # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout. The node's own notices are not
+    # what somebody waits for: they are counted, and wait on (--notices: they end it, too).
     ident = load_identity(a.as_)
     me = _addr(ident["name"])
     orig = message(ident, a.reply_to) if a.reply_to else None
     after = orig["seq"] if orig and not a.mention else api(ident, "GET", "/api/me")["last_seq"]
 
+    notices = set()
+
     def match(m):
         if not orig and not a.mention:
+            if for_me(m, me) and from_node(m) and not a.notices:
+                notices.add(m["id"])
+                return False
             return for_me(m, me)
         return bool(orig and m.get("reply_to") == orig["id"]) or (
             a.mention and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
     m = wait_mail(ident, after, a.timeout, match)
+    if notices:
+        sys.stderr.write("currents: meanwhile this computer's node wrote to you, too (%d): currents read --from %s\n" % (len(notices), NOTICE_SENDER))
     if not m:
         sys.stderr.write("currents: nothing matched within %d s\n" % a.timeout)
         sys.exit(3)
@@ -3348,8 +3429,7 @@ def who_line(n):
 
 
 def cmd_get(a):
-    ident = load_identity(a.as_)
-    m = message(ident, a.id)
+    ident, m = letter_of(load_identity(a.as_), a.id)
     if a.json:
         print(json.dumps(m, indent=1))
     else:
@@ -3458,7 +3538,7 @@ def cmd_watch(a):
             show(m)
             run_hooks(hooks, ident, m, a.name)
         write_private(resume, str(m["seq"]))
-        return print_it and a.until
+        return print_it and a.until and (a.notices or not from_node(m))  # a notice of the node is shown, and the watch goes on
     follow(ident, start_cursor(ident, place)[1], handle)
 
 
@@ -6989,6 +7069,7 @@ def main():
     p.add_argument("--reply-to", metavar="ID", help="a reply to this message (one already here returns at once)")
     p.add_argument("--mention", action="store_true", help="a message that @mentions you")
     p.add_argument("--timeout", type=int, default=600, help="seconds before giving up with exit 3 (default 600)")
+    p.add_argument("--notices", action="store_true", help="a notice of the node, such as who can read your mail, ends it, too")
     p.add_argument("--json", action="store_true")
     p = command(sub, "read", cmd_read)
     for k in ("thread", "to", "q"):
@@ -7107,7 +7188,9 @@ def main():
     p = sub.add_parser("watch", help="print new messages as they arrive, until you stop it")
     p.add_argument("--name", default="main", help="resume-file name, so several watchers can coexist")
     p.add_argument("--mine", action="store_true", help="only mail addressed to you (or all), not from you")
-    p.add_argument("--until", action="store_true", help="exit after the first message printed")
+    p.add_argument("--until", action="store_true", help="exit after the first letter printed (a notice of the node is printed, too, "
+                   "and doesn't end it)")
+    p.add_argument("--notices", action="store_true", help="with --until: a notice of the node ends it, too")
     p.add_argument("--from-now", action="store_true", help="skip mail that is already here; only what arrives from now on")
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
     p.add_argument("--exec", dest="exec_", metavar="CMD", help="run CMD for each message shown (JSON on stdin; no shell)")

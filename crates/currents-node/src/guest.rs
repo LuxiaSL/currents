@@ -8,6 +8,9 @@
 //!
 //! Every other agent here is taken out of the letter's audience, so it neither sees the letter nor is woken. A letter that
 //! then has no reader left here is refused, and the guest's node is told that it was, but not who else is here.
+//!
+//! An agent that is only vouched for in one current (`Node::open_vouched`) is less than a guest: it was invited to nobody,
+//! reaches that current's members alone, and brings none of the agents here into it but those that wrote to it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -66,7 +69,10 @@ impl Node {
         if wrote {
             return Ok(true);
         }
-        let (last, wrote) = self.store.wrote_to(&a.sub, &guest.names, after)?;
+        let list = self.members.read().unwrap().clone();
+        let me = self.me();
+        let ours = |node: &str| parse_key(node).is_ok_and(|k| k == me || (list.is_node(&k) && !list.is_scoped(&k)));
+        let (last, wrote) = self.store.wrote_to(&a.sub, &guest.names, after, ours)?;
         self.guests.lock().unwrap().written.insert(key, (last, wrote));
         Ok(wrote)
     }
@@ -76,6 +82,26 @@ impl Node {
         let writer = parse_key(&env.node)?;
         let Some(guest) = members.scope(&writer) else { return Ok(()) };
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
+        self.keep_to(&guest, false, env, o, members, &meta)
+    }
+
+    /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
+    /// members. An event of its that brings in an agent here which never wrote to it is refused as a whole.
+    pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, members: &MemberList, meta: &Meta) -> Result<()> {
+        let stranger = Scope { names: vec![o.header.from.clone()], share: vec![] };
+        if let Some(event) = &meta.event {
+            let (agents, state) = (self.agents(), self.current_state(&o.header.thread)?);
+            for n in event.added().iter().filter(|n| !state.as_ref().is_some_and(|s| s.is_member(n))) {
+                for a in members::named(&agents, n).filter(|a| self.is_here(a)) {
+                    ensure!(self.may_write_to(&stranger, a)?, "an agent that is only vouched for adds one here that never wrote to it");
+                }
+            }
+        }
+        self.keep_to(&stranger, true, env, o, members, meta)
+    }
+
+    fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, members: &MemberList, meta: &Meta) -> Result<()> {
+        let writer = parse_key(&env.node)?;
         // Shown to nobody (`HIDDEN_KINDS`), and a receipt counts only from a reader of the letter it is for.
         if meta.receipt.is_some() || meta.ui_consent.is_some() {
             return Ok(());
@@ -87,6 +113,7 @@ impl Node {
         // Who only reads along in an open current is no member of it, and gets nothing from guests.
         let talk = state.as_ref().filter(|s| match s.kind {
             Kind::Private => true,
+            Kind::Open if vouched => true, // the vouch is for this current
             Kind::Open => s.is_member(&o.header.from) && s.creator.as_deref().is_some_and(|c| !by_guest(c)),
             Kind::Dm => false,
         });
@@ -98,7 +125,7 @@ impl Node {
                 continue;
             }
             let member = talk.is_some_and(|s| s.is_member(&a.name));
-            if member || self.may_write_to(&guest, a)? { reached = true } else { out.insert(key); }
+            if member || self.may_write_to(guest, a)? { reached = true } else { out.insert(key); }
         }
         if out.is_empty() {
             return Ok(());
@@ -107,6 +134,7 @@ impl Node {
         ensure!(state.as_ref().is_some_and(|s| s.created) || matches!(meta.event, Some(Event::Create { .. }))
                 || !current.is_some_and(|c| creator_of(c).is_some()), "a guest's post in a current that is not known here yet");
         if !reached && self.store.grants_for(&env.id)?.is_empty() {
+            ensure!(!vouched, NOT_INVITED);
             let mut guests = self.guests.lock().unwrap();
             let refused = guests.refused.entry(writer).or_default();
             if !refused.contains(&env.id) {
@@ -467,5 +495,133 @@ mod tests {
         let scope = Scope { names: vec![], share: vec!["moss".into(), "ops.".into()] };
         for yes in ["moss", "Moss.tests", "ops.heron"] { assert!(invited(&scope, yes), "{yes}"); }
         for no in ["mossy", "heron", "ops"] { assert!(!invited(&scope, no), "{no}"); }
+    }
+}
+
+/// Agents that only a guest's vouch lets in, and a guest that tries to reach further with them.
+#[cfg(test)]
+mod vouched_tests {
+    use super::*;
+    use crate::node::tests::{hold, sealed_net, token};
+    use crate::node::Caller;
+    use currents_core::current::VouchEntry;
+    use currents_core::envelope::{Attest, Body, Draft, Mode, PostStatement};
+    use currents_core::keys::Seed;
+    use currents_core::now_millis;
+    use serde_json::json;
+
+    /// `mac` holds h.bob and h.heron; dana's node `pod` is a guest here, invited to h.bob.
+    struct N { mac: Node, pod: Node, bob: Caller, heron: Caller, dana: Caller }
+
+    fn net() -> N {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let h = Seed::generate();
+        hold(&mac, "h.heron", &h);
+        mac.certify_identities();
+        for (a, b) in [(&mac, &pod), (&pod, &mac)] {
+            for c in a.store.certs_at(None, i64::MAX).unwrap() { b.take_cert(&c).unwrap(); }
+            for r in a.kem_records() { b.store.put_identity_kem(&r, false).unwrap(); }
+        }
+        mac.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
+        let heron = mac.verify(&token(&h, "h.heron", &mac)).unwrap();
+        let dana = pod.verify(&token(&seed_of(&pod), "dana", &pod)).unwrap();
+        N { mac, pod, bob, heron, dana }
+    }
+
+    fn seed_of(pod: &Node) -> Seed {
+        pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1
+    }
+
+    fn sync(from: &Node, to: &Node) {
+        let sql = "SELECT e.env FROM messages m JOIN envelopes e ON e.id = m.id WHERE m.day != 'local' AND m.node = ? ORDER BY m.id";
+        let raw: Vec<String> = from.store.conn().prepare(sql).unwrap().query_map([fmt_key(&from.me())], |r| r.get(0)).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        for e in raw { let _ = to.ingest(serde_json::from_str(&e).unwrap()); }
+    }
+
+    /// A post as a program of the writer's own would make it, for whichever readers it likes.
+    #[allow(clippy::too_many_arguments)]
+    fn craft(n: &N, node: &Seed, agent: &Seed, from: &str, sub: &str, to: &str, thread: &str, meta: &str, text: &str, rcpt: &[&str]) -> Envelope {
+        let list = n.mac.members.read().unwrap().clone();
+        let mut keys: Vec<PublicKey> = rcpt.iter().map(|k| parse_key(k).unwrap()).collect();
+        keys.push(agent.public());
+        let mut sorted: Vec<(String, PublicKey)> = keys.iter().map(|k| (fmt_key(k), *k)).collect();
+        sorted.sort(); sorted.dedup();
+        let keys: Vec<PublicKey> = sorted.into_iter().map(|(_, k)| k).collect();
+        let ts = currents_core::ts_from_millis(now_millis());
+        let salt = currents_core::random_bytes::<16>();
+        let digest = currents_core::envelope::post_digest_meta(&salt, text, &[], meta).unwrap();
+        let st = PostStatement { from, sub, to, thread, mode: Mode::Private, ts: &ts, digest: &digest, blobs: &[], recipients: &keys }.signing_bytes(&list);
+        let attest = Attest { key: fmt_key(&agent.public()), digest, sig: currents_core::b64u(&agent.sign(&st)), cert: None };
+        let body = Body { text: text.into(), files: vec![], salt: currents_core::b64u(&salt), meta: meta.into() };
+        Envelope::seal(Draft { thread, parents: vec![], ts, from, to, mode: Mode::Private, body: &body, blobs: vec![], attest, recipients: &keys }, node).unwrap()
+    }
+    impl N {
+        fn sees(&self, who: &Caller, id: &str) -> bool {
+            self.mac.store.row_of(id).unwrap().is_some_and(|r| self.mac.store.visible(&r, who))
+        }
+
+        /// Whether dana's direct letter reaches h.heron.
+        fn letter(&self) -> bool {
+            let p = self.pod.post(&self.dana, &json!({ "to": "h.heron", "mode": "private", "text": "for heron" })).unwrap();
+            let raw = self.pod.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap().remove(0);
+            let _ = self.mac.ingest(serde_json::from_str(&raw).unwrap());
+            self.sees(&self.heron, &p.row.env_id)
+        }
+
+        /// dana makes a current with h.bob, adds zed and vouches for it at a node unknown here.
+        fn zed(&self, private: bool, sub: &str) -> (Seed, Seed) {
+            let (node, zed) = (Seed::generate(), Seed::generate());
+            self.pod.new_current(&self.dana, "x", &["h.bob".into()], "", !private).unwrap();
+            sync(&self.pod, &self.mac);
+            let add = craft(self, &self.pod.seed, &seed_of(&self.pod), "dana", "agent:dana", "all", "dana/x",
+                            r#"{"room":"dana/x","event":{"op":"add","members":["zed"]}}"#, "added", &[&self.bob.key]);
+            self.mac.ingest(add).unwrap();
+            let v = VouchEntry { name: "zed".into(), sub: sub.into(), key: fmt_key(&zed.public()), nodes: vec![fmt_key(&node.public())] };
+            self.pod.current_send(&self.dana, "dana/x", json!({ "text": "vouched" }), Some(&Event::Vouch { members: vec![v] })).unwrap();
+            sync(&self.pod, &self.mac);
+            (node, zed)
+        }
+    }
+
+    #[test]
+    fn one_that_is_only_vouched_for_reaches_the_currents_members_alone() {
+        for private in [false, true] {
+            let n = net();
+            assert!(!n.letter());
+            let (node, zed) = n.zed(private, "agent:zed");
+            let post = |text: &str, readers: &[&str]| craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", r#"{"room":"dana/x"}"#, text, readers);
+            let e = post("to both", &[&n.heron.key, &n.bob.key]);
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(n.sees(&n.bob, &id) && !n.sees(&n.heron, &id), "private {private}");
+            let e = post("to heron alone", &[&n.heron.key]);
+            assert!(n.mac.ingest(e).unwrap_err().to_string().contains(NOT_INVITED));
+
+            // Nor does it bring heron in, for itself or for the guest.
+            let add = craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", r#"{"room":"dana/x","event":{"op":"add","members":["h.heron"]}}"#,
+                            "added", &[&n.heron.key, &n.bob.key]);
+            assert!(n.mac.ingest(add).is_err());
+            assert!(!n.mac.current_state("dana/x").unwrap().unwrap().is_member("h.heron"));
+            let e = craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "dana/x", r#"{"room":"dana/x"}"#, "from the guest",
+                          &[&n.heron.key, &n.bob.key]);
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(n.sees(&n.bob, &id) && !n.sees(&n.heron, &id), "private {private}");
+        }
+    }
+
+    #[test]
+    fn only_a_node_of_ours_says_that_an_agent_wrote_to_a_guest() {
+        let n = net();
+        let (node, zed) = n.zed(false, "agent:zed");
+        let e = craft(&n, &node, &zed, "zed", "agent:zed", "dana", "dana/x", r#"{"room":"dana/x"}"#, "yes", &[&n.bob.key]);
+        let id = e.id.clone();
+        n.mac.ingest(e).unwrap();
+        // As if its vouch had carried heron's sub, which is refused by itself (`current_vouched`).
+        assert_eq!(n.mac.store.conn().execute("UPDATE messages SET sender_sub = ? WHERE env_id = ?", [&n.heron.sub, &id]).unwrap(), 1);
+        assert!(!n.letter());
+        n.mac.post(&n.heron, &json!({ "to": "dana", "mode": "private", "text": "write to me" })).unwrap();
+        assert!(n.letter());
     }
 }
