@@ -103,12 +103,12 @@ impl Node {
         let writer = parse_key(&env.node)?;
         let Some(guest) = members.scope(&writer) else { return Ok(()) };
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
-        self.keep_to(&guest, false, env, o, members, &meta)
+        self.keep_to(&guest, false, env, o, &meta)
     }
 
     /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
     /// members. An event of its that brings in an agent here which never wrote to it is refused as a whole.
-    pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, members: &MemberList, meta: &Meta) -> Result<()> {
+    pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
         let stranger = Scope { names: vec![o.header.from.clone()], share: vec![] };
         if let Some(event) = &meta.event {
             let (agents, state) = (self.agents(), self.current_state(&o.header.thread)?);
@@ -118,10 +118,10 @@ impl Node {
                 }
             }
         }
-        self.keep_to(&stranger, true, env, o, members, meta)
+        self.keep_to(&stranger, true, env, o, meta)
     }
 
-    fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, members: &MemberList, meta: &Meta) -> Result<()> {
+    fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
         let writer = parse_key(&env.node)?;
         // Shown to nobody (`HIDDEN_KINDS`), and a receipt counts only from a reader of the letter it is for.
         if meta.receipt.is_some() || meta.ui_consent.is_some() {

@@ -151,7 +151,8 @@ fn in_our_words(args: &Value, answer: Result<String, ApiError>) -> Result<String
             let bare = given.trim().trim_start_matches('@');
             let kept = crate::node::field(&json!(bare), k, |_| true).unwrap_or_else(|_| bare.into());
             let ours = if ["current", "room", "thread"].contains(&k.as_str()) { safe_current(&kept) } else { shown_name(&kept) };
-            for name in [given, bare, &kept, &bare.to_lowercase(), &kept.to_lowercase()] {
+            let line = crate::node::one_line; // as some refusals put it
+            for name in [given, bare, &kept, &bare.to_lowercase(), &kept.to_lowercase(), &line(given), &line(bare), &line(&kept)] {
                 let known = plain_name(name.strip_prefix('~').unwrap_or(name)) || !name.contains(char::is_alphanumeric);
                 if !known && !names.iter().any(|(n, _)| n == name) { names.push((name.into(), ours.clone())); }
             }
