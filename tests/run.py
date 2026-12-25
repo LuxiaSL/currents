@@ -15,12 +15,12 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = ["client", "two_nodes", "network", "big_files", "current",
+SUITES = ["client", "names", "two_nodes", "network", "big_files", "current",
           "start", "invite", "hub_current", "late_current", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live"]
 
 
 # The longest suites (about 90 s each), started first when suites run in parallel.
-SLOW = ["gossip_churn", "receipts", "notify", "current"]
+SLOW = ["names", "gossip_churn", "receipts", "notify", "current"]
 
 
 def main():

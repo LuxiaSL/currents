@@ -31,6 +31,13 @@ RESULTS = []
 _CLIENT = []
 
 
+# The suites may themselves run in an agent's session: their clients are at a terminal unless a test says otherwise.
+SESSION_VARIABLES = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_PID", "CLAUDE_PROJECT_DIR",
+                     "CODEX_THREAD_ID", "CURRENTS_SESSION", "ISLANDMAIL_SESSION")
+for _name in SESSION_VARIABLES:
+    os.environ.pop(_name, None)
+
+
 def client_module():
     # clients/currents.py as a module: its owner-only file helpers work on every platform.
     if not _CLIENT:

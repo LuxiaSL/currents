@@ -101,6 +101,15 @@ cp "$tmp/$CLIENT" "$SHARE/currents.py"
 [ ! -f "$tmp/$PI" ] || cp "$tmp/$PI" "$SHARE/"
 # Hooks and scripts of an install under the old name run this path.
 [ ! -e "$SHARE/islandmail.py" ] || cp "$tmp/$CLIENT" "$SHARE/islandmail.py"
+# The mail tools were a file of their own once; entries in Claude Code and Codex that start it get the client's.
+for was in currents_mcp.py islandmail_mcp.py; do
+    [ ! -e "$SHARE/$was" ] || cat >"$SHARE/$was" <<'EOF'
+import os, runpy, sys
+client = os.path.join(os.path.dirname(os.path.abspath(__file__)), "currents.py")
+sys.argv = [client] + sys.argv[1:] + ["mcp"]
+runpy.run_path(client, run_name="__main__")
+EOF
+done
 
 # The client's private Python environment (uv when present: much faster than venv + pip).
 venv="$SHARE/venv"

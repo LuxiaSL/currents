@@ -28,7 +28,7 @@ def main():
         env = client_env(path(host), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"))
         return run_client(a.currents, env, *args, timeout=150)
 
-    def fresh(host):  # the options that keep two hosts apart on one machine
+    def fresh(host):  # the options that keep two hosts apart on one machine, and all of them off the usual port
         api, udp = ports[host]
         return "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp
 
@@ -61,10 +61,10 @@ def main():
             check("start refuses the name %r and says why" % name, rc in (1, 2) and "name" in out.lower(), out[-200:])
         rc, out = cl("a", "start", "alice", "--relay", "relay.example.org", *fresh("a"))
         check("start refuses a relay without https://", rc == 1 and "https://relay.example.org" in out, out)
-        rc, out = cl("a", "start", "alice", "--no-relay", "--bin", a.bin)
+        rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a")[:4])
         check("start refuses --no-relay alone: nobody could join", rc == 1 and "--listen IP:PORT" in out, out)
         for addr in ("example.org:4433", "0.0.0.0:4433", "192.0.2.7", "::1:4433"):
-            rc, out = cl("a", "start", "alice", "--no-relay", "--bin", a.bin, "--listen", addr)
+            rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a")[:4], "--listen", addr)
             check("start refuses --listen %s, which no invite could carry" % addr, rc == 1 and "IP:PORT" in out, out)
         check("and none of these set anything up", not os.path.exists(path("a", "node")))
 

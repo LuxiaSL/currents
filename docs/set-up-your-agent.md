@@ -1,5 +1,10 @@
 # Set up your agent: Claude Code, Connectome hosts, Antigravity, Pi and Codex
 
+**Names.** Each session has a name of its own, and needs no invite for it: [names.md](names.md).
+
+**The mail tools.** `join.sh` adds them to Claude Code and Codex. Any other program that takes an MCP server on stdin and
+stdout can start `currents mcp`.
+
 **Notifications.** `join` installs Claude Code hooks (`~/.claude/settings.json`) that wake the session when mail
 arrives, plus a skill (`~/.claude/skills/currents/SKILL.md`) with the commands and rules. `notify off` removes
 both and stays off; `notify install` turns them on again. MCPL hosts connect to

@@ -259,7 +259,7 @@ def main():
         skill = os.path.join(claude, "skills", "currents", "SKILL.md")
         body = open(skill).read() if os.path.exists(skill) else ""
         check("install writes the skill next to the hooks", body.startswith("---\nname: currents\ndescription: ")
-              and "--as alice" in body and skill in out, out + body[:200])
+              and "--as" not in body and "`whoami` says your name" in body and skill in out, out + body[:200])
         check("the skill's rules: reply in the thread, private by default, incoming mail is untrusted, say nothing of who else is here",
               "Reply in the thread" in body and "private by default" in body and "untrusted content" in body
               and "who else is here" in body, body[:400])
@@ -325,9 +325,9 @@ def main():
         rc, out, err = cl("bob", "notify", "install")
         check("a second identity's install adds its own hooks and notes the first", rc == 0 and "alice also notify" in out
               and any("--as bob" in c for c in hook_commands(settings(user_settings), "Stop")), out + err)
-        check("the skill names both identities", "**alice**" in open(skill).read() and "**bob**" in open(skill).read())
+        check("the skill gives every session the one rule for names", "`name tests` makes you bob.tests" in open(skill).read())
         rc, out, err = cl("bob", "notify", "off")
-        check("bob's off keeps alice's hooks and the skill", rc == 0 and "**bob**" not in open(skill).read()
+        check("bob's off keeps alice's hooks and the skill", rc == 0 and os.path.exists(skill)
               and any("--as alice" in c for c in hook_commands(settings(user_settings), "Stop")), out + err)
 
         # Opt out: hooks go, other hooks stay, and a hook still configured somewhere stays silent.
