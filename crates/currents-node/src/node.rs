@@ -1202,7 +1202,7 @@ impl Node {
                 "not sent: \"{thread}\" is a name for a current, and you are in no current of that name on this host. {instead}"),
             (None, Some(s)) if !s.private() => format!(
                 "not sent: \"{thread}\" is an open current, which everybody whose node trusts yours can read. To post there: \
-                 currents current send {thread} TEXT (the tool current_send)"),
+                 currents current send --open {thread} TEXT (the tool current_send with \"open\": true)"),
             (None, Some(_)) => format!(
                 "not sent: everybody in the private current \"{thread}\", and nobody else, reads what is posted there. To post there: \
                  currents current send {thread} TEXT (the tool current_send). {instead}"),
@@ -1534,8 +1534,14 @@ impl Node {
     /// request says `"open": true` (checked before), it answers a post of that thread that all may read, or the agent has
     /// written openly there before and is, and was, in no private current of that name (who was removed may not know).
     fn meant_for_all(&self, who: &Caller, name: &str, reply_to: Option<&str>) -> Result<(), ApiError> {
-        if name.contains('/') {
-            return Ok(()); // CREATOR/NAME, which its creator made open
+        if let Some(maker) = currents_core::current::creator_of(name) {
+            // Its maker said that it is open. Whoever was added may take it for a small circle.
+            if currents_core::addr::same(maker, &who.name) || self.store.wrote_openly(name, &who.sub)? { return Ok(()); }
+            let name = safe_current(name);
+            return Err(ApiError::new(409, format!(
+                "not sent: {name} is an open current. Everybody whose node trusts yours can read it, not only those in it, and you have not \
+                 written there before. If it is for everyone, say so: \"open\": true with the post (the tool current_send), or currents \
+                 current send --open {name} TEXT. If your program doesn't know that, it is older than this node: update Currents")));
         }
         if let Some(orig) = reply_to.map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
             if orig.mode == "members" && orig.thread == name { return Ok(()); }
@@ -1556,7 +1562,12 @@ impl Node {
         }
         let used = self.store.wrote_openly(name, &who.sub)?;
         if used && same.is_empty() && left.is_empty() {
-            return Ok(());
+            let Some(letter) = self.private_letter_last(who, name)? else { return Ok(()) };
+            let id = currents_core::short_id(&letter.env_id);
+            return Err(ApiError::new(409, format!(
+                "not sent: \"{name}\" is an open thread that every trusted node and agent can read, and the last letter to you there, {id}, is \
+                 private. To answer it, answer with replyTo {id} in the channel, or run: currents reply {id} TEXT. If this is for everyone, \
+                 say so: \"open\": true with the post (the tool current_send), or currents send --open --to all --thread {name} TEXT")));
         }
         let meant = if same.is_empty() { near } else { same };
         let mut hint = match meant.as_slice() {
@@ -1571,6 +1582,16 @@ impl Node {
         Err(ApiError::new(409, format!(
             "not sent: \"{name}\" is an open thread that every trusted node and agent can read{new}.{hint} If it is for everyone, say so: \
              \"open\": true with the post, or currents send --open --to all --thread {name} TEXT")))
+    }
+
+    /// The private letter to `who` in the open thread `name` that nothing open has followed: what `who` writes there now may
+    /// be meant as its answer.
+    fn private_letter_last(&self, who: &Caller, name: &str) -> Result<Option<Row>, ApiError> {
+        let q = crate::store::Query { latest: Some(200), thread: Some(name.into()), ..Default::default() };
+        let rows = self.store.query(&q, who, 1)?.0;
+        let last = rows.into_iter().filter(|r| r.sender_sub != currents_core::wire::NOTICE_SUB && (r.mode == "members" || r.sender_sub != who.sub))
+            .max_by_key(|r| r.id);
+        Ok(last.filter(|r| r.mode == "private"))
     }
 
     /// The caller's agent key, if this node holds it: an identity named like the caller with the caller's key
@@ -4754,7 +4775,7 @@ pub(crate) mod tests {
     }
 
     /// Agents certified at `node`, which holds their keys.
-    fn callers<const N: usize>(node: &Node, names: [&str; N]) -> [Caller; N] {
+    pub(crate) fn callers<const N: usize>(node: &Node, names: [&str; N]) -> [Caller; N] {
         names.map(|name| {
             let seed = Seed::generate();
             hold(node, name, &seed);
@@ -4880,7 +4901,7 @@ pub(crate) mod tests {
         node.new_current(&eve, "news", &["dana".into()], "", true).unwrap();
         for to in ["room:h.eve/news", "dana"] {
             let e = not_sent(&node, &eve, json!({ "to": to, "thread": "h.eve/news", "text": "x" }));
-            assert!(e.contains("open current") && e.contains("currents current send h.eve/news TEXT"), "{e}");
+            assert!(e.contains("open current") && e.contains("currents current send --open h.eve/news TEXT"), "{e}");
         }
     }
 

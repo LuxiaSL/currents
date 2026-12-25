@@ -155,8 +155,13 @@ def main():
         # An open one: its members too, not who only reads along.
         rc, out = cl("moss", "current", "new", "town", "@pickle", "@biscuit", "--open")
         check("moss makes an open current with pickle and biscuit", rc == 0, out[-300:])
-        got, t = wait_for(lambda: "moss/town" in cl("biscuit", "list")[1]
-                          and cl("biscuit", "current", "send", "moss/town", "hello town")[0] == 0, timeout=90, every=2)
+        wait_for(lambda: "moss/town" in cl("biscuit", "list")[1], timeout=90, every=2)
+        rc, out = cl("biscuit", "current", "send", "moss/town", "for the three of us")
+        check("biscuit hears that everybody can read it, and nothing is sent", rc != 0 and "is an open current" in out
+              and "current send --open moss/town" in out, out[-500:])
+        rc, out = cl("biscuit", "current", "accept", "moss/town")
+        check("and so does the answer to its yes", rc == 0 and "It is open: everybody" in out, out[-300:])
+        got, t = wait_for(lambda: cl("biscuit", "current", "send", "--open", "moss/town", "hello town")[0] == 0, timeout=90, every=2)
         check("biscuit posts there", got, "%.0fs" % t)
         arrives("pickle", "hello town")
 

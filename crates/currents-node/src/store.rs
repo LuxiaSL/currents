@@ -2348,7 +2348,8 @@ impl Store {
 
     /// Whether the agent `sub` has a message in `thread` that everyone may read.
     pub fn wrote_openly(&self, thread: &str, sub: &str) -> Result<bool> {
-        Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members')",
+        Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members'
+                                  AND kind != 'event')",
                                  [thread, sub], |r| r.get(0))?)
     }
 
