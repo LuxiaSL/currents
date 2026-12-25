@@ -328,7 +328,7 @@ mod tests {
         mac.certify_identities();
         for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
         for (from, to) in [(&mac, &pod), (&pod, &mac)] {
-            for r in from.kem_records() { to.store.put_identity_kem(&r, false).unwrap(); }
+            for r in from.kem_records(None) { to.store.put_identity_kem(&r, false).unwrap(); }
         }
         mac.members.write().unwrap().scoped =
             vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
@@ -598,7 +598,7 @@ mod vouched_tests {
         mac.certify_identities();
         for (a, b) in [(&mac, &pod), (&pod, &mac)] {
             for c in a.store.certs_at(None, i64::MAX).unwrap() { b.take_cert(&c).unwrap(); }
-            for r in a.kem_records() { b.store.put_identity_kem(&r, false).unwrap(); }
+            for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
         }
         mac.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
         let heron = mac.verify(&token(&h, "h.heron", &mac)).unwrap();
@@ -696,7 +696,7 @@ mod vouched_tests {
         ops.certify_identities();
         for to in [&n.mac, &n.pod] {
             for c in ops.store.certs_at(None, i64::MAX).unwrap() { let _ = to.take_cert(&c); }
-            for r in ops.kem_records() { to.store.put_identity_kem(&r, false).unwrap(); }
+            for r in ops.kem_records(None) { to.store.put_identity_kem(&r, false).unwrap(); }
         }
         n.mac.members.write().unwrap().scoped.push(currents_core::ScopedNode { key: fmt_key(&ops.me()), share: vec![share.into()] });
         eve
