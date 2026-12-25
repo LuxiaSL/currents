@@ -123,6 +123,8 @@ def local():
 
 
     class FakeNode(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # as the node: its proof and the request go over one connection
+
         def log_message(self, *a):
             pass
 
@@ -380,6 +382,8 @@ def reprove():
 
 
     class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # as the node: its proof and the request go over one connection
+
         def log_message(self, *a):
             pass
 
@@ -1010,6 +1014,8 @@ def antigravity():
         })
 
     class FakeNode(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # as the node: its proof and the request go over one connection
+
         def log_message(self, *a):
             pass
 
@@ -1343,6 +1349,8 @@ def fake_node(im, state, live=False):
     node_key = "ed25519:" + im.b64u(node.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
 
     class FakeNode(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # as the node: its proof and the request go over one connection
+
         def log_message(self, *a):
             pass
 
@@ -2414,13 +2422,17 @@ def restarting():
     b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
     pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
-    posts, state = [], {"impostor": False, "cut": False}
+    posts, stolen, state = [], [], {"impostor": False, "cut": False}
 
     class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # as the node: its proof and the request go over one connection
+
         def log_message(self, *a):
             pass
 
         def do_GET(self):
+            if state["impostor"] and self.headers.get("Authorization"):
+                stolen.append(self.path)
             nonce, ts = self.path.partition("nonce=")[2], "2026-01-01T00:00:00.000Z"
             sig = b"\0" * 64 if state["impostor"] else key.sign(("islandmail-node-proof|v1|%s|%s" % (nonce, ts)).encode())
             self.reply({"node": pub, "envelope_version": 1, "auth": ["agent-token"], "proof": {"ts": ts, "sig": b64u(sig)}})
@@ -2484,10 +2496,32 @@ def restarting():
         said, _ = fails()
         assert "does not prove" in said and len(posts) == 2, (said, posts)
         down()
+        # The same between two requests, when nothing was refused and the node had proved its key a moment ago.
+        up(impostor=False)
+        im._node_info.clear()
+        assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == 3, posts
+        info = dict(im._node_info)
+        api, im.api = im.api, lambda *a, **k: {}
+        for ask in (lambda: api(ident, "POST", "/api/messages", {"text": "hi"}), lambda: im.open_stream(ident, 0, 5),
+                    lambda: im.node_socket(ident, "/mcpl", 60)):
+            down()
+            up(impostor=True)
+            im._node_info.update(info)
+            token_for, im.token_for = im.token_for, lambda i, ttl=300: "a token"  # as if made just before
+            try:
+                ask()
+                raise AssertionError("no failure")
+            except im.Fail as e:
+                assert "does not prove" in str(e), e
+            finally:
+                im.token_for = token_for
+        im.api = api
+        assert len(posts) == 3 and not stolen, (posts, stolen)
+        down()
         up(impostor=False, cut=True)
         im._node_info.clear()
         fails((im.Fail, OSError))
-        assert len(posts) == 3, posts  # it went out, so nobody sends it again
+        assert len(posts) == 4, posts  # it went out, so nobody sends it again
         down()
         im._node_info.clear()
         im.REFUSED_WAIT = 0.6
