@@ -351,6 +351,13 @@ mod tests {
         assert_eq!(sddl_private("O:BAD:P(A;;FA;;;LA)", ME), Err("LA".into()));
     }
 
+    #[test]
+    fn the_system_says_how_much_room_the_disk_has() {
+        let here = std::env::temp_dir();
+        assert!(free_space(&here).is_some_and(|b| b > 1 << 20 && b < 1 << 60), "{:?}", free_space(&here));
+        assert_eq!(free_space(&here.join("currents-no-such-folder").join("x")), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn config_and_trust_files_others_can_write_are_refused() -> Result<()> {

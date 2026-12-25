@@ -679,7 +679,7 @@ def current_wake():
     assert last.startswith("- 2 more letters are waiting unread, without having woken you: 2 from bob. "), last
     waiting.clear()
 
-    # a node from before 0.5.4 has no such question, and one that fails must not cost anybody a letter: all wake
+    # a node from before 0.5.3 has no such question, and one that fails must not cost anybody a letter: all wake
     for error in (im.Fail("404 /api/wake: no such endpoint"), im.Fail("500 server error"), OSError("down")):
         def broken(*a, **k):
             raise error

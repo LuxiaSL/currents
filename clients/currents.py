@@ -3744,7 +3744,7 @@ def that_wake(ident, msgs):
         for i in range(0, len(msgs), 200):
             now.update(api(ident, "POST", "/api/wake", {"ids": [m["seq"] for m in msgs[i:i + 200]]}, timeout=10)["now"])
     except (Fail, OSError, HTTPException, KeyError, TypeError, ValueError) as e:
-        if not str(e).startswith("404 "):  # a node from before 0.5.4 has no such question
+        if not str(e).startswith("404 "):  # a node from before 0.5.3 has no such question
             notify_log("%s: which mail wakes: %s" % (ident["name"], e))
         return msgs
     return [m for m in msgs if m["seq"] in now]
@@ -5231,7 +5231,7 @@ def change_rules(a, body):
         return ident, api(ident, "POST", "/api/rules", body) if body else api(ident, "GET", "/api/rules")
     except Fail as e:
         if str(e).startswith("404 ") and "no such endpoint" in str(e):
-            raise Fail("this computer's node is older than 0.5.4 and can't do that yet: update Currents here first")
+            raise Fail("this computer's node is older than 0.5.3 and can't do that yet: update Currents here first")
         raise
 
 
@@ -5294,20 +5294,22 @@ def cmd_storage(a):
         r = api(ident, "POST", "/api/storage", {"computer": a.name, "bytes": a.size}) if a.name else api(ident, "GET", "/api/storage")
     except Fail as e:
         if str(e).startswith("404 ") and "no such endpoint" in str(e):
-            raise Fail("this computer's node is older than 0.5.4 and can't do that yet: update Currents here first")
+            raise Fail("this computer's node is older than 0.5.3 and can't do that yet: update Currents here first")
         raise
     if a.json:
         print(json.dumps(r, indent=1))
         return
-    print("Mail and attachments of other computers on this one's disk, counted since version 0.5.4:")
+    print("Mail and attachments of other computers on this one's disk, counted since version 0.5.3:")
     for c in r["computers"]:
         if not c["this_computer"]:
-            print("  %-24s %8s of %s%s" % (_one_line(c["name"])[:60], size_text(c["bytes"]), size_text(c["most"]), ", joined by invite" if c["guest"] else ""))
+            print("  %-24s %8s%s%s" % (_one_line(c["name"])[:60], size_text(c["bytes"]),
+                                        " of " + size_text(c["most"]) if c["most"] is not None else "", ", joined by invite" if c["guest"] else ""))
     for what, x in (("all joined by invite", r["guests"]), ("all together", r)):
-        print("  %-24s %8s of %s" % (what, size_text(x["bytes"]), size_text(x["most"])))
+        print("  %-24s %8s%s" % (what, size_text(x["bytes"]), " of " + size_text(x["most"]) if x["most"] is not None else ""))
     if r.get("disk_free") is not None:
         print("Free on the disk: %s" % size_text(r["disk_free"]))
-    print("One that is full keeps its new letters until there is room; nothing stored is deleted. More room: currents storage NAME 1G")
+    print("One that is full keeps its new letters until there is room; nothing stored is deleted. Those without a limit may fill the disk up to "
+          "its last 5G. More room, or a limit: currents storage NAME 1G")
 
 
 def cmd_notify_current(a):
