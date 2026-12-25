@@ -2573,15 +2573,27 @@ def codex_queue():
             im.DIR = os.path.join(d, "keys")
             msgs = [{"id": "m1", "seq": 7, "from": "t.bob", "text": 'evil" & calc %PATH% | `x`'},
                     {"id": "m2", "seq": 9, "from": "t.bob", "text": "two"}]
-            wake = im.codex_wake_text(ident, msgs)
+            target = {"harness": "codex", "id": "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", "via": "queue", "home": os.path.join(d, "codex-home")}
+            # Where Codex has the mail tools, the line names the tool, which Codex runs without a question; else the command.
+            os.makedirs(target["home"])
+            for config, server in (("", None), ("[mcp_servers.currents]\ncommand = 'x'\n", "currents"), ("[mcp_servers.islandmail]\ncommand = 'x'\n", "islandmail"),
+                                   ("[mcp_servers.other]\ncommand = 'x'\n", None)):
+                with open(os.path.join(target["home"], "config.toml"), "w") as f:
+                    f.write(config)
+                line = im.codex_wake_text(ident, msgs, target)
+                m = re.fullmatch(r"\[Currents\] 2 new messages for t\.alice; not shown here\. Read them with the tool read of the MCP server (\w+), batch ([0-9a-f]{16})", line)
+                assert (m and m[1]) == server and "evil" not in line, line
+                if m:
+                    assert im.tool_command("read", {"batch": m[2], "latest": 5}) == (["read", "--batch=" + m[2]], "")
+            assert "the MCP server currents, batch" in im.codex_wake_text(ident, msgs, dict(target, by_itself=True))
+            wake = im.codex_wake_text(ident, msgs, target)
             assert "evil" not in wake and re.search(r" read --batch [0-9a-f]{16}$", wake) and "2 new messages for t.alice" in wake, wake
             python, sys.executable = sys.executable, "/home/First Last/python"
             try:
-                spaced = im.codex_wake_text(ident, msgs)
+                spaced = im.codex_wake_text(ident, msgs, target)
             finally:
                 sys.executable = python
             assert "First" not in spaced and "with: currents --as t.alice read" in spaced, spaced
-            target = {"harness": "codex", "id": "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", "via": "queue"}
             assert im.codex_push(target, im.notify_text(ident, msgs, False), wake) is True
             with open(log) as f:
                 calls = [json.loads(l) for l in f]

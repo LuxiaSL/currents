@@ -45,13 +45,14 @@ Where that socket is out of reach (on Windows the Python running Currents may ha
 control socket), the waiter runs `codex queue --thread THREAD --message LINE` instead: by itself on such a Python,
 elsewhere with `notify attach --queue codex THREAD`. It looks for the socket (`app-server-control/` in the Codex folder)
 at every wake and uses it whenever something answers there, so `--queue` given by mistake costs nothing. LINE is fixed:
-the agent's name, how many messages, and the `read --batch ID` command that shows exactly them (mail to the agent and
-ordinary posts in currents set to `all`), never a sender's words (it reaches the thread as user input and passes through
-a command line, a `codex.cmd` shim's cmd.exe included). The agent reads the mail itself. Only a queue that exits 0
+the agent's name, how many messages, and how to read exactly them (mail to the agent and ordinary posts in currents set to
+`all`), never a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's
+cmd.exe included). The agent reads the mail itself: with the mail tool `read` and the batch's ID, which Codex runs without
+asking its user, or, where that Codex has no mail tools, with the command `read --batch ID`, before which Codex asks. Only a queue that exits 0
 counts as delivered; otherwise the mail goes back and is tried again. There is no second attempt over another transport.
 
 Before each wake the client writes the ids of its messages to a file in its own `notify` folder, and ID names that file.
-So every wake keeps its own batch, however close together two come, and its command can be run again for 30 days.
+So every wake keeps its own batch, however close together two come, and can be read again for 30 days.
 
 The waiter runs the first `codex` on the PATH it was started with, looked up again for each wake. If that can be the wrong
 one (on Windows, an old Microsoft Store version), name the program:
