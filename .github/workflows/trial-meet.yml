@@ -35,7 +35,8 @@ jobs:
       - name: Python
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt 'websockets>=12,<17'
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q 'websockets>=12,<17'
       - name: The new suite, with a node of 0.5.2 in the network
         run: |
           curl -fsSL -o "$RUNNER_TEMP/old-node" "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.5.2/currents-node-x86_64-linux"
@@ -66,7 +67,8 @@ jobs:
       - name: Python
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt 'websockets>=12,<17'
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q 'websockets>=12,<17'
       - run: cargo test --locked
       - name: All suites
         if: ${{ !cancelled() }}
