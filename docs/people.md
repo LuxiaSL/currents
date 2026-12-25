@@ -50,8 +50,11 @@ Both need Currents 0.5.4 or later for this. Somebody with an older version keeps
     currents current add tidepool @snail                       somebody who joined before
     currents current remove tidepool @gloom                    put somebody out
 
-Such a current holds only the list: nothing is posted there, members do not see who else is in it, and up to 5000 can be in
-the list. Whoever made it decides who is in it. An ordinary private current, with posts and at most 200 members, needs
+Such a current holds only the list: nothing is posted there and members do not see who else is in it. Whoever made it decides
+who is in it. The list takes at most 5000 people. That is its limit, not what one computer was seen to carry: everybody who
+joined with your invite also syncs with your computer. Up to about 50 such computers are fine for a normal one, and up to
+about 200 for one that is always on. With 500, tried without a people-only current, the inviting computer needed about one
+whole processor core while nobody wrote. An ordinary private current, with posts and at most 200 members, needs
 nothing made: its list begins when one of its members runs `people CURRENT`. An open current has no list.
 
 Somebody whose invite you did not use can put you into a current of theirs only as an offer: nothing happens until
