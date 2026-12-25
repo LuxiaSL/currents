@@ -136,7 +136,7 @@ def main():
         # Another local user of host A (a key in a folder the node does not read) cannot certify a free name.
         stranger = os.path.join(work, "stranger")
         rc, out = im("A", "t.free", "whoami", folder=stranger)
-        check("a key the node does not hold is refused", rc != 0 and "403" in out and "holds no identity file" in out, out)
+        check("a key the node does not hold is refused", rc != 0 and "reads its keys from another folder" in out, out)
         check("and its key file is dropped", not os.path.exists(os.path.join(stranger, "identities", "t.free.json")))
         agents = req("GET", pa, "/api/agents", token("A", "alice"))[1]["agents"]
         check("no certificate for t.free", not [x for x in agents if x["name"] == "t.free"], agents)
