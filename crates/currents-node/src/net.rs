@@ -524,13 +524,15 @@ fn broke_off(e: &anyhow::Error) -> crate::invite::Outcome {
     crate::invite::Outcome::Unreachable("the connection failed; the node's log says more".into())
 }
 
-/// Presents `reply` to the inviting node `to` on JOIN_ALPN and returns its answer, or why there is none within `wait`.
+/// Presents `reply` to the inviting node `to` on JOIN_ALPN and returns its answer, or why there is none. `wait`: to reach it.
+/// `turn`: until it answers, once it was reached (when hundreds join at once, each waits its turn there).
 /// An inviting node with too many joins at once, or one whose answer was cut off, is asked again after a random time
 /// that grows; asking twice does no harm.
-pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, wait: Duration) -> crate::invite::Outcome {
+pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, wait: Duration, turn: Duration) -> crate::invite::Outcome {
     use crate::invite::Outcome;
+    let turn = turn.max(wait);
     // A node that was alone has no network yet.
-    *node.net_wanted.lock().unwrap() = Some(std::time::Instant::now() + JOIN_NET + wait);
+    *node.net_wanted.lock().unwrap() = Some(std::time::Instant::now() + JOIN_NET + turn);
     node.net_wake.notify_one();
     let up = async {
         loop {
@@ -558,11 +560,10 @@ pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, 
             most = (most + 500).min(3000);
         }
     };
-    match tokio::time::timeout(wait, tries).await {
-        Ok(o) => o,
-        Err(_) if reached.load(Relaxed) => Outcome::Busy(wait.as_secs()),
-        Err(_) => Outcome::Unreachable(format!("no answer within {} s", wait.as_secs())),
-    }
+    tokio::pin!(tries);
+    if let Ok(o) = tokio::time::timeout(wait, &mut tries).await { return o; }
+    if !reached.load(Relaxed) { return Outcome::Unreachable(format!("no answer within {} s", wait.as_secs())); }
+    tokio::time::timeout(turn - wait, tries).await.unwrap_or(Outcome::Busy(turn.as_secs()))
 }
 
 #[derive(Debug, Clone)]
@@ -2467,16 +2468,25 @@ mod tests {
                 .accept(JOIN_ALPN, Trouble { proto: JoinProto::new(a.clone()), left: left.clone(), busy }).spawn();
             let to = entry(&a.seed, &ep);
             let (j, reply) = newcomer(&a, "moss").await?;
-            let Outcome::Answered(v) = dial_join(&j, &to, &reply, Duration::from_secs(60)).await else { panic!("busy {busy}: no answer") };
+            let Outcome::Answered(v) = dial_join(&j, &to, &reply, Duration::from_secs(60), Duration::ZERO).await else { panic!("busy {busy}: no answer") };
             assert_eq!(v["ok"], true, "{v}");
             assert_eq!(a.members.read().unwrap().nodes.len(), 2);
             if busy {
                 // Busy all the time: says so, and the same invite works afterwards.
                 let (j, reply) = newcomer(&a, "fern").await?;
                 left.store(1000, Relaxed);
-                assert!(matches!(dial_join(&j, &to, &reply, Duration::from_secs(3)).await, Outcome::Busy(3)));
+                assert!(matches!(dial_join(&j, &to, &reply, Duration::from_secs(1), Duration::from_secs(3)).await, Outcome::Busy(3)));
+                // Busy for longer than the time to reach it (each wait is half a second at least): the turn still comes.
+                let (k, reply_k) = newcomer(&a, "sorrel").await?;
+                left.store(4, Relaxed);
+                assert!(matches!(dial_join(&k, &to, &reply_k, Duration::from_secs(1), Duration::from_secs(60)).await, Outcome::Answered(v) if v["ok"] == true));
+                // One that is not there is not waited for longer.
+                let nobody = NodeEntry { key: fmt_key(&Seed::generate().public()), ..to.clone() };
+                let began = std::time::Instant::now();
+                assert!(matches!(dial_join(&j, &nobody, &reply, Duration::from_secs(1), Duration::from_secs(60)).await, Outcome::Unreachable(_)));
+                assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
                 left.store(0, Relaxed);
-                assert!(matches!(dial_join(&j, &to, &reply, Duration::from_secs(60)).await, Outcome::Answered(v) if v["ok"] == true));
+                assert!(matches!(dial_join(&j, &to, &reply, Duration::from_secs(60), Duration::ZERO).await, Outcome::Answered(v) if v["ok"] == true));
             }
             router.shutdown().await?;
         }

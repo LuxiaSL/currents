@@ -470,13 +470,15 @@ async fn owner_step(State(s): State<AppState>, headers: HeaderMap, body: Bytes,
     Ok(json_resp(blocking(&s.node, move |n| step(n, &v)).await?, 200))
 }
 
-/// POST /api/joins {invite, ts, sig, wait_s?}: check the invite, present this node to the inviting node (up to wait_s,
-/// default 60), and trust it unless it refused. Unreachable: the answer carries the reply for `accept` instead.
+/// POST /api/joins {invite, ts, sig, wait_s?, turn_s?}: check the invite, present this node to the inviting node (up to
+/// wait_s, default 60, to reach it, and up to turn_s, at least wait_s, until it answers), and trust it unless it refused. Unreachable: the answer carries the reply for `accept` instead.
 async fn join(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = local_json(&headers, &body)?;
-    let wait = Duration::from_secs(v.get("wait_s").and_then(|x| x.as_u64()).unwrap_or(60).clamp(1, 120));
+    let secs = |k: &str, max| Duration::from_secs(v.get(k).and_then(|x| x.as_u64()).unwrap_or(60).clamp(1, max));
+    // A client from before v0.5.4 names no turn_s, and hangs up soon after wait_s.
+    let (wait, turn) = (secs("wait_s", 120), if v.get("turn_s").is_some() { secs("turn_s", 600) } else { Duration::ZERO });
     let plan = blocking(&s.node, move |n| crate::invite::join_prepare(n, &v)).await?;
-    let outcome = crate::net::dial_join(&s.node, &plan.inv.node, &plan.reply, wait).await;
+    let outcome = crate::net::dial_join(&s.node, &plan.inv.node, &plan.reply, wait, turn).await;
     Ok(json_resp(blocking(&s.node, move |n| crate::invite::join_finish(n, plan, outcome)).await?, 200))
 }
 

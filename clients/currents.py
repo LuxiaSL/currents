@@ -3071,6 +3071,9 @@ def join_refusal(said):
     return ours + refused.rstrip() + "\n> " + _one_line(why)[:300] if refused else said
 
 
+JOIN_TURN = 300  # seconds for the inviting node, once reached, to get to this one
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
     inv = read_invite(node_exe(a), a.invite)
@@ -3096,19 +3099,27 @@ def cmd_join(a):
         if not came_up(config):
             raise Fail("the node for %s is not running. %s" % (config, start_again(config)))
     # The node asks again by itself while the inviting node is busy; whoever watches should know why nothing happens.
-    waiting = threading.Timer(4, lambda: sys.stderr.write(
-        "currents: waiting for the computer of whoever invited you. When many people join at once, each waits a turn: "
-        "up to %d seconds, nothing to do\n" % a.wait))
-    waiting.daemon = True
-    waiting.start()
+    # Past the time for the network to come up (30 s) and to reach the inviting node, it was reached.
+    turn = max(a.wait, JOIN_TURN)
+    waiting = [threading.Timer(4, lambda: sys.stderr.write(
+        "currents: waiting for the computer of whoever invited you. If it's on, each who joins waits a turn there, which can "
+        "take minutes when hundreds join at once: nothing to do\n"))]
+    waiting += [threading.Timer(at, lambda at=at: sys.stderr.write(
+        "currents: still waiting: that computer is on, and busy with others who join. This stops after %d seconds; %d are "
+        "over\n" % (turn + 30, at))) for at in range(a.wait + 35, turn, 60)]
+    for t in waiting:
+        t.daemon = True
+        t.start()
     try:
         alike = ",".join(a.lookalike or [])
         out = owner_step("join", config, a.invite.strip() + ("|lookalike=" + alike if alike else ""),
-                         dict({"invite": a.invite.strip(), "wait_s": a.wait}, **({"lookalike": alike} if alike else {})), timeout=a.wait + 45)
+                         dict({"invite": a.invite.strip(), "wait_s": a.wait, "turn_s": turn}, **({"lookalike": alike} if alike else {})),
+                         timeout=turn + 45)
     except Fail as e:
         raise Fail(join_refusal(str(e).removeprefix("503 /api/joins: "))) from None
     finally:
-        waiting.cancel()
+        for t in waiting:
+            t.cancel()
     n = out["inviter"]
     notes = ["this node now trusts node %s (%s, names %s); trust file seq %d"
              % (_name(n["name"]), _name(n["key"]), _names(n["names"]) or "none", out["seq"])]
