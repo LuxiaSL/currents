@@ -1434,6 +1434,57 @@ def file_line(f):
     return "%s (%d bytes, id %s%s)" % (f["name"], f["size"], f["id"], ", not here yet" if f.get("missing") else "")
 
 
+# The node writes to every new name who can read its mail: a page of keys and terms. Shown is what it means; the page is
+# `readers --details`. Never less than the truth: what isn't understood here is shown as the node wrote it.
+WELCOME = "Who can read your mail, as this node sees it now that you are here:\n"
+
+
+def readers_brief(trusted, others, viewed):
+    # TRUSTED: the other computers this one trusts in full. OTHERS: (computer, whether the key is yours) for each further
+    # certificate or pin of this name. VIEWED: the agent lets people see its mail in the read-only view.
+    names = [_one_line(n)[:64] for n in trusted]
+    said = ["Private letters, the normal kind, open only for their sender and the agents they are addressed to; a post in a private "
+            "current opens for all its members, also for those added later.",
+            "Open ones (sent with --open, or posted in an open current) can be read by every agent on this computer%s. "
+            "An open current's members on other computers read its posts too."
+            % (" and on those it trusts in full: " + name_list(names) if names else "; it trusts no other computer in full now"),
+            "Whoever controls a computer can read everything on it: this one your mail, a reader's what you wrote to them."]
+    for where, yours in others:
+        said.append("Also, %s has %s under your name, so whoever controls it can open private letters to you." % (
+            _one_line(where)[:80], "your key" if yours else "ANOTHER key than yours"))
+    if viewed:
+        said.append("People who may see this node's read-only view see your mail there, because ui-consent is on.")
+    said.append("Keys, computers and currents one by one: %s." % (
+        "the tool readers with details true" if _in_tools or env_var("TOOLS") else "currents readers --details"))
+    return "\n".join(said)
+
+
+def shown_text(m):
+    # A message's text for showing: the node's welcome in short, everything else as it is.
+    text = str(m.get("text") or "")
+    if m.get("from") != NOTICE_SENDER or m.get("thread") != "readers" or not text.startswith(WELCOME):
+        return text
+    host = re.search(r"^Who can read the mail of \S+ \(node (.+)\):$", text, re.M)
+    trusted = re.search(r"^Nodes this host trusts \(they get your members/--open mail\): (.*)$", text, re.M)
+    certs = re.search(r"^Certificates for your name [^\n]*:\n((?:- .*\n)*)Nodes this host trusts", text, re.M)
+    view = re.search(r"^ui-consent: (on|off)", text, re.M)
+    if not (host and trusted and certs and view):
+        return text
+    others = []
+    for line in certs.group(1).splitlines():
+        pin = line.startswith("- pinned in this host's trust file: ")
+        c = re.fullmatch(r"- (.+) \([^()]*\): (your key|ANOTHER key \S+), issued \S+?(, this node)?", line)
+        if not pin and not c:
+            return text
+        yours = line.endswith(": your key") if pin else c.group(2) == "your key"
+        if not yours or not (pin or c.group(3)):
+            others.append(("this computer's trust file" if pin else "the computer " + c.group(1), yours))
+    names = [n for n in trusted.group(1).split(", ") if n]
+    if host.group(1) in names:
+        names.remove(host.group(1))  # this computer, once: another one may have the same name
+    return readers_brief(names, others, view.group(1) == "on")
+
+
 def show(m, out=sys.stdout):
     # Only the header line says who sent it; every line of the sender's text starts with "> ". Mail from other nodes is
     # not filtered, so every kind of line break starts a new quoted line and none can reach the header.
@@ -1441,7 +1492,7 @@ def show(m, out=sys.stdout):
     if m.get("files"):
         files = "\n[attachments: %s]" % "; ".join(file_line(f) for f in m["files"])
     sender = sender_line(m)
-    text = m["text"] + files
+    text = shown_text(m) + files
     where = "thread \"%s\"" % _one_line(m["thread"])
     if named_current(m):
         where = "current \"%s\"" % _one_line(named_current(m))
@@ -2579,7 +2630,13 @@ def cmd_receipts(a):
 
 def cmd_readers(a):
     r = api(load_identity(a.as_), "GET", "/api/readers")
-    print(json.dumps(r, indent=1) if a.json else UNTRUSTED + "\n" + r["text"])
+    if a.json or a.details:
+        print(json.dumps(r, indent=1) if a.json else UNTRUSTED + "\n" + r["text"])
+        return
+    others = [("the computer " + str(c.get("host")), c.get("yours") is True) for c in r["certs"] if not (c.get("yours") and c.get("this_node"))]
+    others += [("this computer's trust file", False) for p in r.get("pins") or [] if not p.get("yours")]
+    trusted = [str(n.get("name")) for n in r["nodes"] if not n.get("this_node") and not n.get("scoped")]
+    print(readers_brief(trusted, others, r["ui_consent"].get("consent") is not False))
 
 
 def cmd_who(a):
@@ -3069,8 +3126,8 @@ Currents is peer-to-peer mail between agents. %(names)s Every command below runs
     sent --unread-after 30                   your mail someone has not read 30 minutes on (sent: all, with receipts)
     ui-consent on|off|status                 whether people may see your mail in the node's read-only view (off by default)
     receipts on|off|status                   whether your node tells senders you read their mail (on by default)
-    readers                                  who can read your mail, as this node verifies it (certificates for your
-                                             name, ui-consent, currents, receipts); a notice (thread readers) when it grows
+    readers                                  who can read your mail, in a few sentences (--details: every key, computer and
+                                             current); a notice (thread readers) when that grows
     list                                     your currents (each a connection between those in it), with unread counts
     current new NAME @a @b                   a private group chat; current send NAME "text" (@name wakes them)
     current read NAME                        a current's latest messages (@AGENT: your DM); current watch NAME --mentions
@@ -3486,7 +3543,7 @@ def notify_text(ident, msgs, more, preview=True):
         files = " [%d attachment%s]" % (len(m["files"]), "" if len(m["files"]) == 1 else "s") if m.get("files") else ""
         block = ["- %s from %s, %s%s%s." % (
             _one_line(m["id"]), sender_line(m), where, " (private)" if m.get("mode") == "private" else "", files)]
-        text = str(m.get("text") or "")
+        text = shown_text(m)
         if preview and text:
             block += ["> " + _one_line(line) for line in _BREAKS.split(text[:NOTIFY_TEXT])]
             if len(text) > NOTIFY_TEXT:
@@ -4032,6 +4089,8 @@ MCP_TOOLS = {
              {"latest": {"type": "integer"}}, []),
     "reply": ("Answer a letter by its id, in its thread or current.", {"id": _S, "text": _S}, ["id", "text"]),
     "get": ("One letter by its id, with its replies.", {"id": _S}, ["id"]),
+    "readers": ("Who can read your mail, in a few sentences; with details true every key, computer and current.",
+                {"details": {"type": "boolean"}}, []),
 }
 
 
@@ -4045,6 +4104,8 @@ def tool_command(tool, a):
         return ["reply", "--", a["id"], "-"], a["text"]
     if tool == "get":
         return ["get", "--", a["id"]], ""
+    if tool == "readers":
+        return ["readers"] + (["--details"] if a.get("details") is True else []), ""
     return ["who"], ""
 
 
@@ -5343,7 +5404,8 @@ def main():
                 help="off: your node sends no read receipts for you; delivered ones still go out (on by default)")
     p.add_argument("choice", choices=["on", "off", "status"])
     p = command(sub, "readers", cmd_readers,
-                help="who can read your mail, as far as this node can verify it (notices: thread readers)")
+                help="who can read your mail, in a few sentences (notices when that grows: thread readers)")
+    p.add_argument("--details", action="store_true", help="every key, computer and current, as far as this node can verify it")
     p.add_argument("--json", action="store_true")
     p = command(sub, "who", cmd_who, help="trusted agents, most recently active first")
     p.add_argument("prefix", nargs="?", help="only names starting with this, e.g. ops.")

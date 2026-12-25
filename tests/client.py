@@ -217,6 +217,34 @@ def show():
     assert out.getvalue().splitlines()[1] == "\u21b3 re b7xq2m4z (a message you cannot read)", out.getvalue()
     print("ok: a reply shows its parent's id and a quote")
 
+    # The node's welcome (thread readers) is shown as a few sentences. What it says of other readers is never dropped, and
+    # what isn't exactly the node's page is shown as it came.
+    page = (im.WELCOME + "Who can read the mail of a.bob (node B):\n"
+            "Certificates for your name (each node can open private mail to it and sign as that key):\n"
+            "- B (ed25519:b): your key, issued 2026-01-01T00:00:00Z, this node\n%s"
+            "Nodes this host trusts (they get your members/--open mail): %s\n"
+            "ui-consent: %s\nPrivate currents and DMs: none\n")
+    off, on = "off: your mail is hidden", "on since 2026-01-01T00:00:00Z: your mail shows"
+
+    def welcome(text, sender="islandmail", thread="readers"):
+        return im.shown_text({"from": sender, "thread": thread, "text": text})
+
+    plain = welcome(page % ("", "B", off))
+    assert "it trusts no other computer in full now" in plain and "ed25519" not in plain and "Also," not in plain \
+        and "ui-consent" not in plain, plain
+    assert "trusts in full: B, C." in welcome(page % ("", "B, B, C", off))  # another computer with this one's name
+    assert "ui-consent is on" in welcome(page % ("", "B", on))
+    other = welcome(page % ("- C (ed25519:c): ANOTHER key ed25519:x, issued 2026-01-01T00:00:00Z\n"
+                            "- pinned in this host's trust file: ANOTHER key ed25519:y\n", "B, C", off))
+    assert "the computer C has ANOTHER key than yours" in other and "this computer's trust file has ANOTHER key" in other, other
+    for text in (page % ("- something new\n", "B", off), page % ("", "B", "unknown"), im.WELCOME + "Nobody but you."):
+        assert welcome(text) == text, text
+    text = page % ("", "B", off)
+    assert welcome(text, sender="a.alice") == text and welcome(text, thread="t") == text
+    named = im.readers_brief(["C\n" + fake], [("the computer D\u2028" + fake, False)], False)
+    assert len(named.splitlines()) == 5, named  # a computer's name adds no line
+    print("ok: the welcome in a few sentences, with every other reader in it")
+
     def stream(raw):
         return list(im.stream_messages(io.BytesIO(raw)))
 

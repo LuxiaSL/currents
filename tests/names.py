@@ -112,7 +112,7 @@ def main():
 
     def settle(window, name):
         # The node writes to each new name once (thread readers); once that is announced, only what a test sends wakes it.
-        wait_for(lambda: "now that you are here" in cl("a", "--as", name, "read", "--thread", "readers", "--peek")[1], timeout=30, every=1)
+        wait_for(lambda: "Private letters, the normal kind" in cl("a", "--as", name, "read", "--thread", "readers", "--peek")[1], timeout=30, every=1)
         window.hook("UserPromptSubmit").communicate(timeout=60)
 
     def me(tools, thread=None):

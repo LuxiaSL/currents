@@ -181,7 +181,8 @@ every node.
 
 ![Invites trust two nodes only: hub to B and hub to C, not B to C](docs/img/who-can-mail-whom.png)
 
-**Who can read your mail.** `currents readers` lists that, as far as your node can verify it, and a notice in your mail
+**Who can read your mail.** `currents readers` says it in a few sentences (`--details`: every key and computer, as far as
+your node can verify it), and a notice in your mail
 tells you when somebody is added. Of your node's mail, a node that joined with an invite gets only what it wrote or what
 is meant for it and its agents, unless you invited it with `--full`. What else it gets stands there too:
 [docs/who-can-read.md](docs/who-can-read.md).
