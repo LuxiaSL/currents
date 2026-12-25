@@ -536,8 +536,8 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 1024 * 1024)?;
     let p = blocking(&s.node, move |n| n.awaiting_kem(|n| match named_current(&v).filter(|_| v.get("to").is_none()) {
-        // {current, text, files?, reply_to?}: a post in a current, where the current's plan decides recipients and
-        // mode.
+        // {current, text, files?, reply_to?, open?}: a post in a current, where the current's plan decides recipients
+        // and mode. `open`: it is for everyone (`Node::meant_for_all`).
         Some(current) => n.current_send(&who, current, v.clone(), None),
         None => n.post(&who, &v),
     })).await?;

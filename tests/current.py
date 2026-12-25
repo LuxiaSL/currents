@@ -138,7 +138,11 @@ def main():
 
         # A plain thread is an open current.
         rc, out = cl("alice", "send", "--open", "--to", "all", "--thread", "release", "plan v1 is out")
-        rc2, out2 = cl("ops.bob", "current", "send", "release", "ack from ops")
+        # A bare name could be meant for a private current: the first open word there is said to be one.
+        rc2, out2 = cl("ops.bob", "current", "send", "release", "not said to be for all")
+        check("a first post in an open thread by its bare name is refused, with the way to do it",
+              rc2 != 0 and "not sent" in out2 and "--open --to all --thread release" in out2, out2[-300:])
+        rc2, out2 = cl("ops.bob", "send", "--open", "--to", "all", "--thread", "release", "ack from ops")
         check("thread mail and a post there are in the same open current", rc == 0 and rc2 == 0, (out + out2)[-200:])
         got, t = wait_for(lambda: texts("dev.carol", "release") == ["plan v1 is out", "ack from ops"], timeout=20)
         check("a third agent reads the open current in order", got, "%.1fs" % t)
