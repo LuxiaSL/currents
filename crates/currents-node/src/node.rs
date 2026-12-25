@@ -2875,22 +2875,8 @@ impl Node {
     /// beside "n.bob", "0ps.x" beside "ops."), and agents homed at a trusted node (those come from the trust file and
     /// certificates as always). Each comes as a pinned agent whose homes are the vouched nodes.
     pub fn current_vouched(&self, current: &str, members: &MemberList) -> Result<Vec<Agent>> {
-        use currents_core::current::{creator_of, Event, Meta};
-        let Some(creator) = creator_of(current).map(norm) else { return Ok(vec![]) };
-        let mut latest: Option<(String, String, Vec<currents_core::current::VouchEntry>)> = None;
-        for (id, ts, from, raw) in self.store.current_events(current)? {
-            if norm(&from) != creator || latest.as_ref().is_some_and(|(t, i, _)| (t, i) >= (&ts, &id)) {
-                continue;
-            }
-            let Ok(Meta { event: Some(Event::Vouch { members: entries }), .. }) = Meta::parse(&raw) else { continue };
-            let Some(raw_env) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { continue };
-            let trusted = serde_json::from_str::<Envelope>(&raw_env).ok()
-                .and_then(|e| parse_key(&e.node).ok()).is_some_and(|k| members.is_node(&k));
-            if trusted {
-                latest = Some((ts, id, entries));
-            }
-        }
-        let Some((_, _, entries)) = latest else { return Ok(vec![]) };
+        let entries = self.latest_vouch(current, members)?;
+        if entries.is_empty() { return Ok(vec![]) }
         let known = self.agents();
         let trusted = members.node_keys();
         Ok(entries.into_iter().filter_map(|v| {
@@ -2908,7 +2894,29 @@ impl Node {
         }).collect())
     }
 
-    /// What `current`'s creator vouches for now: each current member this host knows, with its key and home nodes.
+    /// What the latest vouch of `current`'s creator says, if a trusted node wrote it. Empty: none here.
+    fn latest_vouch(&self, current: &str, members: &MemberList) -> Result<Vec<currents_core::current::VouchEntry>> {
+        use currents_core::current::{creator_of, Event, Meta};
+        let Some(creator) = creator_of(current).map(norm) else { return Ok(vec![]) };
+        let mut latest: Option<(String, String, Vec<currents_core::current::VouchEntry>)> = None;
+        for (id, ts, from, raw) in self.store.current_events(current)? {
+            if norm(&from) != creator || latest.as_ref().is_some_and(|(t, i, _)| (t, i) >= (&ts, &id)) {
+                continue;
+            }
+            let Ok(Meta { event: Some(Event::Vouch { members: entries }), .. }) = Meta::parse(&raw) else { continue };
+            let Some(raw_env) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { continue };
+            let trusted = serde_json::from_str::<Envelope>(&raw_env).ok()
+                .and_then(|e| parse_key(&e.node).ok()).is_some_and(|k| members.is_node(&k));
+            if trusted {
+                latest = Some((ts, id, entries));
+            }
+        }
+        Ok(latest.map(|(_, _, entries)| entries).unwrap_or_default())
+    }
+
+    /// What `current`'s creator vouches for now: each current member this host knows, with its key and home nodes. One
+    /// vouch holds MAX_CURRENT_MEMBERS. In a current that is larger, whoever the last one named stays in it while a
+    /// member, so a removal reaches the others and nobody else drops out by it.
     pub fn vouch_entries(&self, current: &str) -> Result<Vec<currents_core::current::VouchEntry>, ApiError> {
         let members = self.members.read().unwrap().clone();
         let state = self.current_state(current)?.ok_or_else(|| ApiError::new(404, format!("no current {current} here")))?;
@@ -2924,6 +2932,11 @@ impl Node {
                 name: a.name.clone(), sub: a.sub.clone(), key: fmt_key(&a.key),
                 nodes: a.homes.iter().take(currents_core::current::MAX_VOUCH_NODES).map(fmt_key).collect(),
             });
+        }
+        if out.len() > currents_core::current::MAX_CURRENT_MEMBERS {
+            let before: HashSet<String> = self.latest_vouch(current, &members)?.iter().map(|v| norm(&v.name)).collect();
+            out.sort_by_key(|v| !before.contains(&norm(&v.name))); // stable: by name within each half
+            out.truncate(currents_core::current::MAX_CURRENT_MEMBERS);
         }
         Ok(out)
     }
@@ -4412,6 +4425,50 @@ pub(crate) mod tests {
         let notice = node.store.insert_notice(&fmt_key(&node.seed.public()), "dana", &dana.key, "readers", "who can read").unwrap().unwrap();
         let e = node.channel_answer(dana, "readers", "thanks", Some(&notice.env_id)).err().unwrap();
         assert!(e.message.contains("nobody reads an answer"), "{}", e.message);
+    }
+
+    /// A 208th member was added with the answer 200, and never saw the current: no vouch holds more than 200.
+    #[test]
+    fn a_full_current_refuses_aloud_and_an_invite_into_it_too() {
+        use currents_core::current::{Event, History};
+        let (node, _, _, _) = homes();
+        let [dana, eve, _finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        for (private, id) in [(true, "h.eve/shut"), (false, "h.eve/open")] {
+            // Names nobody here has a key for count as well.
+            let mut names: Vec<String> = (0..198).map(|i| format!("far{i}")).collect();
+            names.push("dana".into());
+            let create = Event::Create { private, history: History::Full, topic: String::new(), members: names };
+            node.current_send(&eve, id, json!({ "text": "created" }), Some(&create)).unwrap();
+            assert_eq!(node.current_state(id).unwrap().unwrap().members.len(), 200);
+
+            let before = node.store.last_id().unwrap();
+            for who in [&eve, &dana] {
+                let e = node.current_add(who, id, &["h.finn".into()]).unwrap_err();
+                assert!(e.status == 403 && e.message.contains("has 200 members") && e.message.contains("no room"), "{}", e.message);
+            }
+            let e = crate::invite::fits(&node, id, &["gus".into()]).unwrap_err();
+            assert!(e.status == 409 && e.message.contains("no room"), "{}", e.message);
+            assert_eq!(node.store.last_id().unwrap(), before, "nothing was posted");
+
+            // Somebody who joined with an invite made earlier: the inviter is told, once.
+            node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, 'h.finn', ?, 'h.eve', ?, 'k', 1)",
+                                      rusqlite::params![format!("late {id}"), id, now_millis() + 60_000]).unwrap();
+            crate::invite::complete_held(&node);
+            crate::invite::complete_held(&node);
+            let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap())
+                .filter(|t| t.contains(id)).collect();
+            assert!(told.len() == 1 && told[0].contains("h.finn joined") && told[0].contains("no room"), "{told:?}");
+
+            // One goes, one fits; an invite still open holds its place.
+            node.current_op(&eve, &json!({ "op": "remove", "current": id, "members": ["far0"] })).unwrap();
+            crate::invite::fits(&node, id, &["gus".into()]).unwrap();
+            node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp) VALUES (?, 'gus', ?, 'h.eve', ?)",
+                                      rusqlite::params![format!("open {id}"), id, now_millis() + 60_000]).unwrap();
+            assert!(crate::invite::fits(&node, id, &["hal".into()]).unwrap_err().message.contains("open invites"));
+            node.current_add(&eve, id, &["h.finn".into()]).unwrap();
+            assert!(node.current_state(id).unwrap().unwrap().is_member("h.finn"));
+        }
     }
 
     /// dana, in the private current h.eve/launch, posted in "launch": it went to every trusted node, without a word.

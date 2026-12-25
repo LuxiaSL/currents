@@ -426,6 +426,23 @@ pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
     s
 }
 
+/// Whether NAMES still fit into the current. The limit is that of a vouch, one letter with
+/// the key and nodes of every member: above it, nobody hears who was added or removed (a plain thread has no creator who vouches, so no limit). A current that is larger
+/// already (made by an older node, or two adds at once) takes nobody new, and everything else goes on in it.
+pub fn fits(state: &State, names: &[String]) -> Result<()> {
+    let State { id, members, creator, .. } = state;
+    let new: BTreeSet<String> = names.iter().map(|n| norm(n)).filter(|n| !members.contains_key(n)).collect();
+    let (now, max) = (members.len(), MAX_CURRENT_MEMBERS);
+    if creator.is_none() || new.is_empty() || now + new.len() <= max {
+        return Ok(());
+    }
+    let room = match max.saturating_sub(now) {
+        0 => "no room for anybody else".to_string(),
+        left => format!("room for {left} more, not for {}", new.len()),
+    };
+    bail!("{id} has {now} members and a current holds at most {max}: {room}. Nobody was added")
+}
+
 /// Who a new post in a current goes to. `state`: the current as this node folds it (None: no events here). Returns
 /// (private, member names to wrap to; None means every member key of the network).
 pub fn plan(id: &str, state: Option<&State>, from: &str, event: Option<&Event>) -> Result<(bool, Option<Vec<String>>)> {
@@ -446,6 +463,8 @@ pub fn plan(id: &str, state: Option<&State>, from: &str, event: Option<&Event>) 
         let mut names: Vec<String> = std::iter::once(from_n).chain(members.iter().map(|m| norm(m))).collect();
         names.sort();
         names.dedup();
+        ensure!(names.len() <= MAX_CURRENT_MEMBERS, "a current holds at most {MAX_CURRENT_MEMBERS} members, you included, and this one \
+                would have {}. Nothing was created", names.len());
         return Ok((*private, private.then_some(names)));
     }
     let state = match state {
@@ -458,10 +477,15 @@ pub fn plan(id: &str, state: Option<&State>, from: &str, event: Option<&Event>) 
     if let Some(Event::Vouch { .. }) = event {
         ensure!(state.creator.as_deref() == Some(from_n.as_str()), "only the current's creator vouches for its members");
     }
+    if state.private() {
+        ensure!(state.is_member(from), "you are not a member of {id}");
+    }
+    if let Some(Event::Add { members }) = event {
+        fits(state, members)?;
+    }
     if !state.private() {
         return Ok((false, None));
     }
-    ensure!(state.is_member(from), "you are not a member of {id}");
     if let Some(Event::Remove { members }) = event {
         let creator = state.creator.as_deref() == Some(from_n.as_str());
         ensure!(creator || members.iter().all(|m| norm(m) == from_n), "only the creator removes others; use leave");
@@ -472,7 +496,6 @@ pub fn plan(id: &str, state: Option<&State>, from: &str, event: Option<&Event>) 
     }
     names.sort();
     names.dedup();
-    ensure!(names.len() <= MAX_CURRENT_MEMBERS, "a current has at most {MAX_CURRENT_MEMBERS} members");
     Ok((true, Some(names)))
 }
 
@@ -576,6 +599,44 @@ mod tests {
         // A create by someone other than the id's creator is ignored.
         let mut events = vec![ev("1", "2026-01-01T00:00:01.000Z", "eve", &create)];
         assert!(!fold("dana/plan", &mut events).created);
+    }
+
+    #[test]
+    fn a_current_takes_nobody_above_its_limit_and_a_larger_one_still_lets_go() {
+        let names = |n: usize| (0..n).map(|i| format!("m{i}")).collect::<Vec<String>>();
+        for private in [true, false] {
+            let create = |n| Event::Create { private, history: History::Full, topic: String::new(), members: names(n) };
+            let add = |m: &[&str]| Event::Add { members: m.iter().map(|m| m.to_string()).collect() };
+            // The creator counts, and a name said twice counts once.
+            let e = plan("dana/x", None, "dana", Some(&create(200))).unwrap_err().to_string();
+            assert!(e.contains("at most 200") && e.contains("would have 201"), "{e}");
+            let mut twice = names(199);
+            twice.push("M1".into());
+            let made = Event::Create { private, history: History::Full, topic: String::new(), members: twice };
+            plan("dana/x", None, "dana", Some(&made)).unwrap();
+
+            let first = create(198);
+            let s = fold("dana/x", &mut [ev("1", "2026-01-01T00:00:01.000Z", "dana", &first)]);
+            assert_eq!(s.members.len(), 199);
+            plan("dana/x", Some(&s), "m1", Some(&add(&["eve"]))).unwrap();
+            let e = plan("dana/x", Some(&s), "m1", Some(&add(&["eve", "finn", "m2"]))).unwrap_err().to_string();
+            assert!(e.contains("has 199 members") && e.contains("room for 1 more, not for 2"), "{e}");
+
+            // Larger already: nobody new, but everything else.
+            let more = Event::Add { members: (0..8).map(|i| format!("late{i}")).collect() };
+            let s = fold("dana/x", &mut [ev("1", "2026-01-01T00:00:01.000Z", "dana", &first), ev("2", "2026-01-01T00:00:02.000Z", "dana", &more)]);
+            assert_eq!(s.members.len(), 207);
+            let e = plan("dana/x", Some(&s), "dana", Some(&add(&["eve"]))).unwrap_err().to_string();
+            assert!(e.contains("has 207 members") && e.contains("no room"), "{e}");
+            for event in [Some(add(&["m1"])), Some(Event::Remove { members: vec!["m1".into()] }), Some(Event::Leave {}), None,
+                          Some(Event::Vouch { members: vec![] })] {
+                plan("dana/x", Some(&s), "dana", event.as_ref()).unwrap();
+            }
+            if private {
+                let e = plan("dana/x", Some(&s), "eve", Some(&add(&["finn"]))).unwrap_err().to_string();
+                assert!(e.contains("not a member"), "who is outside learns no number: {e}");
+            }
+        }
     }
 
     #[test]
