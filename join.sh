@@ -63,7 +63,9 @@ case "${INVITE#im1}" in *[!A-Za-z0-9]*) no "this is not a whole invite. $AGAIN" 
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
-by_hand() { sed -n '/was left as it is/,$p'; }   # of a step's output: the settings file it couldn't change, and what to add
+by_hand() {  # of a step's output: the settings files it couldn't change, what to add to each, and the command that follows
+    awk '/was left as it is/ {on = 1} on {print} !on && done && /^Then run: / {print} {done = 0} on && /^}/ {on = 0; done = 1}'
+}
 why() { grep -v '^$' "$LOG" | tail -n 1 | sed -E 's/^currents( install)?: //'; }   # its last line, when it failed
 
 # 1. Install (skipped when installed; install.sh itself re-runs as an upgrade).
@@ -156,6 +158,7 @@ start_node_bg() {
     for _ in $(seq 1 150); do node_up && return 0; sleep 0.2; done
     return 1
 }
+lines=$(wc -l <"$LOG")
 if [ -n "$NAME" ]; then
     say "already joined as $NAME"
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
@@ -174,10 +177,7 @@ else
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
     say "waiting for the computer that invited you; when many people join at once this can take a minute"
-    lines=$(wc -l <"$LOG")
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
-    shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
-    [ -z "$shown" ] || printf '%s\n' "$shown"
     printf '%s\n' "$jout" >>"$LOG"
     if ! printf '%s\n' "$jout" | grep -q '^joined as '; then
         printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. Send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
@@ -187,6 +187,8 @@ else
     [ -n "$NAME" ] || NAME=$(printf '%s\n' "$jout" | sed -n 's/^joined as \([^;,]*\).*/\1/p' | head -n 1)
 fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
+shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
+[ -z "$shown" ] || printf '%s\n' "$shown"
 # Every client call below talks to this host's node, wherever its API listens.
 CURRENTS_URL="http://$(pyq 'import json,sys; print(json.load(open(sys.argv[1])).get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:"))' "$CONFIG")"
 export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the new name reads the second
@@ -304,7 +306,7 @@ sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG";
         else
             printf '%s\n' "$hooks" >>"$LOG"
             say "could not add Claude Code wake hooks (see the log)"
-            [ -n "${shown:-}" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
+            [ -n "$shown" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
         fi
     fi
     first=1
@@ -320,6 +322,13 @@ sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG";
         else say "could not add the MCP server to Claude Code$at (claude mcp add failed; see the log)"; fi
         first=0
     done <<<"$folders"
+fi
+# Antigravity and Pi, when they came after joining, or an older version joined and didn't know them.
+others=$("$IMC" --as "$NAME" notify others 2>&1) || true
+if [ -n "$others" ]; then
+    printf '%s\n' "$others" >>"$LOG"
+    printf '%s\n' "$others" | grep ' is here: ' || true
+    [ -n "$shown" ] || printf '%s\n' "$others" | by_hand
 fi
 if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     toml="${CODEX_HOME:-$HOME/.codex}/config.toml"
