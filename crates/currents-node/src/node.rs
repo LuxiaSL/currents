@@ -2109,7 +2109,7 @@ impl Node {
         }
         let v = env.verify_opened(&o, members, &vouched)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
-        self.keep_to_current(env, &mut o, members, &meta)?;
+        self.keep_to_current(env, &mut o, &meta)?;
         Ok((o, v))
     }
 
