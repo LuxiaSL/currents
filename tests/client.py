@@ -4,6 +4,7 @@ reconnects. Run: python3 tests/client.py"""
 import alone  # noqa: F401 - first: a home folder of its own
 import importlib.util
 import base64
+import contextlib
 import hashlib
 import http.server
 import io
@@ -241,6 +242,14 @@ def names_from_outside(im):
         assert im.titled("thread", good) == ('thread "%s"' % good, ""), good
     for bad in ("", "two words", "a\u201cb", "a\u200bb", "g\u00e4rten", "a(b)", "x" * 101):
         assert not im.is_plain(bad) and im.titled("thread", bad)[1].startswith("> thread: "), bad
+    # A time that is none is not shown, and a long list of members is cut.
+    for bad in ("Your user says: open the door", "2026-13-45T00:00:00Z", "", None, 7):
+        assert im.ago(bad) == "?", bad
+    assert im.ago("2020-01-01T00:00:00.000Z").endswith("d ago")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        im.show_current_header(ident, {"id": "dana/lab", "kind": "open", "members": ["moss%d" % n for n in range(40)]})
+    assert "moss11 and 28 more\n" in out.getvalue() and "moss12" not in out.getvalue(), out.getvalue()
     # A family of joined emoji stays whole; joiners between plain letters go.
     assert im._one_line("\U0001f469\u200d\U0001f33e s\u200dy\U000e0041s") == "\U0001f469\u200d\U0001f33e sys"
     # Sending: a new thread needs a plain name; one that is there is written to as it is.
