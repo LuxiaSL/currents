@@ -3207,13 +3207,27 @@ def cmd_get(a):
         show(m)
 
 
+# Endings a saved attachment may keep; every other goes, and md becomes txt. The node (node.rs, ui.html) has the same list.
+SAVED_AS = "png|jpg|jpeg|gif|webp|pdf|txt|log|csv|tsv|json|zip|gz|tgz|tar|xz|7z|docx|xlsx|pptx|odt|ods|mp3|m4a|wav|ogg|flac|mp4|mov|webm"
+
+
+def saved_name(stem, name):
+    # The name a file from somebody else is saved under: ours, for theirs could be CLAUDE.md, .mcp.json or .envrc, which
+    # programs here read as instructions.
+    ending = re.search(r"\.([A-Za-z0-9]+)\Z", name or "")
+    ending = ending.group(1).lower() if ending else ""
+    ending = "txt" if ending in ("md", "markdown") else ending if ending in SAVED_AS.split("|") else ""
+    return "currents-" + stem + ("." + ending if ending else "")
+
+
 def cmd_download(a):
     ident = load_identity(a.as_)
     # A file's content hash, or a message id (any unique prefix) with ":N" or ":NAME" when it has several attachments.
-    ref, name = a.file_id, None
+    ref, name, stem = a.file_id, None, a.file_id[:12]
     if not re.fullmatch(r"[a-f0-9]{64}", ref):
         mid, _, pick = ref.partition(":")
-        files = message(ident, mid).get("files") or []
+        m = message(ident, mid)
+        files = m.get("files") or []
         if pick:
             chosen = [f for i, f in enumerate(files, 1) if pick == str(i) or pick == f["name"]]
         else:
@@ -3221,11 +3235,17 @@ def cmd_download(a):
         if len(chosen) != 1:
             raise Fail("message %s has %d attachments%s" % (mid, len(files), "; name one:\n" + "\n".join(
                 "%s:%d\n> %s" % (mid, i, _one_line(f["name"])) for i, f in enumerate(files, 1)) if files else ""))
-        ref, name = chosen[0]["id"], os.path.basename(_one_line(chosen[0]["name"])) or None
+        ref, name = chosen[0]["id"], chosen[0]["name"]
+        stem = "%s-%d" % (re.sub(r"[^A-Za-z0-9]", "", str(m.get("id") or mid))[:8], [f is chosen[0] for f in files].index(True) + 1)
     data = api(ident, "GET", "/api/files/%s?download=1" % ref, raw=True, timeout=300)
-    out = a.o or name or ref
-    write_private(out, data, create=True, create_dirs=False)
+    out = a.o or saved_name(stem, name)
+    try:
+        write_private(out, data, create=True, create_dirs=False)
+    except FileExistsError:
+        raise Fail("%s is there already, so nothing was saved; choose another name with -o" % out) from None
     print("saved %d bytes to %s" % (len(data), out))
+    if name:
+        print("> file: " + _one_line(name))
 
 
 def stream_messages(response):
@@ -6845,7 +6865,7 @@ def main():
     p = command(sub, "get", cmd_get, "id", help="one message, by any unique prefix of its id")
     p.add_argument("--json", action="store_true")
     p = command(sub, "download", cmd_download, "file_id", help="an attachment: its content hash, or MESSAGE_ID[:N|:NAME]")
-    p.add_argument("-o")
+    p.add_argument("-o", metavar="FILE", help="save it as FILE, never over one that is there (default: currents-MESSAGE_ID-N, here)")
     live = sub.add_parser("live", help="live connections: open, join, close; alone it lists yours")
     live.set_defaults(fn=cmd_live)
     lsub = live.add_subparsers(dest="live_cmd")

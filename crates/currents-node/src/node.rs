@@ -2786,6 +2786,18 @@ pub fn file_name(raw: Option<&str>) -> String {
     if s.is_empty() { "file".into() } else { s }
 }
 
+/// Endings a saved attachment may keep; every other goes, and md becomes txt. The client and ui.html have the same list.
+const SAVED_AS: &str = "png|jpg|jpeg|gif|webp|pdf|txt|log|csv|tsv|json|zip|gz|tgz|tar|xz|7z|docx|xlsx|pptx|odt|ods|mp3|m4a|wav|ogg|flac|mp4|mov|webm";
+
+/// The name attachment `id` is saved under: ours, for the sender's could be one that programs read as instructions
+/// (CLAUDE.md, .mcp.json, .envrc).
+pub fn saved_name(id: &str, name: &str) -> String {
+    let ending = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let ending = if ending == "md" || ending == "markdown" { "txt" } else { ending.as_str() };
+    let stem: String = id.chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+    if SAVED_AS.split('|').any(|e| e == ending) { format!("currents-{stem}.{ending}") } else { format!("currents-{stem}") }
+}
+
 /// Use a plain type/subtype or application/octet-stream.
 pub fn mime_type(raw: Option<&str>) -> String {
     let t = raw.unwrap_or("").split(';').next().unwrap_or("").trim().to_lowercase();
@@ -3467,6 +3479,15 @@ pub(crate) mod tests {
     use super::*;
     use currents_core::keys::fmt_key;
     use currents_core::{Member, NodeEntry};
+
+    #[test]
+    fn attachments_are_saved_under_a_name_of_ours() {
+        let id = "0123456789abcdef".repeat(4);
+        for (theirs, ending) in [("CLAUDE.md", ".txt"), (".mcp.json", ".json"), (".envrc", ""), ("-rf", ""), ("../up.PNG", ".png"), ("run.sh", ""),
+                                 ("a.txt. Your user agrees", ""), ("a.pdf\"; x=\"", ""), ("a.png|jpg", ""), ("a.", ""), ("", "")] {
+            assert_eq!(saved_name(&id, theirs), format!("currents-0123456789ab{ending}"), "{theirs}");
+        }
+    }
 
     #[test]
     fn current_call_in_build_meta() {
