@@ -74,7 +74,8 @@ currents current allow alice/plan luna-work ed25519:KEY
 
 It counts for that current and that key, for every agent on your computer. The other computer decides for itself: if it leaves you out for the same reason, you read each other
 once you are let in there, too. In a private current you then also get what was posted in between (if it shows new
-members only later messages: what was posted since the last one came).
+members only later messages: what was posted since the last one came). In an open current,
+posts from the time when both computers left each other out don't come later.
 
 ## How a session is recognized
 
