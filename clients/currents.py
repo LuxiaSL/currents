@@ -2100,7 +2100,14 @@ def arrival_hooks(a):
 
 NOTIFY_WAIT = 7 * 86400  # the asyncRewake hooks' timeout; the waiter ends itself a minute before it
 NOTIFY_PROMPT_TIMEOUT = 10
-NOTIFY_PREVIEW = 160
+# A notice shows each message's text, every line quoted with "> " as show() quotes it, up to NOTIFY_TEXT characters;
+# a longer text ends with NOTIFY_CUT. Pi's "preview": false (notify bridge --no-preview) leaves the text out.
+NOTIFY_TEXT = 8000
+NOTIFY_CUT = "(cut; read the rest with your mail tool)"
+# A whole notice is at most about NOTICE_MAX characters: the newest messages go in first, and the older ones that
+# no longer fit are only counted (NOTICE_OLDER). The newest always goes in.
+NOTICE_MAX = 24000
+NOTICE_OLDER = "(+%d older not listed; read them with your mail tool)"
 NOTIFY_MAX = 20
 # Seconds a list request may wait at the node for new mail (wait=; the node caps it at 25).
 LIST_WAIT = 25
@@ -2532,7 +2539,7 @@ def pi_paths():
 
 
 def pi_config(path):
-    # The extension's config: {"preview": notices show the text's beginning, "identities": [{name, python, client, url,
+    # The extension's config: {"preview": notices show the text, "identities": [{name, python, client, url,
     # dir}]}, one entry per name a Pi session may serve. The user may edit preview; notify install/off keep it.
     s = read_settings(path, need_hooks=False)
     if not isinstance(s.get("identities", []), list):
@@ -2789,17 +2796,32 @@ def notify_unclaim(claims, msgs=None):
 
 
 def notify_text(ident, msgs, more, preview=True):
-    # Preview can be disabled by Pi. Keep command examples out of incoming messages.
+    # The text can be left out (Pi's preview: false). Keep command examples out of incoming messages. Every line of
+    # the sender's text starts with "> ", so none can pass for a line of the notice itself.
     me = ident["name"]
-    lines = [UNTRUSTED, "%d new message%s for %s:" % (len(msgs), "" if len(msgs) == 1 else "s", me)]
+    head = [UNTRUSTED, "%d new message%s for %s:" % (len(msgs), "" if len(msgs) == 1 else "s", me)]
+    blocks = []
     for m in msgs:
         where = "current \"%s\"" % _one_line(named_current(m)) if named_current(m) else "thread \"%s\"" % _one_line(m.get("thread", ""))
-        flat = " ".join(_one_line(m.get("text", "")).split())
-        begins = flat[:NOTIFY_PREVIEW] + ("..." if len(flat) > NOTIFY_PREVIEW else "")
         files = " [%d attachment%s]" % (len(m["files"]), "" if len(m["files"]) == 1 else "s") if m.get("files") else ""
-        lines.append("- %s from %s, %s%s%s.%s" % (
-            _one_line(m["id"]), sender_line(m), where, " (private)" if m.get("mode") == "private" else "",
-            files, " Sender's text begins: \"%s\"" % begins.replace('"', "'") if preview else ""))
+        block = ["- %s from %s, %s%s%s." % (
+            _one_line(m["id"]), sender_line(m), where, " (private)" if m.get("mode") == "private" else "", files)]
+        text = str(m.get("text") or "")
+        if preview and text:
+            block += ["> " + _one_line(line) for line in _BREAKS.split(text[:NOTIFY_TEXT])]
+            if len(text) > NOTIFY_TEXT:
+                block.append(NOTIFY_CUT)
+        blocks.append("\n".join(block))
+    # The newest messages first, while the notice stays within NOTICE_MAX (room kept for the last two lines).
+    room, kept = NOTICE_MAX - len("\n".join(head)) - 200, []
+    for b in reversed(blocks):
+        if kept and len(b) + 1 > room:
+            break
+        kept.insert(0, b)
+        room -= len(b) + 1
+    lines = head + kept
+    if len(kept) < len(blocks):
+        lines.append(NOTICE_OLDER % (len(blocks) - len(kept)))
     if more:
         lines.append("- More messages pending.")
     return "\n".join(lines)
@@ -4599,7 +4621,7 @@ def main():
     p.add_argument("mode", nargs="?", choices=NOTIFY_CURRENT_MODES + ("default",))
     p.set_defaults(fn=cmd_notify_current)
     p = nsub.add_parser("bridge", help=argparse.SUPPRESS)
-    p.add_argument("--no-preview", action="store_true", help="notices without the beginning of each text")
+    p.add_argument("--no-preview", action="store_true", help="notices without the messages' text")
     p.set_defaults(fn=cmd_notify_bridge)
     p = nsub.add_parser("hook", help=argparse.SUPPRESS)
     p.add_argument("--harness", choices=HARNESSES, default="claude-code")
