@@ -616,6 +616,8 @@ def read_book():
         raise Fail("%s is not valid JSON; fix or remove it (sessions then get names anew)" % book_path())
     b = b if isinstance(b, dict) else {}
     out = {"v": 1, "main": b.get("main") if isinstance(b.get("main"), str) else None}
+    if b.get("widened") is True:
+        out["widened"] = True  # names under the main one came later than the node: others may know only the main one
     for k in ("names", "sessions"):
         out[k] = {n: x for n, x in b[k].items() if isinstance(x, dict)} if isinstance(b.get(k), dict) else {}
     return out
@@ -642,6 +644,31 @@ class Book:
                 write_private(book_path(), json.dumps(self.book, indent=1))
         finally:
             self.lock.__exit__()
+
+
+def nobody_there(key):
+    # Whether session KEY, the one this process belongs to, runs with nobody at it: `claude -p`, `codex exec`, a nightly
+    # job. Claude Code says so itself, older ones by how they were started. For Codex this is only for its shell (its
+    # tool calls say it: cmd_mcp).
+    if key.startswith("claude-code:"):
+        said = os.environ.get("CLAUDE_CODE_SESSION_ATTENDED")
+        return said == "0" if said in ("0", "1") else (os.environ.get("CLAUDE_CODE_ENTRYPOINT") or "").startswith("sdk")
+    if not key.startswith("codex:") or os.name == "nt":
+        return False
+    pid = os.getppid()
+    for _ in range(12):
+        try:
+            r = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+            up, _, args = r.stdout.strip().partition(" ")
+            words = args.split()
+            if any(os.path.basename(w).startswith("codex") for w in words[:2]):
+                return "exec" in words[1:] or "e" in words[1:3]
+            pid = int(up)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+        if pid <= 1:
+            break
+    return False
 
 
 def session_runs(book, key):
@@ -831,6 +858,7 @@ def cover_name(name, book):
     path, trust, me = _trust_file()
     me["names"] = list(me.get("names") or []) + [prefix]
     change_trust(path, trust)
+    book["widened"] = True
 
 
 def say_step(word):
@@ -933,16 +961,18 @@ def named_identity(key, name, own):
         raise
 
 
-def session_identity(key, pid=None, prefer=None):
+def session_identity(key, pid=None, prefer=None, alone=None):
     # The identity session KEY writes as when it names none: the name it has; else the one it had, PREFER or the
-    # computer's own if no running session holds it; else one made from its ID.
+    # computer's own if no running session holds it; else one made from its ID. ALONE (None: look): nobody is at the
+    # session, so it doesn't get the computer's own name, which a window somebody has open would then miss.
     with Book() as book:
         seen_session(book, key, pid)
         name = own_name(book, key)
         if not name:
             here = {_addr(n): n for n in identities_here()}
-            first = [book["sessions"][key].get("had"), prefer, main_name(book)]
-            if not here:  # nobody has used mail on this computer yet
+            alone = nobody_there(key) if alone is None else alone
+            first = [book["sessions"][key].get("had")] + ([] if alone else [prefer, main_name(book)])
+            if not here and not alone:  # nobody has used mail on this computer yet
                 first += [n for n in node_names() or [] if not n.endswith(".")][:1]
             name = next((here.get(_addr(n), n) for n in first if n and not held_by_other(book, n, key)
                          and (_addr(n) in here or any(_covers(e, n) for e in node_names() or []))), None)
@@ -1001,7 +1031,7 @@ def set_name(word, key, pid=None, mine=False):
 def reach_note(name):
     # Who can't get mail from NAME yet: a computer that trusts this one for its own name alone, as an invite makes it.
     t, main = _trust_file(), main_name()
-    if not t or not main or not _covers(main + ".", name) or len(t[1]["nodes"]) < 2:
+    if not t or not main or not _covers(main + ".", name) or len(t[1]["nodes"]) < 2 or not read_book().get("widened"):
         return []
     return ["Other sessions on this computer can write to you, and you to them. Another computer may know only %s itself: mail "
             "from %s then waits here until its owner, or an agent on it, has run `%s` once." % (main, name, as_typed("currents", "allow", main + "."))]
@@ -2042,7 +2072,7 @@ def cmd_start(a):
     else:
         no_node_at(a.api)
     # A node that is for NAME alone and lacks only the key (its first start took too long, say): go on from there.
-    if there and not (node_up() and node_info().get("names") == [name] and not os.path.exists(ident_path(name))):
+    if there and not (node_up() and node_info().get("names") in ([name], [name, name + "."]) and not os.path.exists(ident_path(name))):
         raise Fail("this computer already has a node (%s); nothing was changed. %s" % (config,
                    "It is running; to let somebody in: " + invite("THEIR-NAME") if node_up() else
                    "It is not running. " + start_again(config)))
@@ -2052,7 +2082,7 @@ def cmd_start(a):
     if not there:
         relay = [] if a.no_relay else a.relay or ["n0"]
         network = subprocess.run([node_exe(a), "network-id"], check=True, capture_output=True, text=True).stdout.strip()
-        first_run(config, {"names": [name], "network": network, "relay": relay}, a)
+        first_run(config, {"names": [name, name + "."], "network": network, "relay": relay}, a)  # NAME. for its other sessions
         if relay == ["n0"]:
             sys.stderr.write("currents: computers in this network find each other through iroh's public relays, which see "
                              "which computers talk, never what they say (yours instead: --relay URL; none: --no-relay)\n")
@@ -4183,7 +4213,10 @@ def cmd_mcp(a):
         if tool == "set_name":
             ident, said = set_name(str(args["name"]), key, pid, args.get("mine") is True)
             return said + " " + wake_note(key, ident["name"]), False
-        name = session_identity(key, pid, prefer)["name"]
+        # Codex says in the call what began the turn: "exec" is `codex exec`, with nobody at it.
+        turn = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
+        alone = isinstance(turn, dict) and turn.get("turn_trigger") == "exec" if key.startswith("codex:") else None
+        name = session_identity(key, pid, prefer, alone)["name"]
         if tool == "whoami":
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
@@ -4765,6 +4798,8 @@ def cmd_notify_hook(a):
                 gone = lambda: superseded() or proc_start(pid) != started
                 while time.time() < deadline and not gone() and not notify_is_off(a.as_ or ""):
                     name = hook_name(key, a.as_)
+                    if not name and nobody_there(key):
+                        break  # it gets letters only under a name it asked for
                     if not name:
                         time.sleep(NOTIFY_UNNAMED)  # until it takes a name, or the computer's own is free
                         continue
@@ -4801,7 +4836,7 @@ def cmd_notify_hook(a):
 
 def hook_name(key, given, look=False):
     # Whose mail the hook that was installed for GIVEN brings session KEY. The session's own name comes first. One that
-    # has none yet gets GIVEN, unless a running session has it: then none. A name with hooks of its own is left to
+    # has none yet gets GIVEN, unless a running session has it or nobody is at this one: then none. A name with hooks of its own is left to
     # those, so that hooks for two names bring the mail of both. LOOK: only look, take nothing.
     book = read_book()
     own, given = own_name(book, key), given or main_name(book)
@@ -4811,7 +4846,7 @@ def hook_name(key, given, look=False):
         return None
     if holder(book, given) == key:
         return given
-    if held_by_other(book, given, key):
+    if held_by_other(book, given, key) or nobody_there(key):
         return None
     if not look:
         with Book() as book:
