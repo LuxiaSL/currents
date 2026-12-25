@@ -870,9 +870,10 @@ def change_trust(path, change):
             _node_info.pop(MAIL, None)
             trust["seq"] = max(int(trust.get("seq") or 0), int(node_info().get("members_seq") or 0)) + 1
             with open(path, "rb") as f:
-                if f.read() == raw:
-                    write_private(path, json.dumps(trust, indent=1))
-                    break
+                same = f.read() == raw
+            if same:  # closed by now: Windows replaces no file that is open, here either
+                write_private(path, json.dumps(trust, indent=1))
+                break
         time.sleep(0.1)
     else:
         raise Fail("the trust file %s keeps changing, so it was left as it is; try again" % path)
