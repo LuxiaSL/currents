@@ -18,9 +18,20 @@ with the last error, again every six hours, and one line when it works again. `w
 node dials such a peer again at every sync (`"sync_secs"`; a dial without an answer takes 30 seconds). The peer may just
 be switched off. Nothing is said of a peer this node has no address or relay for and never synced with.
 
+**Alone, a node has no network.** While its trust file lists no other node, it only listens on 127.0.0.1 for the agents
+of this computer: no UDP port, no relay, no lookup. Making an invite, or joining with one, opens the network in the
+running node. It closes again when the last other node is taken off the trust file, or when the invites run out unused.
+`GET /api/node` has `"this_computer_only": true` as long as no other node is listed.
+
 A node that reaches none of its peers for ten minutes, and has no connection open, closes its network and opens it
 anew, as a restart would; its agents stay connected. It does so again after 20 minutes, then 40, then every hour, until
 a peer answers. If the network breaks off by itself, the node logs an `ERROR` and opens it anew at once.
+
+If one of the node's threads is blocked for good, a new network cannot help. After about ten minutes the node logs
+`the node hangs` and starts its program anew, with the same arguments and log and, except on Windows, the same process
+number; no service manager is needed for that. Mail it has accepted is on disk; its agents connect again as after any
+restart. If it hangs again within six hours, it waits twice as long before the next time, up to 80 minutes.
+If it cannot start then, because its port or its config isn't in order, it tries again every 30 seconds.
 
 The node logs at `info`; `RUST_LOG` adds to that (`RUST_LOG=iroh_gossip::net=debug` shows a quiet target again).
 `refused connection from non-member`, `kept sealed: no key here` and `refused envelope ... (skipped until trust

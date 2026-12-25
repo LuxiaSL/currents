@@ -373,6 +373,7 @@ def main():
         w = bg("wait", "--mention", "--timeout", "60")
         time.sleep(2)
         cl("s.peer", "send", "--open", "--to", "bob", "--thread", "w", "no mention here")
+        cl("s.peer", "send", "--open", "--to", "bob", "--thread", "general", "now general is a thread it has written in")
         cl("s.peer", "current", "send", "general", "@alice look at this")
         wout, werr = w.communicate(timeout=60)
         check("wait --mention skips other mail and returns the mention", w.returncode == 0 and "look at this" in wout

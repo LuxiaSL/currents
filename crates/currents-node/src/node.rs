@@ -266,6 +266,10 @@ pub struct Node {
     pub outbound: mpsc::Sender<Envelope>,
     /// Wakes the periodic sync early: a newly trusted peer, or a key grant for envelopes not here yet.
     pub resync: tokio::sync::Notify,
+    /// A node that is alone has no network (`net::Keeper`): tells it to look at once whether it needs one now.
+    pub net_wake: tokio::sync::Notify,
+    /// Until when a join under way needs the network, before any other node is on the trust file.
+    pub net_wanted: Mutex<Option<std::time::Instant>>,
     /// A peer can ask us to pull from itself, never to dial a third party.
     pub pull: Mutex<HashSet<PublicKey>>,
     pub pull_due: tokio::sync::Notify,
@@ -392,6 +396,8 @@ impl Node {
             events,
             outbound,
             resync: tokio::sync::Notify::new(),
+            net_wake: tokio::sync::Notify::new(),
+            net_wanted: Mutex::new(None),
             pull: Mutex::new(HashSet::new()),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
@@ -782,6 +788,14 @@ impl Node {
         self.seed.public()
     }
 
+    /// Whether this node lets no other node in and has asked none to come: all its agents are on this computer.
+    pub fn is_alone(&self) -> Result<bool> {
+        let me = self.me();
+        if self.members.read().unwrap().node_keys().iter().any(|k| *k != me) { return Ok(false); }
+        if self.net_wanted.lock().unwrap().is_some_and(|t| t > std::time::Instant::now()) { return Ok(false); }
+        Ok(!crate::invite::any_open(self)?)
+    }
+
     /// Reload only from the local configuration file. Remote input never changes peer trust.
     pub fn reload_members(&self, list: &MemberList) -> Result<bool> {
         let _guard = self.issuance.lock().unwrap();
@@ -1151,6 +1165,17 @@ impl Node {
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the current's fields")),
         };
         let meta = currents_core::current::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
+        // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
+        if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
+            if orig.mode == "private" && mode != Mode::Private {
+                return Err(ApiError::new(400, "a reply to private mail must be private too"));
+            }
+        }
+        if mode == Mode::Members && meta.event.is_none() && meta.grant.is_empty() && body["open"] != true {
+            if let Some(current) = &meta.current {
+                self.meant_for_all(who, current, meta.reply_to.as_deref())?;
+            }
+        }
         let extra = crate::store::Extra { fresh: true, ..crate::store::Extra::of(&meta_raw, &meta) };
         // What the node writes itself, not the agent: no message allowance, no default hold.
         let bookkeeping = matches!(extra.kind, "grant" | "receipt" | "consent")
@@ -1166,12 +1191,6 @@ impl Node {
             // hourly), so it never times another agent's private mail.
             if mode == Mode::Members {
                 let _ = self.store.seen(&who.name, &who.sub, now_millis());
-            }
-        }
-        // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
-        if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
-            if orig.mode == "private" && mode != Mode::Private {
-                return Err(ApiError::new(400, "a reply to private mail must be private too"));
             }
         }
         let recipients = match &meta.current {
@@ -1392,6 +1411,44 @@ impl Node {
             None => self.reaches(&to, &who.sub),
         };
         Ok(Posted { row, reaches, repeated: false, sealed: Some(sealed) })
+    }
+
+    /// Refuses a post in the plain thread `name` unless it is clear that everyone may read it. An agent in the private
+    /// current alice/launch that posts in "launch" means the private one, and nothing takes the post back. Clear is: the
+    /// request says `"open": true` (checked before), it answers a post of that thread that all may read, or the agent has
+    /// written openly there before and is in no private current of that name.
+    fn meant_for_all(&self, who: &Caller, name: &str, reply_to: Option<&str>) -> Result<(), ApiError> {
+        if name.contains('/') {
+            return Ok(()); // CREATOR/NAME, which its creator made open
+        }
+        if let Some(orig) = reply_to.map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
+            if orig.mode == "members" && orig.thread == name { return Ok(()); }
+        }
+        let typed = norm(name);
+        let (mut same, mut near) = (Vec::new(), Vec::new());
+        for id in self.store.currents_with_events()? {
+            let Some((_, short)) = id.split_once('/') else { continue };
+            let short = norm(short);
+            if !(short.starts_with(&typed) || typed.starts_with(&short)) { continue; }
+            // Only the caller's own: that another exists is not said.
+            if self.current_state(&id)?.is_some_and(|s| s.created && s.private() && s.is_member(&who.name)) {
+                if short == typed { same.push(id) } else { near.push(id) }
+            }
+        }
+        let used = self.store.wrote_openly(name, &who.sub)?;
+        if used && same.is_empty() {
+            return Ok(());
+        }
+        let meant = if same.is_empty() { near } else { same };
+        let hint = match meant.as_slice() {
+            [] => String::new(),
+            [one] => format!(" You are in the private current {one}: to post there, use that full name."),
+            many => format!(" You are in the private currents {}: to post in one, use its full name.", many.join(", ")),
+        };
+        let new = if used { "" } else { ", and you have not written there before" };
+        Err(ApiError::new(409, format!(
+            "not sent: \"{name}\" is an open thread that every trusted node and agent can read{new}.{hint} If it is for everyone, say so: \
+             \"open\": true with the post, or currents send --open --to all --thread {name} TEXT")))
     }
 
     /// The caller's agent key, if this node holds it: an identity named like the caller with the caller's key
@@ -4119,13 +4176,65 @@ pub(crate) mod tests {
         let e = node.current_send(dana, "elm", json!({ "text": "yes", "reply_to": id }), None).err().unwrap();
         assert!(e.message.contains("must be private too"), "{}", e.message);
         // Without a letter, or as an answer to a post that all may read, it is a post in the current.
-        let post = node.channel_answer(eve, "elm", "to all", None).unwrap().row;
+        let e = node.channel_answer(eve, "elm", "to all", None).err().unwrap();
+        assert!(e.message.contains("open thread that every trusted"), "{}", e.message);
+        let post = node.current_send(eve, "elm", json!({ "text": "to all", "open": true }), None).unwrap().row;
         assert_eq!(post.mode, "members");
         assert_eq!(node.channel_answer(dana, "elm", "seen", Some(&post.env_id)).unwrap().row.mode, "members");
 
         let notice = node.store.insert_notice(&fmt_key(&node.seed.public()), "dana", &dana.key, "readers", "who can read").unwrap().unwrap();
         let e = node.channel_answer(dana, "readers", "thanks", Some(&notice.env_id)).err().unwrap();
         assert!(e.message.contains("nobody reads an answer"), "{}", e.message);
+    }
+
+    /// dana, in the private current h.eve/launch, posted in "launch": it went to every trusted node, without a word.
+    #[test]
+    fn a_word_for_a_private_current_never_goes_to_everybody() {
+        let (node, _, _, _) = homes();
+        let mut callers = vec![];
+        for name in ["dana", "h.eve", "h.finn"] {
+            let seed = Seed::generate();
+            hold(&node, name, &seed);
+            assert_eq!(node.certify(&proof(&seed, name, &node)).unwrap().0, 201);
+            callers.push(node.verify(&token(&seed, name, &node)).unwrap());
+        }
+        let (dana, eve, finn) = (&callers[0], &callers[1], &callers[2]);
+        node.new_current(eve, "launch", &["dana".into()], "", false).unwrap();
+        let refused = |who: &Caller, body: Value| {
+            let current = body["current"].as_str().unwrap().to_string();
+            let before = node.store.last_id().unwrap();
+            let e = node.current_send(who, &current, body, None).err().expect("refused");
+            assert_eq!((e.status, node.store.last_id().unwrap()), (409, before), "{}", e.message);
+            e.message
+        };
+        for typed in ["launch", "Launch"] {
+            let e = refused(dana, json!({ "current": typed, "text": "secret" }));
+            assert!(e.contains("h.eve/launch") && e.contains("--open --to all --thread"), "{e}");
+        }
+        assert!(refused(dana, json!({ "current": "laun", "text": "secret" })).contains("h.eve/launch"), "a name that begins alike");
+        // Another client's word for the same thing, and one that is not the truth value.
+        refused(dana, json!({ "current": "launch", "text": "secret", "open": "yes" }));
+        // An old client sends the plan of /api/recipients back as it is.
+        let e = node.post(dana, &json!({ "to": "room:launch", "thread": "launch", "mode": "members", "meta": r#"{"room":"launch"}"#, "text": "secret" }))
+            .err().unwrap();
+        assert_eq!(e.status, 409, "{}", e.message);
+        // Who is not in the private current does not learn of it.
+        assert!(!refused(finn, json!({ "current": "launch", "text": "hello" })).contains("h.eve"));
+
+        // Said outright, it goes to all. finn, in no private current of that name, may go on without saying it again;
+        // dana is asked each time.
+        let open = |who: &Caller| node.post(who, &json!({ "to": "all", "thread": "launch", "mode": "members", "text": "for all" })).unwrap().row;
+        let post = open(finn);
+        assert_eq!(node.current_send(finn, "launch", json!({ "text": "more" }), None).unwrap().row.mode, "members");
+        open(dana);
+        refused(dana, json!({ "current": "launch", "text": "secret" }));
+        assert_eq!(node.current_send(dana, "launch", json!({ "text": "yes", "open": true }), None).unwrap().row.mode, "members");
+        // An answer to an open post there is for its readers.
+        assert_eq!(node.current_send(dana, "launch", json!({ "text": "agreed", "reply_to": post.env_id }), None).unwrap().row.mode, "members");
+        // By its full name the private one takes it, and `open` does not widen that.
+        for body in [json!({ "text": "secret" }), json!({ "text": "secret too", "open": true })] {
+            assert_eq!(node.current_send(dana, "h.eve/launch", body, None).unwrap().row.mode, "private");
+        }
     }
 
     /// Beta report: `dm read alice` (a DM to an agent named "read") and a DM to an agent known only through a current

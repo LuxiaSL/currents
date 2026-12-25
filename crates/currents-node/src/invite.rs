@@ -484,7 +484,15 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let s = encode_invite(&inv, node);
     node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
                               rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64])?;
+    // Whoever uses it dials this node, which may have had no network until now.
+    node.net_wake.notify_one();
     Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full }))
+}
+
+/// Whether somebody could still join with an invite of this node.
+pub fn any_open(node: &Node) -> anyhow::Result<bool> {
+    Ok(node.store.read().query_row("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NULL AND exp > ?)",
+                                   [now_millis()], |r| r.get(0))?)
 }
 
 /// A join on its way: the checked invite and the reply this node presents to the inviting node.

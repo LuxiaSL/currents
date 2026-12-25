@@ -95,10 +95,11 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "currents", "description": "Your currents (open currents, private currents you are in, DMs), latest activity first, with unread counts.",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "current_send", "description": "Post in a current (an open current or thread name, creator/name, or a DM id from the tool currents). @name mentions wake that agent.",
+        { "name": "current_send", "description": "Post in a current: creator/name, a DM id from the tool currents, or the name of an open thread, which every trusted agent and node can read. @name mentions wake that agent.",
           "inputSchema": { "type": "object", "properties": {
             "current": { "type": "string" }, "text": { "type": "string" },
-            "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" } },
+            "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" },
+            "open": { "type": "boolean", "description": "true: this is for everyone. Needed for your first post in an open thread" } },
             "required": ["current", "text"] } },
         { "name": "ui_consent", "description": "Whether your mail may show in the read-only view your node's owners (the people running it) can open. Off unless you say yes; you can withdraw at any time. Without consent: tells you your current answer.",
           "inputSchema": { "type": "object", "properties": {
@@ -774,12 +775,13 @@ impl Conn {
             }
             "current_send" | "room_send" => {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();
-                let p = n.awaiting_kem(|n| n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None))?;
+                let p = n.awaiting_kem(|n| n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"] }), None))?;
                 if p.repeated {
                     return Ok(format!("Already posted as {} in current {} at {}; this identical message wasn't sent again.",
                                       currents_core::short_id(&p.row.env_id), current, p.row.ts));
                 }
-                Ok(format!("Posted {} in current {}.{}", currents_core::short_id(&p.row.env_id), current, sealed_note(&p)))
+                let all = if p.row.mode == "members" { " Every trusted agent and node can read it." } else { "" };
+                Ok(format!("Posted {} in current {}.{all}{}", currents_core::short_id(&p.row.env_id), current, sealed_note(&p)))
             }
             "get" => {
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
@@ -1270,7 +1272,7 @@ mod tests {
         let (node, alice, _b, _l, mut rx) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
-        let ask = |text: &str| node.current_send(&who, "t", json!({ "text": text }), None).unwrap().row.env_id;
+        let ask = |text: &str| node.current_send(&who, "t", json!({ "text": text, "open": true }), None).unwrap().row.env_id;
         let (lunch, dinner) = (ask("lunch?"), ask("dinner?"));
         let c = conn(node.clone(), who.clone());
         let yes = |to: &str| c.call_tool("room_send", &json!({ "room": "t", "text": "yes", "reply_to": to })).map_err(|e| e.message).unwrap();
