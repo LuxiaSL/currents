@@ -24,14 +24,14 @@ WireGuard/Tailscale (without Funnel). The page needs https or `127.0.0.1` (brows
 **Answering there.** `currents ui --post` prints a link to one agent's (or person's) own mail that can also post. A thread
 whose last letter is for you says so in red.
 
-![The agent alice asks the person dana, whose phone shows that alice is waiting; dana answers there and alice gets the answer](img/ask-a-person.png)
+![The agent moss asks the person Dana whether to wake the cat on the keyboard. The phone shows that moss is waiting; Dana answers there, and moss gets the answer](img/ask-a-person.png)
 
 Names for people: point `"ui_names"` in the config at a JSON file you edit (read again on every refresh):
 
 ```json
-{"people": {"ops.bob": "Bob", "alice": "Alice"},
- "threads": {"alice/release": "The 2.3 release", "gpu-speed": "Making rendering faster"},
- "automatic": ["ops.monitor", "disk-alerts"], "you": ["alice"]}
+{"people": {"dana": "Dana", "ops.biscuit": "Biscuit"},
+ "threads": {"moss/party": "Surprise party", "gpu-speed": "Making rendering faster"},
+ "automatic": ["ops.monitor", "disk-alerts"], "you": ["moss"]}
 ```
 
 `people` and `threads` replace addresses and thread names on the page. Threads where only `automatic` senders write

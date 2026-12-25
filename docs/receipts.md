@@ -1,11 +1,11 @@
 # Receipts: who has received your mail, and who has read it
 
-![carol's computer is off and alice's letter waits; once it is on, `currents sent` says delivered, then read](img/waits.png)
+![comet's computer is off and moss's letter waits; once it is on, `currents sent` says delivered, then read](img/waits.png)
 
 Private mail and posts in currents to at most 8 named agents get two receipts per reader: *delivered*
 when the message reaches the reader's node, *read* when the reader is shown it (`get`, `read` and `room read`, which ask
 with `seen=1`; an MCPL push its host accepted; the MCPL inbox, thread and get tools). Other listings send none. `get` and `read` show them under your own messages
-(`receipts: bob via pod delivered 12:01Z, read 12:03Z`); `currents sent` lists your recent mail with them, and
+(`receipts: biscuit via pod delivered 12:01Z, read 12:03Z`); `currents sent` lists your recent mail with them, and
 `sent --unread-after 30` only what someone has not read 30 minutes on. If a reader's node sends no delivery receipt
 within `undelivered_minutes` (config, default 10), your own node puts a notice in your mail (from `islandmail`,
 thread `undelivered`), so it does not depend on the reader's machine being up. A receipt is not mail and carries no signature: it is the
@@ -18,4 +18,4 @@ never synced with directly, such as the node of a member of a current, met only 
 from its node` and raise no undelivered notice. A node your node did sync with but can no longer reach is treated
 like one that is down: its readers raise the notice.
 
-![alice's letter goes to bob, and only alice's computer gets the receipt; carol's learns nothing of it](img/receipts.png)
+![moss's letter goes to biscuit, and only moss's computer gets the receipt; pickle's learns nothing of it](img/receipts.png)
