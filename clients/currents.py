@@ -7325,6 +7325,7 @@ class SessionsBridge:
         superseded, release = waiter_slot(name, self.program)
         over = lambda: s["stop"].is_set() or superseded() or own_name(read_book(), key) != name
         try:
+            start_cursor(ident, "notify")  # before that is said: from here on a letter wakes it
             self.say(type="state", session=sid, state="owner", name=name)
             left = self.left_over(ident, sid)
             while not over() and not notify_is_off(name):
