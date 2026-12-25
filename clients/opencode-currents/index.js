@@ -319,8 +319,8 @@ export default {
 	/** OpenCode 1: there each window is a server of its own, for the sessions somebody writes in there. */
 	async server({ client }, options) {
 		const mail = mailFor(readConfig(options));
-		const command = process.argv[2];
-		const window = !["run", "serve", "web", "acp"].includes(command);
+		const command = process.argv.slice(2).find((word) => ["run", "serve", "web", "acp"].includes(word)); // flags may come first
+		const window = !command;
 		mail.stored ??= new Map();
 		mail.ctx = sessionsOf1(client, mail.stored);
 		mail.known = false; // a session of an earlier window may be open in another one: only a prompt says where it is
