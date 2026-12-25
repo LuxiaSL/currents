@@ -349,9 +349,8 @@ def load_identity(name, create=True, using=None):
     # a terminal needs --take too. wait, watch, get and every --peek take nothing from it, and go without.
     global _joins_checked
     key, pid = this_session()
-    old = old_tools(name)
-    if old:
-        ident = old_tools_identity(name, key, pid, old)
+    if old_tools(name):
+        ident = old_tools_identity(name, key, pid)
     elif not key:
         ident = _load_identity(name, create)
         if using:
@@ -1079,24 +1078,16 @@ def use_at_terminal(name, using):
                                   "currents %s. You still have the name." % (time.strftime("%Y-%m-%d %H:%M", time.gmtime()), name, using))
 
 
-def old_tools_identity(name, key, pid, old):
+def old_tools_identity(name, key, pid):
     # Who a call of the old mail tools is from (old_tools). They say --as NAME, the computer's own name, in every session:
     # it goes out under the name this session has now, and the first time the answer says which. A program that doesn't
-    # tell its tools which session they are in (Codex) goes on as NAME while no session has it, and else gets a name for
-    # as long as its tools run.
+    # tell its tools which session they are in (Codex) goes on as NAME, as it did before.
+    if not key:
+        return _load_identity(name)
     book = read_book()
-    if key:
-        if _addr(name) != _addr(main_name(book) or "") and not held_by_other(book, name, key):
-            return use_name(name, key, pid)  # somebody gave these tools a name of their own
-        ident = session_identity(key, pid, name)
-    else:
-        key, pid = "mcp:" + hashlib.sha256(("%d %s" % (old[0], proc_start(old[0]))).encode()).hexdigest()[:16], old[0]
-        h = held_by_other(book, name, key)
-        t = notify_target(name) or {}
-        by_hand = h and h == "codex:" + str(t.get("id")) and not t.get("by_itself")  # the thread these tools may well be in
-        if not own_name(book, key) and (not h or by_hand):
-            return _load_identity(name)
-        ident = session_identity(key, pid, alone=True)
+    if _addr(name) != _addr(main_name(book) or "") and not held_by_other(book, name, key):
+        return use_name(name, key, pid)  # somebody gave these tools a name of their own
+    ident = session_identity(key, pid, name)
     if _addr(ident["name"]) != _addr(name):
         _old_tools_seen["was"] = name
         with Book() as book:
