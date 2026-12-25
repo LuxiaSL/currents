@@ -12,6 +12,8 @@ others see of it; the list of an ordinary private current; a current offered by 
 """
 import json
 import os
+import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -316,6 +318,33 @@ def main():
         check("in several, pickle has to say in which", rc != 0 and "--current" in out, out[-300:])
         sends_in = cl("pickle", "current", "send", "moss/snails", "mine is faster")
         check("and it still takes posts", sends_in[0] == 0, sends_in[1][-300:])
+
+        # A look-alike of biscuit comes to pickle's computer while pickle's ask is under way: what pickle is told to do works.
+        rc, out = cl("pickle", "people", "ask", "biscuit", "a race, then?")
+        check("pickle asks biscuit again", rc == 0, out[-300:])
+        got, _ = gets("biscuit", "\n> a race, then?")
+        check("biscuit has the new ask", got)
+        net.nodes["p"].stop()
+        key = subprocess.run([a.bin, "keygen", os.path.join(work, "look.seed")], check=True, capture_output=True, text=True).stdout.strip()
+        path = os.path.join(work, "trust-p.json")
+        with open(path) as f:
+            t = json.load(f)
+        t["seq"] += 1
+        t["nodes"].append({"name": "look", "key": key, "addrs": [], "names": ["b1scuit"]})
+        with open(path + ".tmp", "w") as f:
+            json.dump(t, f)
+        os.replace(path + ".tmp", path)
+        net.nodes["p"].start()
+        rc, out = cl("biscuit", "people", "yes", "pickle")
+        check("biscuit says yes", rc == 0, out[-300:])
+        got, _ = gets("pickle", "biscuit looks like b1scuit")
+        said = next((t for t in mail("pickle") if "biscuit looks like b1scuit" in t), "")
+        way = re.findall(r"currents (people [^(]*--lookalike)", said)
+        check("pickle is told of the look-alike, and one command", got and len(way) == 1, said[-400:])
+        if way:
+            rc, out = cl("pickle", *[w.replace("...", "a race, all the same?") for w in shlex.split(way[0])])
+            check("that command works", rc == 0, out[-300:])
+            sends("pickle", "biscuit", "on your marks")
 
         if old:
             sends("moss", "fern", "a letter to an older node")
