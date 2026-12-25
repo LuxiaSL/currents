@@ -313,6 +313,8 @@ pub struct Node {
     audience_at: Mutex<Option<(u64, i64)>>,
     /// An agent here said yes to a current: `check_audience` looks again though no membership event came.
     pub(crate) audience_again: std::sync::atomic::AtomicBool,
+    /// When (ms) an agent may hear of the adds that were held back; 0: none are.
+    pub(crate) added_due: std::sync::atomic::AtomicI64,
     /// This node's hybrid (Ed25519 + ML-DSA-65) key for day anchors, from its seed.
     anchor_key: currents_core::sigs::KeyPair,
     /// Fixed days whose id set this node knows (day -> (fixed hash, ids)): its own, once it holds exactly that set, or
@@ -425,6 +427,7 @@ impl Node {
             receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
             audience_again: false.into(),
+            added_due: 0.into(),
             anchor_key: currents_core::sigs::KeyPair::new(seed.clone(), currents_core::sigs::SUITE_HYBRID)
                 .expect("hybrid suite"),
             known: Mutex::new(HashMap::new()),
@@ -2534,7 +2537,9 @@ impl Node {
     /// `readers` gives, a later check the lines of every item new since, in one notice.
     pub fn check_audience(&self) {
         let now_at = (*self.trust.borrow(), self.store.last_event_id().unwrap_or(0));
-        if !self.audience_again.swap(false, std::sync::atomic::Ordering::Relaxed) && *self.audience_at.lock().unwrap() == Some(now_at) {
+        let due = self.added_due.load(std::sync::atomic::Ordering::Relaxed);
+        let due = due != 0 && currents_core::now_millis() >= due;
+        if !self.audience_again.swap(false, std::sync::atomic::Ordering::Relaxed) && !due && *self.audience_at.lock().unwrap() == Some(now_at) {
             return;
         }
         let me = fmt_key(&self.me());
@@ -2545,6 +2550,7 @@ impl Node {
         };
         let mut ok = true;
         let outside = self.added_from_outside().unwrap_or_default();
+        self.added_due.store(0, std::sync::atomic::Ordering::Relaxed);
         for who in self.local_agents() {
             if let Err(e) = self.tell_added(&who, &outside) {
                 tracing::warn!("who added {}: {e:#}", who.name);
@@ -3181,6 +3187,7 @@ impl Node {
                 // own host does not list.
                 if s.is_member(&who.name) && self.place(who, current)? == crate::wake::Place::Added {
                     info["accepted"] = json!(false);
+                    info["wakes"] = json!(false); // a node from before this rule says only the line above
                     info["added_by"] = json!(self.added_by(current, &me));
                 }
                 info
