@@ -1063,7 +1063,7 @@ def fake_node(im, state, live=False):
                     time.sleep(state.get("slow", 0))
                 body = {"messages": [m for m in state["messages"] if m["seq"] > int(q.get("after", "0"))
                                      and q.get("thread") in (None, m.get("current"))
-                                     and (q.get("to_me") != "1" or "me" not in state or im.for_me(m, state["me"]))]}
+                                     and (q.get("to_me") != "1" or "me" not in state or im.for_me(dict(m, wakes=True), state["me"]))][:int(q.get("limit", 1000))]}
             elif url.path.startswith("/api/messages/"):
                 one = [m for m in state["messages"] if url.path.rsplit("/", 1)[1] in (m["id"], m.get("env"))]
                 body = {"message": one[0]} if one else {"error": "no message"}
@@ -1654,6 +1654,57 @@ def lost_peers():
     print("ok: whoami names the peers no sync has worked with")
 
 
+def remove_computer():
+    """currents remove NAME: that computer's names leave the currents made here, then its entry the trust file."""
+    im = load()
+    im.DIR, im.node_key = tempfile.mkdtemp(), lambda: "ed25519:me"
+    path, did = os.path.join(im.DIR, "members.json"), []
+    im._load_identity = lambda name, create=True: {"name": name}
+    im.identities_here = lambda: ["alice", "alice.tests"]
+    im._trust_file = lambda config=None: (lambda t: (path, t, t["nodes"][0]))(trust())
+
+    def trust():
+        with open(path) as f:
+            return json.load(f)
+    start = {"seq": 4, "members": [], "scoped": [{"key": "ed25519:g", "share": ["alice"]}, {"key": "ed25519:b", "share": ["alice"]}], "nodes": [
+        {"name": "a", "key": "ed25519:me", "names": ["alice", "alice."]}, {"name": "gloom", "key": "ed25519:g", "names": ["gloom", "gloom."]},
+        {"name": "biscuit", "key": "ed25519:b", "names": ["biscuit"]}]}
+    im.write_private(path, json.dumps(start))
+    im.node_info = lambda: {"members_seq": trust()["seq"]}
+    lists = {"alice": [{"id": "alice/plan", "kind": "private", "members": ["alice", "gloom", "gloom.tests", "biscuit"]},
+                       {"id": "alice/calm", "kind": "private", "members": ["alice", "biscuit"]},
+                       {"id": "dm:alice+gloom", "kind": "dm", "members": ["alice", "gloom"]},
+                       {"id": "biscuit/town", "kind": "open", "members": ["alice", "gloom"]}],
+             "alice.tests": [{"id": "alice/plan", "kind": "private", "members": ["alice", "gloom"]}]}
+
+    def current_api(ident, method, what, query="", body=None, key=None):
+        if what == "s":
+            return lists[ident["name"]]
+        did.append((ident["name"], body["op"], body["current"], body["members"], len(trust()["nodes"])))
+        return {}
+    im.current_api = current_api
+
+    def run(name):
+        keep, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            im.cmd_remove(type("A", (), {"name": name, "config": None})())
+            return sys.stdout.getvalue()
+        finally:
+            sys.stdout = keep
+    for name in ("alice", "nobody", "gloom.tests", "glo"):  # this computer, nobody, a name under theirs, a part of one
+        try:
+            run(name)
+            raise AssertionError("removed " + name)
+        except im.Fail as e:
+            assert "nothing was changed" in str(e) and trust() == start and not did, e
+    said = run("Gloom")
+    assert did == [("alice", "remove", "alice/plan", ["gloom", "gloom.tests"], 3)], did  # before the trust file changes
+    now = trust()
+    assert [n["name"] for n in now["nodes"]] == ["a", "biscuit"] and [s["key"] for s in now["scoped"]] == ["ed25519:b"] and now["seq"] == 5, now
+    assert "out of the currents made here: alice/plan\n" in said and "others made, where they may write: biscuit/town." in said, said
+    print("ok: remove puts a computer out of the currents made here and off the trust file, and no other")
+
+
 def wake_currents():
     """notify wake (Antigravity) ends for what the hooks would show: also an ordinary post in a current set to all, once
     the current is quiet; not for the agent's own post, one already shown, or a current left at mentions."""
@@ -1699,6 +1750,17 @@ def wake_currents():
         im.waiter_slot("t.alice", "wake")  # a newer one ends it
         t.join(15)
         assert not t.is_alive()
+        # More posts that wake nobody than the node gives at once, all to this agent, and then a letter.
+        for i in range(60):
+            post("quiet%d" % i, current="t.dana/misc")
+            state["messages"][-1].update(mentions=["t.alice"], wakes=False)
+        post("letter", current="dm:t.alice+t.bob")
+        state["messages"][-1].update(mentions=["t.alice"])
+        t, out = wake()
+        t.join(10)
+        ended = not t.is_alive()
+        im.waiter_slot("t.alice", "wake")
+        assert ended and "new mail for t.alice" in out.getvalue(), "the letter behind them doesn't wake (%s)" % out.getvalue()
     finally:
         srv.shutdown()
         shutil.rmtree(im.DIR, ignore_errors=True)
@@ -1916,6 +1978,7 @@ if __name__ == "__main__":
     pi()
     codex_queue()
     queue_batches()
+    remove_computer()
     wake_currents()
     lost_peers()
     old_name()
