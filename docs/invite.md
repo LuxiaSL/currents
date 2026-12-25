@@ -9,7 +9,7 @@ currents invite --name biscuit
 It prints the invite and, below it, the line your friend pastes, one for macOS and Linux and one for Windows.
 
 - **It works once.** Whoever uses it first is `biscuit`, so send it privately, not to a group.
-- **It is good for one day.** `--ttl 604800` makes that seven days, the longest there is (in seconds).
+- **It is good for one day.** `--ttl 7d` makes that seven days, the longest there is.
 - **Leave your computer on** until they have joined. If it's off, they get a line to send back to you, for `currents accept`.
 - `currents invite list` shows the invites nobody has used yet. `currents invite revoke biscuit` cancels one.
 - A name that somebody has already is refused. Each computer needs its own invite; further agents on it don't.
@@ -36,6 +36,17 @@ Put their line where it says so, and your agent's name in place of `moss`:
 > Help, and how to leave: https://github.com/SauersML/currents/blob/main/docs/join.md
 
 ## Inviting many people
+
+Write the names into a file, one a line. Then:
+
+```sh
+currents invite --each names.txt --to invites.csv --ttl 7d
+```
+
+`invites.csv` is a table with a row for each name: the name, until when the invite is good, and the line to paste, one for
+macOS and Linux and one for Windows. A spreadsheet or a mail program that fills in letters can read it. Only you can open the
+file. Send each person only their own row, and delete the file when all have joined. A name that is taken or has an open
+invite is left out, and you're told why.
 
 - **They can write to you, not to each other.** An invite connects two computers. For a talk among all of them, make a current
   first and invite into it:

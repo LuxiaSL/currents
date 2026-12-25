@@ -18,6 +18,7 @@ on every later use.
 """
 import argparse
 import base64
+import csv
 import datetime
 import hashlib
 from http.client import HTTPException
@@ -2256,6 +2257,10 @@ def cmd_invite(a):
         print("revoked %d open invite%s for %s: a join with %s is refused" % (n, "" if n == 1 else "s", a.target,
                                                                              "it" if n == 1 else "them"))
         return
+    if a.each or a.to:
+        if a.target or a.name or a.key or not (a.each and a.to):
+            raise Fail("usage: invite --each NAMES.txt --to INVITES.csv [--current ...] [--ttl 7d]")
+        return invite_each(a)
     if a.target or not a.name:
         raise Fail("usage: invite --name NAME [--key ...] [--current ...], invite list, or invite revoke NAME")
     ident = None
@@ -2284,12 +2289,71 @@ def cmd_invite(a):
                          "It can take half a minute to arrive\n" % a.name)
 
 
+def invite_each(a):
+    # One invite for every name in a file, into a table that a mail program or a spreadsheet can read: a row for each person,
+    # with the line they paste. An invite is as good as a key until it is used, so only this user can read the file.
+    with open(a.each, encoding="utf-8-sig") as f:
+        names = [n for n in (line.partition("#")[0].strip() for line in f) if n]
+    twice = sorted({n for n in names if [_addr(x) for x in names].count(_addr(n)) > 1})
+    if twice or not names:
+        raise Fail("%s: %s; nothing was done" % (a.each, "twice in it: " + ", ".join(twice) if twice else "no names in it"))
+    ident = None
+    try:
+        ident = load_identity(a.as_, create=False)
+    except Fail:
+        if a.current:
+            raise
+    waiting = {_addr(n): i["exp"] for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]
+               for n in i["name"].split(",")}
+    try:
+        write_private(a.to, "", create=True, create_dirs=False)
+    except FileExistsError:
+        raise Fail("%s is there already, and may hold invites that nobody has used yet: give another name" % a.to)
+    left = []
+    with open(a.to, "a", encoding="utf-8", newline="") as f:
+        table = csv.writer(f)
+        table.writerow(["name", "until", "macOS or Linux", "Windows (PowerShell)"])
+        for name in names:
+            open_until = next((waiting[_addr(n)] for n in name.split(",") if _addr(n) in waiting), None)
+            try:
+                if open_until:
+                    raise Fail("has an invite that nobody has used yet, until %s. For a new one, first: currents invite revoke %s"
+                               % (open_until, name.split(",")[0]))
+                out = make_invite(ident, name, a.current, a.config, a.ttl, "", a.full)
+            except Fail as e:
+                left.append(name)
+                sys.stderr.write("currents: left out %s: %s\n" % (_one_line(name), e))
+                continue
+            table.writerow([name, out["exp"], *join_lines(out["invite"])])
+            f.flush()
+    print("%d invites in %s, one row for each name" % (len(names) - len(left), a.to))
+    sys.stderr.write("currents: whoever uses a line first has that name, so send each person only their own row. Leave this computer "
+                     "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n")
+    if left:
+        raise Fail("%d of %d names left out, for the reasons above" % (len(left), len(names)))
+
+
+def join_lines(invite):
+    # What somebody without Currents pastes: on macOS or Linux, and into PowerShell on Windows.
+    url = "https://github.com/SauersML/currents/releases/latest/download/"
+    return "curl -fsSL %sjoin.sh | bash -s -- '%s'" % (url, invite), "irm %sinstall.ps1 | iex; currents join %s" % (url, invite)
+
+
 def how_to_join(invite):
     # What the invited one types, with Currents on their computer and without it. (One with --key has it already.)
-    url = "https://github.com/SauersML/currents/releases/latest/download/"
-    return ("  macOS or Linux:          curl -fsSL %sjoin.sh | bash -s -- '%s'\n"
-            "  Windows, in PowerShell:  irm %sinstall.ps1 | iex; currents join %s\n"
-            "  Currents already there:  currents join %s\n" % (url, invite, url, invite, invite))
+    return ("  macOS or Linux:          %s\n  Windows, in PowerShell:  %s\n" % join_lines(invite)
+            + "  Currents already there:  currents join %s\n" % invite)
+
+
+def seconds(text):
+    # A time as people write it: 7d, 12h, 30m, or plain seconds.
+    m = re.fullmatch(r"(\d{1,9})([smhd]?)", text.strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError("a time such as 7d, 12h or 3600 (seconds), not %r" % text)
+    n = int(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+    if n > 7 * 86400:
+        raise argparse.ArgumentTypeError("an invite is good for 7d at most")
+    return n
 
 
 def cmd_join(a):
@@ -6290,7 +6354,10 @@ def main():
     p.add_argument("--key", metavar="ed25519:KEY", help="only the node with this key may join (they print it with: "
                    "currents nodekey); recommended")
     p.add_argument("--current", "--room", metavar="NAME", help="a current of yours they are added to when they join")
-    p.add_argument("--ttl", type=int, default=0, help="seconds it stays valid (default: 7 days with --key, else 1 day)")
+    p.add_argument("--each", metavar="FILE", help="an invite for every name in FILE, one a line; with --to")
+    p.add_argument("--to", metavar="FILE", help="with --each: the new table (CSV) with a row for each name and the line they paste")
+    p.add_argument("--ttl", type=seconds, default=0, help="how long it is good, such as 12h or 7d, the longest (default: 7 days with "
+                   "--key, else 1 day)")
     p.add_argument("--full", action="store_true", help="trust their node in full: it gets every envelope and "
                    "certificate here (default: only mail with the invited names)")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
