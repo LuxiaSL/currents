@@ -21,6 +21,12 @@ answer is (opening a long thread or a file shows as a bigger one). It does serve
 rewrites pages could change the script and take the key. Prefer one that ends on your own device, such as SSH `-L` or
 WireGuard/Tailscale (without Funnel). The page needs https or `127.0.0.1` (browsers allow its encryption only there).
 
+Files open in the page: pictures, markdown, text and logs with line numbers, CSV as a table. An HTML file shows in a
+frame that runs none of its scripts and cannot reach the page, its key or the node. Anything else downloads. The
+button at the top of a thread lists all of its files. A link made with `--post` can also attach files to a message,
+up to 16 MB each, by the paperclip, by dropping them on the thread or by pasting. Send larger ones with
+`currents send --file`.
+
 Names for people: point `"ui_names"` in the config at a JSON file you edit (read again on every refresh):
 
 ```json
