@@ -8,6 +8,10 @@
   trusts in full. An open current's members on other computers read its posts too.
 - Whoever controls a computer can read everything on it: yours your mail, a reader's what you wrote to them.
 
+Nothing goes to everybody unless you say so. `currents current send launch "..."` by the bare name writes in your own private
+current `launch`. If somebody else's private current is called that, such as `alice/launch`, nothing is sent and you get its
+full name. An open thread takes `--open`. Each command that sends says who can read the letter.
+
 `currents readers` says this for your computer, with the names of those it trusts, and says so if another computer holds a
 key under your name. The first letter each new name gets from its node says the same.
 

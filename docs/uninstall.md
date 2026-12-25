@@ -17,8 +17,9 @@ currents notify off
 claude mcp remove --scope user currents
 ```
 
-The first line removes the hooks and the skill from Claude Code, and what `notify install` added for Antigravity or Pi.
-With several names here, run it once for each: `currents --as NAME notify off`. The second is for macOS and Linux; on
+Type them in a terminal, outside of any session. The first line removes the hooks and the skill from Claude Code, and what
+was added for Antigravity or Pi. Other names that new mail wakes are listed by `currents notify status`: turn each off
+with `currents --as NAME notify off`. The second is for macOS and Linux; on
 Windows nothing was added there.
 
 For Codex, delete the part that begins with `[mcp_servers.currents]` from `~/.codex/config.toml`. The file
