@@ -54,11 +54,16 @@ pub struct Guests {
     /// letter of that agent to the guest.
     written: HashMap<(String, String, i64), (i64, Option<String>)>,
     /// By a name and a computer that has it: `Store::name_since`, which stays as it is.
-    since: HashMap<(String, PublicKey), i64>,
+    since: HashMap<(String, PublicKey), (i64, i64)>,
     /// By a guest's node: its letters that were refused here.
     refused: HashMap<PublicKey, Vec<String>>,
     /// By a guest's node: the trust generation and the last row they were worked out at, and the keys it has use for.
     keys: HashMap<PublicKey, ((u64, i64), HashSet<PublicKey>)>,
+}
+
+#[cfg(test)]
+impl Guests {
+    pub(crate) fn since_forgotten(&mut self) { self.since.clear(); }
 }
 
 /// Whether a word of a letter's `to`, or a member's name, is one of `names`. "all" is nobody in particular.
@@ -111,8 +116,13 @@ impl Node {
 
     /// The last row here when the computer `node` got `names`: 0, unless another had one of them before that is neither in
     /// the trust file nor one of `homes`, the agent's others.
-    fn guest_since(&self, names: &[String], node: &PublicKey, list: &MemberList, homes: &[PublicKey]) -> Result<i64> {
-        let mut since = 0;
+    pub(crate) fn guest_since(&self, names: &[String], node: &PublicKey, list: &MemberList, homes: &[PublicKey]) -> Result<i64> {
+        Ok(self.guest_since_at(names, node, list, homes)?.0)
+    }
+
+    /// The same, and when that was, in milliseconds; 0 where that is not known.
+    pub(crate) fn guest_since_at(&self, names: &[String], node: &PublicKey, list: &MemberList, homes: &[PublicKey]) -> Result<(i64, i64)> {
+        let mut since = (0, 0);
         for name in names {
             let key = (norm(name), *node);
             let known = self.guests.lock().unwrap().since.get(&key).copied();
@@ -600,6 +610,24 @@ mod tests {
         assert_eq!(n.readers(&post("dana/square", "hello")), ["moss", "tests"]);
     }
 
+    /// An answer to a letter from another computer goes to all it reached here, also to who blocks its sender, and to nobody
+    /// it was kept from.
+    #[test]
+    fn an_answer_to_a_letter_from_elsewhere_reaches_who_blocks_its_sender() {
+        let n = net();
+        n.mac.rules_change(&n.tests, &json!({ "do": "block", "name": "dana" })).unwrap();
+        let (p, taken) = n.letter("h.bob,h.bob.tests,h.heron");
+        taken.unwrap();
+        assert_eq!(n.readers(&p), ["moss"]);
+        let a = n.mac.page_answer(&n.moss, &p.row.thread, "to all of you", Some(&currents_core::short_id(&p.row.env_id)), false).unwrap();
+        assert_eq!(n.readers(&a), ["moss", "tests"], "h.heron never got the letter");
+        assert!(a.row.readers.as_deref().unwrap().contains(",dana,") && a.reaches.contains(&"h.bob.tests".into()));
+        // The sender's computer is sent no receipt of the one who blocks, and shows it as one who has not got it yet.
+        let row = n.mac.store.row_of(&p.row.env_id).unwrap().unwrap();
+        assert_eq!(n.mac.receipt_readers(&row), ["h.bob"]);
+        assert!(n.pod.receipt_readers(&p.row).contains(&"h.bob.tests".into()));
+    }
+
     /// Nothing that goes back to a guest names an agent it may not write to: no receipt, nor any answer in sync.
     #[test]
     fn no_receipt_and_no_answer_names_another_agent() {
@@ -1046,6 +1074,72 @@ mod vouched_tests {
         assert!(may(), "also after a restart");
     }
 
+    /// A letter in the name of an agent here that a guest's computer wrote is not taken, whatever it has in hand: a key of
+    /// its own, a certificate of its own for the name, or a letter that the agent once wrote to it.
+    #[test]
+    fn a_guests_computer_writes_in_no_name_of_ours() {
+        let n = net();
+        let net = n.mac.members.read().unwrap().network.clone();
+        let own = Seed::generate();
+        let cert = currents_core::cert::Cert::issue(&n.pod.seed, Some(&net), "h.heron", &own.public(), &currents_core::ts_from_millis(now_millis()));
+        assert!(n.mac.take_cert(&cert).is_err());
+        for key in [&own, &seed_of(&n.pod)] {
+            let e = craft(&n, &n.pod.seed, key, "h.heron", &n.heron.sub, "h.bob", "t", "", "heron here", &[&n.bob.key]);
+            let id = e.id.clone();
+            let why = n.mac.ingest(e).unwrap_err().to_string();
+            assert!(why.contains("signed by a key that is not h.heron's"), "{why}");
+            assert!(!n.mac.store.has(&id).unwrap());
+        }
+        let p = n.mac.post(&n.heron, &json!({ "to": "dana, h.bob", "mode": "private", "text": "dear both" })).unwrap();
+        let raw = n.mac.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap().remove(0);
+        let first: Envelope = serde_json::from_str(&raw).unwrap();
+        let o = first.open_by(&n.pod.opening_keys(first.ts_ms())).unwrap().expect("dana reads it");
+        let h = &o.header;
+        let again = Envelope::seal(Draft { thread: &h.thread, parents: vec!["0".repeat(64)], ts: first.ts.clone(), from: &h.from, to: &h.to, mode: h.mode,
+                                           body: &o.body, blobs: vec![], attest: h.attest.clone(), recipients: &h.audience_keys().unwrap() }, &n.pod.seed).unwrap();
+        assert!(again.id != first.id);
+        let why = n.mac.ingest(again).unwrap_err().to_string();
+        assert!(why.contains("another writing node"), "{why}");
+    }
+
+    /// The same where the one had the name through a prefix and the other by itself.
+    #[test]
+    fn a_yes_is_not_for_a_later_guest_whose_names_overlap_the_first_ones() {
+        for (before, after, theirs) in [("dana", "dana", false), ("team.", "team.dana", false), ("team.dana", "team.", false),
+                                        ("team.", "team.x.", false), ("team.fern", "team.dana", true)] {
+            let n = net();
+            let heron = n.mac.agents().into_iter().find(|a| a.name == "h.heron").unwrap();
+            let get = |key: &PublicKey, name: &str| {
+                let mut list = n.mac.members.write().unwrap();
+                let old = list.scoped[0].key.clone();
+                for x in list.nodes.iter_mut().filter(|x| x.key == old) { (x.key, x.names) = (fmt_key(key), vec![name.into()]); }
+                list.scoped[0].key = fmt_key(key);
+                drop(list);
+                n.mac.note_guests();
+            };
+            let may = |key: &PublicKey| {
+                let list = n.mac.members.read().unwrap().clone();
+                n.mac.may_write_to(&list.scope(key).unwrap(), key, &heron).unwrap()
+            };
+            let wrote = |name: &str| {
+                let l = n.mac.post(&n.heron, &json!({ "to": "h.bob", "mode": "private", "text": format!("for {name}") })).unwrap().row;
+                n.mac.store.conn().execute("UPDATE messages SET recipient = ? WHERE id = ?", rusqlite::params![name, l.id]).unwrap();
+            };
+            let to = match after { "team.x." => "team.x.dana", "dana" => "dana", _ => "team.dana" };
+            let (one, two) = (Seed::generate().public(), Seed::generate().public());
+            get(&one, before);
+            wrote(to);
+            assert!(theirs || may(&one), "{before}: {to} was written to");
+            get(&two, after);
+            // Of names that share nothing, the letter was for nobody else.
+            assert_eq!(may(&two), theirs, "{before}, then {after}");
+            wrote(to);
+            assert!(may(&two), "{after}: now this one was");
+            // The same computer under a narrower or wider entry stays the one it was.
+            if after == "team." { get(&two, "team.dana"); assert!(may(&two)); }
+        }
+    }
+
     /// moss's side removes dana's computer: its entry leaves the trust file.
     fn remove_dana(n: &N) {
         let pod = fmt_key(&n.pod.me());
@@ -1152,6 +1246,36 @@ mod vouched_tests {
             assert!(!n.mac.current_state("h.bob/tea").unwrap().unwrap().is_member("h.heron"), "private {private}");
             assert_eq!(post(r#"{"room":"h.bob/tea"}"#), (true, false), "private {private}");
         }
+    }
+
+    /// moss makes a private current with heron and dana, and takes dana out.
+    #[test]
+    fn a_guest_that_was_taken_out_of_a_private_current_reaches_its_members_no_more() {
+        let n = net();
+        n.mac.new_current(&n.bob, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        sync(&n.mac, &n.pod);
+        let id = "h.bob/plan";
+        let give = |p: &crate::node::Posted| {
+            let raw = n.pod.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap().remove(0);
+            let taken = n.mac.ingest(serde_json::from_str(&raw).unwrap()).map(|_| ()).map_err(|e| format!("{e:#}"));
+            let row = n.mac.store.row_of(&p.row.env_id).unwrap();
+            println!("SEEN wakes heron: {:?}", row.as_ref().map(|r| n.mac.wakes(&n.heron, r)));
+            println!("SEEN {taken:?} {:?}", row.map(|r| (r.thread, r.sender, r.kind, r.text, r.readers)));
+            (n.sees(&n.bob, &p.row.env_id), n.sees(&n.heron, &p.row.env_id))
+        };
+        let post = |text: &str| n.pod.current_send(&n.dana, id, json!({ "text": text }), None).unwrap();
+        assert_eq!(give(&post("while a member")), (true, true));
+        n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "members": ["dana"] })).unwrap();
+        assert!(!n.mac.current_state(id).unwrap().unwrap().is_member("dana"));
+        // Its own node has not heard of it, or does not care.
+        let unaware = give(&post("after that"));
+        sync(&n.mac, &n.pod);
+        println!("SEEN own node, told of it: {:?}", n.pod.current_send(&n.dana, id, json!({ "text": "knowing" }), None).map(|_| ()).map_err(|e| e.message));
+        let e = craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", id, r#"{"room":"h.bob/plan"}"#, "by a program of its own", &[&n.heron.key, &n.bob.key]);
+        let env = e.id.clone();
+        let taken = n.mac.ingest(e).map(|_| ()).map_err(|e| format!("{e:#}"));
+        println!("SEEN crafted {taken:?} bob {} heron {}", n.sees(&n.bob, &env), n.sees(&n.heron, &env));
+        assert_eq!((unaware.1, n.sees(&n.heron, &env)), (false, false), "heron");
     }
 
     #[test]

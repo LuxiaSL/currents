@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 from two_nodes import Network, check, report, suite_args, wait_for
 
@@ -85,9 +86,12 @@ class Quiet:
         return os.path.join(self.work, name)
 
 
+HUMS = ["hum%d" % i for i in range(1, 5)]  # a sender may write 120 letters an hour
+
+
 def main():
     a, work = suite_args("currents")
-    q = Quiet(a, work, {"m": ["moss", "bun"], "o": ["fern"], "g": ["pickle", "gloom"]}, own="o")
+    q = Quiet(a, work, {"m": ["moss", "bun"], "o": ["fern"], "g": ["pickle", "gloom", *HUMS]}, own="o")
     net, host, trust, cl, mail, send = q.net, q.host, q.trust, q.cl, q.mail, q.send
     arrives, woken, storage, files, data = q.arrives, q.woken, q.storage, q.files, q.data
 
@@ -142,6 +146,24 @@ def main():
         cl("moss", "notify", "from", "all")
         rc, out = cl("bun", "notify", "limits")
         check("each agent has rules of its own", rc == 0 and "Everybody may wake you." in out, out)
+
+        # However many letters don't wake, a hook finds the one behind them, and in the seconds it has.
+        cl("moss", "mute", "--computer", "pickle")
+        code = ("import subprocess, sys\nfor i in range(100): subprocess.run([sys.executable, *sys.argv[1:], 'hum %d' % i],"
+                " check=True, stdout=subprocess.DEVNULL)")
+        senders = [subprocess.Popen([sys.executable, "-c", code, a.currents, "--as", n, "send", "--to", "moss"],
+                                    env=net.env("g"), cwd=work) for n in HUMS]
+        check("400 letters go out", [p.wait(timeout=600) for p in senders] == [0] * len(HUMS))
+        check("they arrive", all(arrives("moss", n, "hum 99", timeout=120) and len(mail("moss", n)) == 100 for n in HUMS))
+        send("fern", "moss", "is it you who hums?")
+        check("and one that wakes, behind them", arrives("moss", "fern", "is it you who hums?"))
+        began = time.time()
+        text = woken()
+        took = time.time() - began
+        print("a hook with 400 letters that don't wake in front: %.2f s" % took, flush=True)
+        check("the hook brings it, and none of the others", "> is it you who hums?" in text and "> hum" not in text, text[-300:])
+        check("within the seconds a hook has", took < 5, took)
+        cl("moss", "unmute", "--computer", "pickle")
 
         # Block.
         rc, out = cl("moss", "block", "pickle")

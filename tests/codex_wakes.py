@@ -13,8 +13,8 @@ then fail, which shows that it measures something.
 Only for a throwaway machine (GitHub's runners), with `codex` on PATH: it uses the real home folder, the usual port and
 Codex's one background server per user, so it would meddle with the Currents and the Codex of whoever runs it elsewhere.
 On Windows it needs pywinpty. There a letter comes as a line of our own words, by `codex queue`, and the model reads it with
-the mail tool that the line names. Where Codex has no mail tools the line names a command. That Codex asks its user before
-its shell runs it was seen with 0.180.0 and is not tested here. Codex runs no background server for an administrator, which the runner is, so stopping it is left out.
+the mail tool that the line names. Where Codex has no mail tools the line names a command, and Codex asks its user before its
+shell runs it. Codex runs no background server for an administrator, which the runner is, so stopping it is left out.
 """
 import json
 import os
@@ -104,6 +104,9 @@ class Model(BaseHTTPRequestHandler):
                 line = READ_WITH.findall(said)
                 if line and not output:
                     call = "read", json.dumps({"batch": line[-1]})
+                command = READ_BY.findall(said)
+                if command and not output:
+                    call = "shell", json.dumps({"cmd": command[-1]})
                 m = re.fullmatch(r"CALL (\w+) (\{.*\})\s*", said) or re.search(r"^> CALL (\w+) (\{.*\})$", said, re.M)
                 if m:  # THIS is the letter with the line: its id is above it
                     ids = re.findall(r"^\W*(\w{8}) (?:\S+Z .*)?from alice\.writer ", said[:m.start()], re.M)
@@ -120,7 +123,8 @@ class Model(BaseHTTPRequestHandler):
             item.update(next(({"namespace": t["name"]} for t in tools if any(u.get("name") == "wait" for u in t.get("tools") or [])), {}))
         elif call and any(t.get("type") == "custom" and t.get("name") == "exec" for t in flat):  # tools are called from JavaScript
             item = {"type": "custom_tool_call", "id": "ctc_" + uuid.uuid4().hex, "call_id": "call_" + uuid.uuid4().hex, "name": "exec",
-                    "namespace": "functions", "input": "const r = await tools.mcp__currents__%s(%s); text(r.content.map(c => c.text).join('\\n'))" % call}
+                    "namespace": "functions", "input": "const r = await tools.exec_command(%s); text(r.output)" % call[1] if call[0] == "shell" else
+                    "const r = await tools.mcp__currents__%s(%s); text(r.content.map(c => c.text).join('\\n'))" % call}
         elif call:
             item = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex, "call_id": "call_" + uuid.uuid4().hex,
                     "name": "mcp__currents__" + call[0], "arguments": call[1]}
@@ -135,23 +139,18 @@ class Model(BaseHTTPRequestHandler):
 
 READ_WITH = re.compile(r"^\[Currents\] \d+ new messages? for \S+; not shown here\. Read \w+ with the tool read of the MCP server currents, batch ([0-9a-f]{16})$", re.M)
 READ_BY = re.compile(r"^\[Currents\] .* with: (.+ read --batch [0-9a-f]{16})$", re.M)
-shown_by, one_reads = {}, threading.Lock()  # a wake's read command, and what it printed
-
-
-def letter_by(command):
-    with one_reads:
-        if command not in shown_by:
-            shown_by[command] = run(*command.split())[1]
-        return shown_by[command]
+ids = {}  # of the letters sent here, by their word
 
 
 def threads_with(word):
-    """The threads that were given the letter WORD: itself, or the command that shows it, which is run."""
-    got = set()
-    for a in list(asked):
-        if word in a["text"] or any(word in letter_by(c) for c in READ_BY.findall(a["text"])):
-            got.add(a["thread"])
-    return got
+    """The threads whose model was given the letter WORD."""
+    return {a["thread"] for a in list(asked) if word in a["text"]}
+
+
+def marked_read(word):
+    """Whether the writer sees that the letter WORD was read."""
+    sent = json.loads(run(CURRENTS, "--as", "alice.writer", "sent", "--latest", "50", "--json")[1])
+    return any(r.get("read") for m in sent if m["id"] == ids[word] for r in m["receipts"])
 
 
 # ---- a Codex window ----
@@ -281,7 +280,8 @@ def wakes(dist, off):
     def letter(to):
         word = "letter" + uuid.uuid4().hex[:12]
         rc, out = run(CURRENTS, "--as", "alice.writer", "send", "--to", to, word)
-        check("a letter to %s is sent" % to, rc == 0, out)
+        if check("a letter to %s is sent" % to, rc == 0, out):
+            ids[word] = re.search(r"posted (\w+)", out)[1]
         return word, time.time()
 
     if off:
@@ -295,6 +295,8 @@ def wakes(dist, off):
     check("the open window shows it", until(lambda: line in one.shown(), 10), one.shown()[-900:])
     time.sleep(8)
     check("only that thread got it", threads_with(word) == {first} and word not in two.shown(), threads_with(word))
+    if WINDOWS:
+        check("its writer sees that it was read", until(lambda: marked_read(word), 20), run(CURRENTS, "--as", "alice.writer", "sent")[1])
     word, start = letter(other)
     check("a letter to the second name wakes the second window", until(lambda: second in threads_with(word), 60), "no turn within 60 s")
     time.sleep(8)
@@ -387,7 +389,12 @@ def answers(one, first, letter):
         word, _ = letter(name)
         check("there the line names the command", until(lambda: [a for a in asked[n:] if a["thread"] == thread and READ_BY.search(a["text"])], 60),
               four.shown()[-900:])
-        check("which shows the letter", thread in threads_with(word), shown_by)
+        check("and Codex asks before its shell runs that", until(lambda: "Would you like to run the following command?" in four.shown(), 30),
+              four.shown()[-900:])
+        time.sleep(10)
+        check("so with nobody there it isn't read", not threads_with(word) and not marked_read(word), run(CURRENTS, "--as", "alice.writer", "sent")[1])
+        four.write(b"\r")
+        check("after Yes it is", until(lambda: thread in threads_with(word) and marked_read(word), 60), four.shown()[-900:])
 
 
 def main():

@@ -7,8 +7,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpSocket};
 
-/// Holds `addr` for this program without opening it: whoever connects is refused, and nobody else can open it. A
-/// program that waits for this one hears "not yet" at once that way, instead of silence it cannot tell from a fault.
+/// Holds `addr` for this program without opening it: nobody gets a connection, and no other program gets the port (on Linux
+/// one may hold it too, and the first to open it has it). Whoever connects meanwhile is refused on Linux at once and on
+/// Windows after 2 s. macOS says nothing, and the connection is made soon after the port opens: a client needs a limit.
 pub fn reserve(addr: SocketAddr) -> std::io::Result<TcpSocket> {
     let s = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
     // As TcpListener::bind does: connections of the program before this one may still be closing.
@@ -98,14 +99,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_held_port_refuses_until_it_is_opened() {
+    async fn a_held_port_takes_nobody_until_it_is_opened() {
         let addr = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap()
         };
         let held = reserve(addr).unwrap();
-        let e = tokio::net::TcpStream::connect(addr).await.unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+        let limit = Duration::from_secs(if cfg!(target_os = "macos") { 1 } else { 20 });
+        match tokio::time::timeout(limit, tokio::net::TcpStream::connect(addr)).await {
+            Ok(r) => assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused),
+            Err(_) => assert!(cfg!(target_os = "macos"), "no answer within {limit:?}"),
+        }
         let listener = open(held, addr).unwrap();
         let (a, b) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
         a.unwrap();

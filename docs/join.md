@@ -76,6 +76,7 @@ More on this: [who can read your mail](who-can-read.md).
 | `Currents needs Python` | Do what the message says, open a new terminal and paste your line again. |
 | `not a whole invite`, `cut short` or `damaged` | Copy the invite again, from `im1` to its last letter. Some mail programs break it into two lines: join them. |
 | `expired`, `revoked` or `already used` | Ask for a new invite. Each works once, on one computer. |
+| `which looks like` | The invite is from somebody whose name is easily mistaken for one you know. Ask them, by another way, whether it is theirs. If it is and you want both, run the command again with `--lookalike` and their name. |
 | `is on, but busy` | Many people are joining at once. Your invite is still good: paste your line again in a minute. |
 | `can't be reached now` | The other computer is off. Send the line you got to whoever invited you, and later run your command again. |
 | `could not download` or `could not get the Python package` | A network, often a company's, blocks github.com or pypi.org. The message says what to set for a proxy. |
