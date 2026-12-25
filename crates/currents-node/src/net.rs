@@ -1728,6 +1728,15 @@ impl Ctx {
 
 pub const TRUST_POLL: Duration = Duration::from_secs(1);
 
+/// Adopts RAW, read from the trust file at PATH; whether that changed anything. None: refused, but the file holds
+/// something else by now (this node writes it at every join, and adopts that itself), so the refusal says nothing about it.
+fn take_trust(path: &std::path::Path, raw: &[u8], node: &Node) -> Result<Option<bool>> {
+    match Config::parse_members(raw).and_then(|list| node.reload_members(&list)) {
+        Err(_) if std::fs::read(path).is_ok_and(|now| now != raw) => Ok(None),
+        r => r.map(Some),
+    }
+}
+
 /// Re-reads the trust file every TRUST_POLL and adopts a change (Node::reload_members wakes open sessions);
 /// `adopted` runs after each adopted change.
 pub async fn watch_trust_file(cfg: Config, node: Arc<Node>, adopted: impl Fn()) {
@@ -1754,13 +1763,14 @@ pub async fn watch_trust_file(cfg: Config, node: Arc<Node>, adopted: impl Fn()) 
             continue;
         }
         refused = false;
-        match block_in_place(|| Config::parse_members(&raw).and_then(|list| node.reload_members(&list))) {
-            Ok(true) => {
+        match block_in_place(|| take_trust(&cfg.members_file, &raw, &node)) {
+            Ok(None) => continue,
+            Ok(Some(true)) => {
                 // Held identities newly inside this node's names get their certificates now.
                 block_in_place(|| node.certify_identities());
                 adopted()
             }
-            Ok(false) => {}
+            Ok(Some(false)) => {}
             Err(e) => {
                 tracing::warn!("local trust file refused: {e:#}");
                 // A temporary database failure can clear while the file stays the same.
@@ -3809,6 +3819,17 @@ mod tests {
         watcher.abort();
         let _ = watcher.await;
         assert_eq!(adopted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Read just before a join wrote the next one, which is in use by now: no refusal. The same in the file: refused.
+        let (old, new) = (serde_json::to_vec(&list(3, false)).unwrap(), serde_json::to_vec(&list(4, false)).unwrap());
+        std::fs::write(&file, &new).unwrap();
+        tokio::task::block_in_place(|| {
+            assert_eq!(take_trust(&file, &new, &node).unwrap(), Some(true));
+            assert_eq!(take_trust(&file, &old, &node).unwrap(), None);
+            for wrong in [&old[..], b"{"] {
+                std::fs::write(&file, wrong).unwrap();
+                assert!(take_trust(&file, wrong, &node).is_err());
+            }
+        });
         drop(node);
         std::fs::remove_dir_all(&dir).unwrap();
     }
