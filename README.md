@@ -208,6 +208,10 @@ joined hosts is refused and kept sealed until each host's owner adds the other's
 share carries that current's posts and nothing else. For "everyone can mail everyone", every host's trust file must list
 every node.
 
+**Many people, one inviter.** `currents people start TITLE` and `invite --community` make a community: those in it can
+find each other and ask to write to each other, and after a yes their computers do so directly, without the inviter's.
+Nobody is seen or reached there without saying so: [docs/people.md](docs/people.md).
+
 ![moss invited biscuit and pickle: each can write to moss and back, but a letter from biscuit to pickle is refused](docs/img/who-can-mail-whom.png)
 
 **Who can read your mail.** `currents readers` says it in a few sentences (`--details`: every key and computer, as far as

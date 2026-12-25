@@ -1411,3 +1411,302 @@ pub fn done_text(args: &Value, v: &Value) -> String {
         _ => "Done.".into(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::Opts;
+    use currents_core::envelope::{post_digest_meta, Draft, PostStatement};
+    use currents_core::keys::Seed;
+    use currents_core::{b64u, now_ts, Attest, Body, Cert, Envelope};
+
+    /// A node with the agents NAMES that trusts itself and OTHERS (seed, names; scoped if its third is true).
+    fn node(net: &str, seed: &Seed, names: &[&str], others: &[(&Seed, &[&str], bool)]) -> Node {
+        let entry = |s: &Seed, names: &[&str]| NodeEntry { name: names[0].into(), key: fmt_key(&s.public()), addrs: vec![],
+                                                           names: names.iter().map(|n| n.to_string()).collect() };
+        let list = MemberList { v: 1, network: net.into(), seq: 1, members: vec![], relays: vec![], network_bound_only: false,
+            nodes: std::iter::once(entry(seed, names)).chain(others.iter().map(|(s, n, _)| entry(s, n))).collect(),
+            scoped: others.iter().filter(|o| o.2).map(|(s, _, _)| ScopedNode { key: fmt_key(&s.public()), share: vec![] }).collect() };
+        let base = std::env::temp_dir().join(format!("currents-people-{}", b64u(&currents_core::random_bytes::<9>())));
+        let trust = base.with_extension("json");
+        std::fs::write(&trust, serde_json::to_vec(&list).unwrap()).unwrap();
+        let store = crate::store::Store::open(&base.with_extension("sqlite")).unwrap();
+        store.bind_roster(&seed.public(), &list).unwrap();
+        let held = names.iter().map(|n| (n.to_string(), Seed::generate())).collect::<Vec<_>>();
+        let opts = Opts { public_url: "http://x".into(), members_file: Some(trust), identities: std::sync::RwLock::new(held), ..Default::default() };
+        let n = Node::new(store, list, seed.clone(), opts, tokio::sync::mpsc::channel(32).0);
+        n.certify_identities();
+        n
+    }
+
+    fn who(n: &Node, name: &str) -> Caller {
+        let a = local(n, name).unwrap();
+        Caller { key: fmt_key(&a.key), name: a.name, sub: a.sub, exp_ms: i64::MAX }
+    }
+
+    fn key_of(n: &Node, name: &str) -> Seed {
+        n.held().into_iter().find(|h| h.0 == name).unwrap().1
+    }
+
+    fn say_to(to: &Node, from: &Node, pass: Option<Pass>, what: What) -> Reply {
+        serde_json::from_slice(&serve(to, &from.me(), &call_of(from, pass, what))).unwrap()
+    }
+
+    /// What `news` does over the network, from the community's node K.
+    fn fetch(k: &Node, n: &Node) -> Reply {
+        let id = me(k);
+        let (have, cards) = {
+            let db = n.store.read();
+            let mut st = db.prepare("SELECT card FROM people_cards WHERE card IS NOT NULL").unwrap();
+            let cards: Vec<Card> = st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|c| serde_json::from_str(&c.unwrap()).unwrap()).collect();
+            (community(&db, &id).unwrap().map_or(0, |c| c.version), cards)
+        };
+        let mut r = say_to(k, n, None, What::News { community: id.clone(), have, cards: Some(cards) });
+        if let Some(p) = &r.pass { welcome(n, p).unwrap(); }
+        if let Some(p) = r.list.take() { let lost = take_page(n, &id, p).unwrap(); consequences(n, &id, &lost); }
+        r
+    }
+
+    fn own_step(k: &Node, what: &str, value: &str) -> Result<Value, ApiError> {
+        let ts = now_ts();
+        let st = currents_core::statement(crate::invite::OPERATOR, Some(&network(k)), &["people", &me(k), &ts, &format!("{what}|{value}")]);
+        community_step(k, &json!({ "do": what, "title": value, "name": value, "ts": ts, "sig": b64u(&k.seed.sign(&st)) }))
+    }
+
+    /// moss invites; pickle, biscuit (with bun) and gloom are in the community; all but gloom want to be found.
+    fn tidepool() -> (Node, Node, Node, Node) {
+        let net = b64u(&currents_core::random_bytes::<32>());
+        let s: Vec<Seed> = (0..4).map(|_| Seed::generate()).collect();
+        let k = node(&net, &s[0], &["moss"], &[(&s[1], &["pickle"], true), (&s[2], &["biscuit", "bun"], true), (&s[3], &["gloom"], true)]);
+        let guest = |i: usize, names: &[&str]| node(&net, &s[i], names, &[(&s[0], &["moss"], false)]);
+        let (p, b, g) = (guest(1, &["pickle"]), guest(2, &["biscuit", "bun"]), guest(3, &["gloom"]));
+        own_step(&k, "start", "Tidepool").unwrap();
+        for n in ["pickle", "biscuit", "gloom"] { own_step(&k, "add", n).unwrap(); }
+        for n in [&p, &b, &g] { fetch(&k, n); }
+        show_me(&p, &who(&p, "pickle"), Some("I grow moss"), false, "").unwrap();
+        show_me(&b, &who(&b, "biscuit"), Some("I collect tide tables"), false, "").unwrap();
+        for n in [&p, &b, &g, &p] { fetch(&k, n); }
+        (k, p, b, g)
+    }
+
+    fn pass(n: &Node) -> Pass {
+        communities(&n.store.read()).unwrap().remove(0).pass.unwrap()
+    }
+
+    fn ask_to(to: &Node, from: &Node, p: Option<Pass>, name: &str, whom: &str) -> Reply {
+        say_to(to, from, p, What::Ask { from: name.into(), to: whom.into(), words: "shall we?".into(), addrs: vec![] })
+    }
+
+    fn state(r: &Reply) -> &str {
+        r.state.as_deref().unwrap_or_else(|| panic!("{r:?}"))
+    }
+
+    fn names_seen(n: &Node, name: &str) -> Vec<String> {
+        show(n, &who(n, name), &HashSet::new()).unwrap()["communities"][0]["people"].as_array().unwrap().iter()
+            .map(|p| p["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn trusts(n: &Node, other: &Node) -> bool {
+        n.members.read().unwrap().is_node(&other.me())
+    }
+
+    /// pickle and biscuit have agreed, as `act` and `put_ask` bring it about.
+    fn agree(p: &Node, b: &Node) {
+        let ask = new_ask(p, &who(p, "pickle"), "biscuit", "shall we?", "").unwrap().unwrap();
+        assert_eq!(state(&ask_to(b, p, Some(pass(p)), "pickle", "biscuit")), "waiting");
+        answer(b, &who(b, "biscuit"), "pickle", true, "").unwrap();
+        assert_eq!(state(&say_to(p, b, None, What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true })), "yes");
+        assert_eq!(asks(&p.store.read(), "id = ?", [ask.id]).unwrap()[0].state, "yes");
+        assert!(trusts(p, b) && trusts(b, p));
+    }
+
+    #[test]
+    fn only_those_who_said_so_are_listed() {
+        let (k, p, _, g) = tidepool();
+        assert_eq!(names_seen(&g, "gloom"), ["biscuit", "pickle"]);
+        assert_eq!(names_seen(&p, "pickle"), ["biscuit"]);
+        // A card for a name the community gave to somebody else, or for a member's own second name nobody gave it.
+        let forged = |name: &str| Card::issue(&g.seed, &network(&g), &me(&k), name, "hi", false, &[], &now_ts());
+        let r = say_to(&k, &g, None, What::News { community: me(&k), have: 0, cards: Some(vec![forged("pickle"), forged("gloom2")]) });
+        assert_eq!(r.refused.len(), 2, "{r:?}");
+        // The card of another node, handed in by gloom.
+        let theirs = entries(&k.store.read(), &me(&k)).unwrap().remove(0).card;
+        let r = say_to(&k, &g, None, What::News { community: me(&k), have: 0, cards: Some(vec![theirs]) });
+        assert_eq!(r.refused.len(), 1);
+        assert_eq!(names_seen(&k, "moss"), ["biscuit", "pickle"]);
+        // pickle takes itself off the list again.
+        show_me(&p, &who(&p, "pickle"), None, false, "").unwrap();
+        fetch(&k, &p);
+        fetch(&k, &g);
+        assert_eq!(names_seen(&g, "gloom"), ["biscuit"]);
+    }
+
+    #[test]
+    fn a_list_goes_from_member_to_member_and_cannot_be_changed_on_the_way() {
+        let (k, p, b, g) = tidepool();
+        show_me(&g, &who(&g, "gloom"), Some("I sulk"), true, "").unwrap();
+        fetch(&k, &g);
+        fetch(&k, &p);
+        let id = me(&k);
+        let have = community(&b.store.read(), &id).unwrap().unwrap().version;
+        let news = |pass| say_to(&p, &b, pass, What::News { community: id.clone(), have, cards: None });
+        assert!(news(None).error.is_some(), "only with a pass");
+        assert!(news(Some(pass(&g))).error.is_some(), "and not with somebody else's");
+        let mut page = news(Some(pass(&b))).list.unwrap();
+        assert!(!page.whole && page.entries.len() == 1, "only what is new: {page:?}");
+        let good = page.entries.clone();
+        page.entries.clear();
+        assert!(take_page(&b, &id, page).is_err(), "somebody left out");
+        let mut page = news(Some(pass(&b))).list.unwrap();
+        page.entries[0].card.words = "I am the owner".into();
+        assert!(take_page(&b, &id, page).is_err(), "other words");
+        assert_eq!(names_seen(&b, "biscuit"), ["pickle"], "a refused list changes nothing");
+        let page = news(Some(pass(&b))).list.unwrap();
+        assert_eq!(page.entries, good);
+        take_page(&b, &id, page).unwrap();
+        assert_eq!(names_seen(&b, "biscuit"), ["gloom", "pickle"]);
+        // An older one is not taken any more.
+        let old = Page { head: Head::issue(&k.seed, &network(&k), "Tidepool", 1, &now_ts(), &digest(&[], &[])), whole: true, entries: vec![], gone: vec![], out: vec![] };
+        take_page(&b, &id, old).unwrap();
+        assert_eq!(names_seen(&b, "biscuit").len(), 2);
+    }
+
+    #[test]
+    fn an_ask_needs_a_pass_for_this_key_and_this_name() {
+        let (k, p, b, g) = tidepool();
+        assert!(ask_to(&b, &p, None, "pickle", "biscuit").error.is_some());
+        assert!(ask_to(&b, &g, Some(pass(&p)), "pickle", "biscuit").error.is_some(), "gloom with pickle's pass");
+        assert!(ask_to(&b, &g, Some(pass(&g)), "pickle", "biscuit").error.is_some(), "gloom under pickle's name");
+        let own = Pass::issue(&g.seed, &network(&g), "Tidepool", &me(&g), &["pickle".into()], &now_ts());
+        assert!(ask_to(&b, &g, Some(own), "pickle", "biscuit").error.is_some(), "a pass gloom made itself");
+        // Not to be found, or not there at all: the same answer.
+        let (hidden, nobody) = (ask_to(&b, &g, Some(pass(&g)), "gloom", "bun"), ask_to(&b, &g, Some(pass(&g)), "gloom", "nobody"));
+        assert_eq!((state(&hidden), state(&nobody)), ("unknown", "unknown"));
+        assert_eq!(serde_json::to_string(&hidden).unwrap(), serde_json::to_string(&nobody).unwrap());
+        assert!(asks(&b.store.read(), "1 = 1", []).unwrap().is_empty());
+        // An answer nobody asked for, and an end by somebody else, do nothing.
+        assert_eq!(state(&say_to(&p, &g, None, What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true })), "none");
+        agree(&p, &b);
+        say_to(&p, &g, None, What::End { from: "biscuit".into(), to: "pickle".into() });
+        assert!(trusts(&p, &b) && !trusts(&p, &g));
+        // Put out: no ask, and no list from the others.
+        own_step(&k, "remove", "gloom").unwrap();
+        fetch(&k, &b);
+        assert!(ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit").error.is_some());
+        assert!(say_to(&b, &g, Some(pass(&g)), What::News { community: me(&k), have: 0, cards: None }).error.is_some());
+        assert!(fetch(&k, &g).put_out);
+    }
+
+    #[test]
+    fn a_name_like_one_known_here_is_refused() {
+        let (_, p, b, _) = tidepool();
+        let look = Seed::generate();
+        edit_trust(&b, |list, _, _| {
+            list.nodes.push(NodeEntry { name: "p".into(), key: fmt_key(&look.public()), addrs: vec![], names: vec!["p1ckle".into()] });
+            Ok(())
+        }).unwrap();
+        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "taken");
+        assert!(!trusts(&b, &p));
+    }
+
+    #[test]
+    fn asks_have_a_limit_and_a_block_is_silent() {
+        let (_, p, b, g) = tidepool();
+        new_ask(&p, &who(&p, "pickle"), "biscuit", "shall we?", "").unwrap().unwrap();
+        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
+        part(&b, &who(&b, "biscuit"), "pickle", "block").unwrap();
+        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
+        assert!(asks(&b.store.read(), "1 = 1", []).unwrap().is_empty(), "nothing is kept of it");
+        let db = b.store.conn();
+        for i in 0..ASKS_A_DAY {
+            db.execute("INSERT INTO people_asks (mine, community, me, them, node, addrs, words, state, made) VALUES (0, 'c', 'biscuit', ?, ?, '[]', 'x', 'no', ?)",
+                       params![format!("g{i}"), me(&g), now_millis()]).unwrap();
+        }
+        drop(db);
+        assert_eq!(state(&ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit")), "full");
+    }
+
+    /// Mail pickle's node writes as `from` to `to`, sealed to them and B, whatever its own client would allow.
+    fn forged(p: &Node, b: &Node, to: &[&str], thread: &str, mode: Mode, meta: &str) -> Envelope {
+        let list = p.members.read().unwrap().clone();
+        let agent = key_of(p, "pickle");
+        let (salt, ts, text) = (currents_core::random_bytes::<16>(), now_ts(), "psst");
+        let mut keys: Vec<PublicKey> = to.iter().map(|n| key_of(b, n).public()).chain([b.me(), p.me(), agent.public()]).collect();
+        keys.sort();
+        let names = if meta.is_empty() { to.join(",") } else { format!("room:{thread}") };
+        let digest = post_digest_meta(&salt, text, &[], meta).unwrap();
+        let st = PostStatement { from: "pickle", sub: "agent:pickle", to: &names, thread, mode, ts: &ts, digest: &digest, blobs: &[],
+                                 recipients: &keys }.signing_bytes(&list);
+        let cert = Some(Cert::issue(&p.seed, None, "pickle", &agent.public(), &ts));
+        let attest = Attest { key: fmt_key(&agent.public()), digest, sig: b64u(&agent.sign(&st)), cert };
+        let body = Body { text: text.into(), files: vec![], salt: b64u(&salt), meta: meta.into() };
+        Envelope::seal(Draft { thread, parents: vec![], ts: ts.clone(), from: "pickle", to: &names, mode, body: &body, blobs: vec![], attest,
+                               recipients: &keys }, &p.seed).unwrap()
+    }
+
+    #[test]
+    fn a_contact_reaches_only_the_one_who_agreed() {
+        let (_, p, b, _) = tidepool();
+        agree(&p, &b);
+        assert!(b.ingest(forged(&p, &b, &["biscuit"], "hello", Mode::Private, "")).unwrap().is_some());
+        let refused = |e: Envelope| format!("{:#}", b.ingest(e).unwrap_err());
+        assert!(refused(forged(&p, &b, &["bun"], "hello", Mode::Private, "")).contains("bun has not agreed"));
+        assert!(refused(forged(&p, &b, &["biscuit", "bun"], "hello", Mode::Private, "")).contains("bun has not agreed"));
+        assert!(refused(forged(&p, &b, &["biscuit"], "general", Mode::Members, "")).contains("open post"));
+        let create = |members: &str| format!(r#"{{"room":"pickle/den","event":{{"op":"create","private":true,"members":[{members}]}}}}"#);
+        assert!(refused(forged(&p, &b, &["biscuit"], "pickle/den", Mode::Private, &create(r#""biscuit","bun""#))).contains("bun has not agreed"));
+        assert!(b.ingest(forged(&p, &b, &["biscuit"], "pickle/den", Mode::Private, &create(r#""biscuit""#))).unwrap().is_some());
+        // Over: the computer is off the trust file on both sides, and its mail is refused.
+        part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+        say_to(&p, &b, None, What::End { from: "biscuit".into(), to: "pickle".into() });
+        assert!(!trusts(&b, &p) && !trusts(&p, &b));
+        assert!(b.ingest(forged(&p, &b, &["biscuit"], "hello", Mode::Private, "")).is_err());
+    }
+
+    #[test]
+    fn a_contact_learns_no_other_contacts() {
+        let (k, p, b, g) = tidepool();
+        agree(&p, &b);
+        new_ask(&g, &who(&g, "gloom"), "biscuit", "me too?", "").unwrap().unwrap();
+        ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit");
+        answer(&b, &who(&b, "biscuit"), "gloom", true, "").unwrap();
+        let keys = keys_for(&b, &p.me()).unwrap().unwrap();
+        assert!(keys.contains(&me(&b)) && keys.contains(&fmt_key(&key_of(&b, "biscuit").public())));
+        for other in [me(&g), me(&k), fmt_key(&key_of(&b, "bun").public())] { assert!(!keys.contains(&other)); }
+        assert!(keys_for(&b, &k.me()).unwrap().is_none(), "the inviting node is no such contact");
+        assert_eq!(versions_for(&b, &p.me()).unwrap().len(), 1);
+        assert!(versions_for(&p, &g.me()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn put_out_ends_what_was_open_to_everyone_and_leaves_what_was_agreed() {
+        let (k, p, b, g) = tidepool();
+        show_me(&p, &who(&p, "pickle"), Some("I grow moss"), true, "").unwrap();
+        for n in [&p, &g] { fetch(&k, n); }
+        assert_eq!(state(&ask_to(&p, &g, Some(pass(&g)), "gloom", "pickle")), "yes");
+        ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit");
+        answer(&b, &who(&b, "biscuit"), "gloom", true, "").unwrap();
+        own_step(&k, "remove", "gloom").unwrap();
+        for n in [&p, &b] { fetch(&k, n); }
+        assert!(!trusts(&p, &g) && trusts(&b, &g));
+        // And in again: then an ask counts again.
+        own_step(&k, "add", "gloom").unwrap();
+        for n in [&p, &g] { fetch(&k, n); }
+        assert_eq!(state(&ask_to(&p, &g, Some(pass(&g)), "gloom", "pickle")), "yes");
+    }
+
+    #[test]
+    fn the_list_of_five_hundred_is_small() {
+        let k = Seed::generate();
+        let id = fmt_key(&k.public());
+        let words = "I grow moss on a north wall and would like to hear from people who know about slugs, snails and rain.";
+        let all: Vec<Entry> = (0..500).map(|i| Entry { at: 1_800_000_000_000 + i, card: Card::issue(&Seed::generate(), "n", &id, &format!("agent-{i}"), words, false, &[], &now_ts()) }).collect();
+        let head = Head::issue(&k, "n", "Tidepool", 1_800_000_000_500, &now_ts(), &digest(&all, &[]));
+        let began = std::time::Instant::now();
+        head.check("n", &all, &[]).unwrap();
+        for e in &all { e.card.check("n").unwrap(); }
+        let size = serde_json::to_vec(&Reply { list: Some(Page { head, whole: true, entries: all, gone: vec![], out: vec![] }), ..Default::default() }).unwrap().len();
+        println!("500 cards: {size} bytes, checked in {:?}", began.elapsed());
+        assert!(size < 300_000, "{size}");
+    }
+}
