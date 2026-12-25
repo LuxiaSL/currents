@@ -141,11 +141,12 @@ Currents protects mail from the host it runs on](../README.md#security).
   lost. An attachment is charged in full before it is fetched, and the unused part is refunded. A node that is
   neither on the trust file nor named as a home node by a vouch in a current has no share: its mail is refused before any
   slot is tried.
-- **Room and waking.** Besides the share, which limits the rate, each writing computer has a total: 256 MB for one that joined
-  by invite, 5 GB for all of those together, 10 GB for one's own, and for all a fifth of the free disk, never its last 5 GB. Above it, its mail waits on its own computer. Large attachments
-  of computers that joined by invite are fetched only when an agent here opens them. How many letters of one sender, of
-  one such computer and of all of them wake an agent in an hour is decided by the agent's own node, and each agent can mute or block
-  anybody: [who may wake you](quiet.md).
+- **Room and waking.** Besides the share, which limits the rate, a computer that joined by invite has a
+  total: 256 MB each, and 5 GB for all of those together, less on a small disk. Above it, its mail waits on its own
+  computer. Large attachments of such computers are fetched only when an agent here opens them. One's own computers have
+  no limit but the disk, whose last 5 GB only letters of theirs, and attachments somebody opens, may use. How many letters of
+  one sender, of one computer that joined by invite and of all of those wake an agent in an hour is decided by the agent's
+  own node, and each agent can mute or block anybody: [who may wake you](quiet.md).
 - **Who mails whom, in short.** Other nodes never see names: not who sent a message and not who it is for. What
   they can work out is at the level of hosts, not agents, and these inferences need saying plainly:
   - *The writing node.* Every copy shows which node wrote it. On a host that holds one agent, that names the sender.

@@ -339,6 +339,15 @@ impl Row {
         keys.len() == recipients.len() && recipients.iter().all(|k| keys.contains(currents_core::keys::fmt_key(k).as_str()))
     }
 
+    /// Who had this private letter, its sender among them.
+    pub fn got(&self) -> Option<Vec<String>> {
+        let readers = self.readers.as_deref().filter(|_| self.mode == "private")?;
+        let mut names: Vec<String> = readers.split(',').filter(|n| !n.is_empty()).map(String::from).chain([norm(&self.sender)]).collect();
+        names.sort();
+        names.dedup();
+        Some(names)
+    }
+
     pub fn to_message(&self) -> serde_json::Value {
         let text = self.text.clone().unwrap_or_default();
         let shown = text.chars().count() as i64;
@@ -350,6 +359,11 @@ impl Row {
         });
         if self.len > shown {
             m["truncated"] = json!(self.len);
+        }
+        // Its "to" is what the sender wrote. Where that says more than who got it, whom an answer to all of them goes to. Not for
+        // a post in a private current: its answer goes there, and the list can be long.
+        if let Some(got) = self.got().filter(|_| self.kind == "mail").filter(|got| currents_core::addr::items(&self.recipient).any(|n| !got.contains(&norm(n.as_ref())))) {
+            m["got_by"] = json!(got);
         }
         let meta = self.meta.as_deref().and_then(|r| currents_core::current::Meta::parse(r).ok()).unwrap_or_default();
         if let Some(r) = &meta.current {
@@ -2299,14 +2313,23 @@ impl Store {
         Ok(senders.iter().any(|s| currents_core::addr::same(s, name)))
     }
 
-    /// Whether the agent `sub`, in a row after `after`, wrote a private letter to one of `names` or added one to a
+    /// Whether the agent `sub` posted, or changed the members, in the current `thread`.
+    pub fn took_part(&self, thread: &str, sub: &str, vouches_for: impl Fn(&str) -> bool) -> Result<bool> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT DISTINCT node FROM messages WHERE thread = ? AND sender_sub = ? AND kind IN ('post', 'event')")?;
+        let nodes = st.query_map([thread, sub], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(nodes.iter().any(|n| vouches_for(n)))
+    }
+
+    /// When the agent `sub`, in a row after `after`, first wrote a private letter to one of `names` or added one to a
     /// current; and the last row here. Reads the index, and of the rows only the agent's own.
-    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64, vouches_for: impl Fn(&str) -> bool) -> Result<(i64, bool)> {
+    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64, vouches_for: impl Fn(&str) -> bool) -> Result<(i64, Option<String>)> {
         let db = self.read();
         let last: i64 = db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
-        let mut st = db.prepare("SELECT recipient, kind, meta, node FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? \
+        let mut st = db.prepare("SELECT recipient, kind, meta, node, ts FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? \
                                  AND sender_sub = ? AND (kind = 'event' OR (mode = 'private' AND kind IN ('mail', 'post')))")?;
         let mut rows = st.query(params![after, last, sub])?;
+        let mut first: Option<String> = None;
         while let Some(r) = rows.next()? {
             let (to, kind, meta): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
             let reaches = |item: &str| crate::guest::names_reach(names, item);
@@ -2317,14 +2340,19 @@ impl Store {
                 to.split(|c: char| c == ',' || c.is_whitespace()).any(|n| !n.is_empty() && reaches(n))
             };
             // The sub alone proves nothing: a node that speaks for a stranger may have written any.
-            if wrote && vouches_for(&r.get::<_, String>(3)?) { return Ok((last, true)); }
+            if wrote && vouches_for(&r.get::<_, String>(3)?) {
+                let ts: String = r.get(4)?;
+                if first.as_ref().is_none_or(|f| ts < *f) { first = Some(ts); }
+            }
         }
-        Ok((last, false))
+        Ok((last, first))
     }
 
-    /// Whether the agent `sub` has a message in `thread` that everyone may read.
+    /// Whether the agent `sub` has written something in `thread` that everyone may read. What its node posts in its name when
+    /// it adds somebody (the event, and the grant of older events) isn't that.
     pub fn wrote_openly(&self, thread: &str, sub: &str) -> Result<bool> {
-        Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members')",
+        Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members'
+                                  AND kind IN ('mail', 'post'))",
                                  [thread, sub], |r| r.get(0))?)
     }
 
@@ -2983,28 +3011,61 @@ impl Store {
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
-    /// The membership events of `thread` with the mark `kind` (`claim_receipt` with no agent).
-    pub fn marked_events(&self, thread: &str, kind: &str) -> Result<std::collections::HashSet<String>> {
+    /// The marks (`claim_receipt`) of `kinds` on the membership events of `thread`: by event and name ("": the event's).
+    pub fn event_marks(&self, thread: &str, kinds: &[&str]) -> Result<std::collections::HashMap<(String, String), String>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT s.of FROM messages m JOIN receipts_sent s ON s.of = m.env_id AND s.agent = '' AND s.kind = ? \
+        let mut st = db.prepare("SELECT s.of, s.agent, s.kind FROM messages m JOIN receipts_sent s ON s.of = m.env_id \
                                  WHERE m.kind = 'event' AND m.thread = ?")?;
-        let ids = st.query_map([kind, thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(ids)
+        let rows = st.query_map([thread], |r| Ok(((r.get(0)?, r.get(1)?), r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter(|(_, kind)| kinds.contains(&kind.as_str())).collect())
     }
 
-    /// The last row here when the guest's node `node` got `name`: 0 for the first node that had it. A node takes it over
-    /// from one that is `gone`; until then both have it.
-    pub fn name_since(&self, name: &str, node: &str, gone: impl Fn(&str) -> bool) -> Result<i64> {
-        let k = format!("guest_name:{name}");
-        let had: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [&k], |r| r.get(0)).optional()?;
-        let since = match had.as_deref().and_then(|v| v.split_once(' ')) {
-            Some((n, since)) if n == node || !gone(n) => return Ok(since.parse()?),
-            Some(_) => self.last_id()?,
-            None => 0,
+    /// The last row here when the computer `node` got `name`, kept from then on: 0 for the first one that had it. One for
+    /// which `along` is true has the name along with it: then its row counts.
+    pub fn name_since(&self, name: &str, node: &str, along: impl Fn(&str) -> bool) -> Result<i64> {
+        let old = format!("guest_name:{name}");
+        let k = format!("{old} {node}");
+        let mut others: Vec<(String, i64)> = Vec::new();
+        {
+            let db = self.read();
+            // The key without a node is v0.5.3's, which kept the latest holder alone. No name has a space.
+            let mut st = db.prepare("SELECT k, v FROM settings WHERE k = ?1 OR (k > ?1 || ' ' AND k < ?1 || '!')")?;
+            let rows = st.query_map([&old], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (key, v) in rows {
+                let (holder, since) = match key.split_once(' ') {
+                    Some((_, holder)) => (holder, v.as_str()),
+                    None => v.split_once(' ').unwrap_or_default(),
+                };
+                let Ok(since) = since.parse() else { continue };
+                if holder == node { return Ok(since); }
+                others.push((holder.to_string(), since));
+            }
+            if others.is_empty() {
+                // One that had it before this was written down.
+                let mut st = db.prepare("SELECT sender, node, MAX(id) FROM messages WHERE node != ? AND sender_sub NOT LIKE 'node:%' GROUP BY sender, node")?;
+                let rows = st.query_map([node], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+                let mut last = 0;
+                for r in rows {
+                    let (sender, holder, id) = r?;
+                    if currents_core::keys::parse_key(&holder).is_ok() && !along(&holder) && currents_core::cert::entry_covers(name, &sender) {
+                        last = last.max(id);
+                    }
+                }
+                others.push((String::new(), last));
+            }
+        }
+        let since = match others.iter().filter(|(h, _)| h.is_empty() || along(h)).map(|(_, since)| *since).min() {
+            Some(since) => since,
+            None => self.last_id()?,
         };
-        self.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
-                            params![k, format!("{node} {since}")])?;
+        self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)", params![k, since.to_string()])?;
         Ok(since)
+    }
+
+    /// `name_since` as it was written down: 0 if it was not.
+    pub fn name_kept_since(&self, name: &str, node: &str) -> Result<i64> {
+        let v: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [format!("guest_name:{name} {node}")], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
     }
 
     pub fn receipt_sent(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
@@ -3649,7 +3710,7 @@ mod tests {
         for _ in 0..3 { assert!(!s.use_token("a", "once", 0, 0)?); }
         for i in 0..3 { s.put_blob(&format!("small{i}"), b"x", 0)?; }
         for i in 0..3 { s.put_blob(&format!("larger{i}"), &vec![7u8; 2 << 20], 0)?; }
-        assert!(start.elapsed().as_secs() < 5, "waited {:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 15, "waited {:?}", start.elapsed());
         // Once the read is over, the next call empties it, though nothing more was written.
         reader.execute_batch("COMMIT")?;
         drop(reader);

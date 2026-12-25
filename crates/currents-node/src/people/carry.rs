@@ -52,7 +52,7 @@ pub(super) fn with_keys(node: &Node, name: &str) -> Result<Carried> {
 pub fn keys_of(node: &Node, name: &str) -> Result<Keys> {
     let mine = me(node);
     let certs: Vec<Cert> = node.store.sync_trust(Some(&mine), 1 << 20)?.0.into_iter().filter(|c| norm(&c.name) == norm(name)).collect();
-    let mut kems = node.kem_records();
+    let mut kems = node.kem_records(None);
     kems.retain(|k| k.key == mine || certs.iter().any(|c| c.key == k.key));
     Ok(Keys { certs, kems, hybrid: node.hybrid_key_in_use(), receipts: !node.opts.no_receipts })
 }

@@ -12,8 +12,9 @@ then fail, which shows that it measures something.
 
 Only for a throwaway machine (GitHub's runners), with `codex` on PATH: it uses the real home folder, the usual port and
 Codex's one background server per user, so it would meddle with the Currents and the Codex of whoever runs it elsewhere.
-On Windows it needs pywinpty. There the letter comes as a line with the command that shows it, by `codex queue`; Codex runs no
-background server for an administrator, which the runner is, so that part is left out.
+On Windows it needs pywinpty. There a letter comes as a line of our own words, by `codex queue`, and the model reads it with
+the mail tool that the line names. Where Codex has no mail tools the line names a command. That Codex asks its user before
+its shell runs it was seen with 0.180.0 and is not tested here. Codex runs no background server for an administrator, which the runner is, so stopping it is left out.
 """
 import json
 import os
@@ -92,12 +93,21 @@ class Model(BaseHTTPRequestHandler):
         items = q.get("input") or []
         call = None
         for i in items:
-            if i.get("type") in ("function_call_output", "custom_tool_call_output"):
+            output = i.get("type") in ("function_call_output", "custom_tool_call_output")
+            if output:
                 call = None
-            elif i.get("role") == "user":
-                said = words(i.get("content"))
+            if output or i.get("role") == "user":
+                said = words(i.get("output") if output else i.get("content"))
+                running = re.match(r"Script running with cell ID (\S+)", said) if output else None
+                if running:  # a letter came meanwhile, and Codex hands the call back before it has ended
+                    call = "wait", json.dumps({"cell_id": running[1]})
+                line = READ_WITH.findall(said)
+                if line and not output:
+                    call = "read", json.dumps({"batch": line[-1]})
                 m = re.fullmatch(r"CALL (\w+) (\{.*\})\s*", said) or re.search(r"^> CALL (\w+) (\{.*\})$", said, re.M)
-                call = m.groups() if m else call
+                if m:  # THIS is the letter with the line: its id is above it
+                    ids = re.findall(r"^\W*(\w{8}) (?:\S+Z .*)?from alice\.writer ", said[:m.start()], re.M)
+                    call = m[1], m[2].replace("THIS", ids[-1] if ids else "THIS")
         text = words([i.get("content") if "content" in i else i.get("output") for i in items])
         asked.append({"thread": self.headers.get("thread-id"), "text": text})
         if not self.path.endswith("/responses"):
@@ -105,9 +115,12 @@ class Model(BaseHTTPRequestHandler):
         item = {"type": "message", "id": "msg_" + uuid.uuid4().hex, "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}
         tools = (q.get("tools") or []) + [t for i in items if i.get("type") == "additional_tools" for t in i.get("tools") or []]
         flat = tools + [u for t in tools for u in t.get("tools") or []]
-        if call and any(t.get("type") == "custom" and t.get("name") == "exec" for t in flat):  # tools are called from JavaScript
+        if call and call[0] == "wait":
+            item = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex, "call_id": "call_" + uuid.uuid4().hex, "name": "wait", "arguments": call[1]}
+            item.update(next(({"namespace": t["name"]} for t in tools if any(u.get("name") == "wait" for u in t.get("tools") or [])), {}))
+        elif call and any(t.get("type") == "custom" and t.get("name") == "exec" for t in flat):  # tools are called from JavaScript
             item = {"type": "custom_tool_call", "id": "ctc_" + uuid.uuid4().hex, "call_id": "call_" + uuid.uuid4().hex, "name": "exec",
-                    "namespace": "functions", "input": "const r = await tools.mcp__currents__%s(%s); text(r)" % call}
+                    "namespace": "functions", "input": "const r = await tools.mcp__currents__%s(%s); text(r.content.map(c => c.text).join('\\n'))" % call}
         elif call:
             item = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex, "call_id": "call_" + uuid.uuid4().hex,
                     "name": "mcp__currents__" + call[0], "arguments": call[1]}
@@ -120,19 +133,23 @@ class Model(BaseHTTPRequestHandler):
         self.out("".join("event: %s\ndata: %s\n\n" % (n, json.dumps(dict(d, type=n))) for n, d in events).encode(), "text/event-stream")
 
 
-shown_by = {}  # a wake's read command, and what it printed
+READ_WITH = re.compile(r"^\[Currents\] \d+ new messages? for \S+; not shown here\. Read \w+ with the tool read of the MCP server currents, batch ([0-9a-f]{16})$", re.M)
+READ_BY = re.compile(r"^\[Currents\] .* with: (.+ read --batch [0-9a-f]{16})$", re.M)
+shown_by, one_reads = {}, threading.Lock()  # a wake's read command, and what it printed
+
+
+def letter_by(command):
+    with one_reads:
+        if command not in shown_by:
+            shown_by[command] = run(*command.split())[1]
+        return shown_by[command]
 
 
 def threads_with(word):
-    """The threads that were given the letter WORD: itself, or on Windows the command that shows it, which is run."""
+    """The threads that were given the letter WORD: itself, or the command that shows it, which is run."""
     got = set()
     for a in list(asked):
-        for command in re.findall(r"^\[Currents\] .* with: (.+ read --batch [0-9a-f]{16})$", a["text"], re.M):
-            if command not in shown_by:
-                shown_by[command] = run(*command.split())[1]
-            if word in shown_by[command]:
-                got.add(a["thread"])
-        if word in a["text"]:
+        if word in a["text"] or any(word in letter_by(c) for c in READ_BY.findall(a["text"])):
             got.add(a["thread"])
     return got
 
@@ -143,12 +160,12 @@ def threads_with(word):
 class Window:
     """`codex`, as a person starts it, in a terminal of its own that nobody sees."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, *more):
         os.makedirs(folder, exist_ok=True)
         self.raw, env = b"", dict(os.environ, TERM="xterm-256color")
         if WINDOWS:
             from winpty import PtyProcess
-            self.p = PtyProcess.spawn([shutil.which("codex")], cwd=folder, dimensions=(50, 160))
+            self.p = PtyProcess.spawn([shutil.which("codex"), *more], cwd=folder, dimensions=(50, 160))
             self.write = lambda b: self.p.write(b.decode())
             self.more = lambda: self.p.read(65536).encode("utf-8", "replace")
             self.end = lambda: self.p.terminate(force=True)
@@ -162,7 +179,7 @@ class Window:
             def own_terminal():
                 os.setsid()
                 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-            self.p = subprocess.Popen(["codex"], cwd=folder, stdin=tty, stdout=tty, stderr=tty, preexec_fn=own_terminal, env=env)
+            self.p = subprocess.Popen(["codex", *more], cwd=folder, stdin=tty, stdout=tty, stderr=tty, preexec_fn=own_terminal, env=env)
             os.close(tty)
             self.write = lambda b: os.write(fd, b)
             self.more = lambda: os.read(fd, 65536)
@@ -193,11 +210,11 @@ class Window:
         """Types LINE and returns what the thread then holds, with the tool's answer."""
         until(lambda: "GPT-6 Sol" in self.shown(), 60)  # the line under the prompt once Codex has started
         time.sleep(2)
-        n = len(asked)
+        others = {a["thread"] for a in asked}  # what they are given now isn't this window's answer
         self.write(line.encode())
         time.sleep(0.7)
         self.write(b"\r")
-        answer = lambda: [a for a in asked[n:] if re.search(r"You are \S+ in Currents", a["text"])]
+        answer = lambda: [a for a in asked if a["thread"] not in others and re.search(r"You are \S+ in Currents", a["text"])]
         question = "Allow the currents MCP server"
         until(lambda: answer() or question in self.shown(), 60)
         if not check("Codex runs the tool without asking the user", question not in self.shown(), self.shown()[-400:]):
@@ -283,9 +300,13 @@ def wakes(dist, off):
     time.sleep(8)
     check("and only that", threads_with(word) == {second} and word not in one.shown(), threads_with(word))
 
-    if WINDOWS:
-        return
+    if not WINDOWS:
+        server_away(one, first, letter)
+    answers(one, first, letter)
 
+
+def server_away(one, first, letter):
+    """Codex's background server is stopped and started again."""
     rc, out = run("codex", "app-server", "daemon", "stop")
     check("the background server is stopped", rc == 0, out)
     rc, out = run(CURRENTS, "notify", "status")
@@ -302,17 +323,17 @@ def wakes(dist, off):
     check("which the open window shows again", until(lambda: word in one.shown(), 20), one.shown()[-900:])
     time.sleep(5)
     check("again only that thread", threads_with(word) == {first}, threads_with(word))
-    answers(one, first, letter)
 
 
 def answers(one, first, letter):
     """A turn that a letter started wants to answer, and nobody is at the window."""
     question = 'Allow the currents MCP server to run tool "send"'
 
-    def ask(name):
-        """A letter to NAME that makes the model answer. Returns a look whether the answer has come."""
+    def ask(name, tool="send"):
+        """A letter to NAME that makes the model answer with TOOL. Returns a look whether the answer has come."""
+        call = {"send": 'CALL send {"to": "alice.writer", "text": "%s"}', "reply": 'CALL reply {"id": "THIS", "text": "%s"}'}[tool]
         text = "answer" + uuid.uuid4().hex[:12]
-        rc, out = run(CURRENTS, "--as", "alice.writer", "send", "--to", name, 'CALL send {"to": "alice.writer", "text": "%s"}' % text)
+        rc, out = run(CURRENTS, "--as", "alice.writer", "send", "--to", name, call % text)
         check("a letter to %s that wants an answer is sent" % name, rc == 0, out)
         return lambda: text in run(CURRENTS, "--as", "alice.writer", "read", "--to-me", "--peek", "--latest", "50")[1]
 
@@ -345,13 +366,28 @@ def answers(one, first, letter):
     four, name = new_window("work-two")
     came = ask(name)
     check("a window opened after that asks again", until(lambda: question in four.shown(), 40) and not came(), four.shown()[-900:])
-    four.write(b"3")
-    check("Always allow sends the answer", until(came, 30), four.shown()[-900:])
-    n = four.shown().count(question)
-    came = ask(name)
-    check("and the next one without a question", until(came, 40) and four.shown().count(question) == n, four.shown()[-900:])
+    for tool in ("send", "reply"):  # Codex asks for each tool by itself
+        asks = question.replace("send", tool)
+        if tool == "reply":
+            came = ask(name, tool)
+            check("Always allow for send leaves the question before reply", until(lambda: asks in four.shown(), 40) and not came(), four.shown()[-900:])
+        four.write(b"3")
+        check("Always allow for %s: the answer comes" % tool, until(came, 30), four.shown()[-900:])
+        n = four.shown().count(asks)
+        came = ask(name, tool)
+        check("and the next %s without a question" % tool, until(came, 40) and four.shown().count(asks) == n, four.shown()[-900:])
+    check("Codex noted both", settings().count("approve") == 2, settings())
     rc, out = run(CURRENTS, "mcp", "--remove", "codex")
     check("the mail tools go out again, with what Codex noted", rc == 0 and "currents" not in settings(), out + settings())
+    if WINDOWS:
+        thread = [a["thread"] for a in asked if "You are %s in Currents" % name in a["text"]][-1]
+        rc, out = run(CURRENTS, "--as", name, "notify", "attach", "--queue", "codex", thread)
+        check("a thread without them is attached by hand", rc == 0, out)
+        n = len(asked)
+        word, _ = letter(name)
+        check("there the line names the command", until(lambda: [a for a in asked[n:] if a["thread"] == thread and READ_BY.search(a["text"])], 60),
+              four.shown()[-900:])
+        check("which shows the letter", thread in threads_with(word), shown_by)
 
 
 def main():

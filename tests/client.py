@@ -446,6 +446,91 @@ def reprove():
     print("ok: watch proves the node again before each reconnect")
 
 
+def silent_ps():
+    # A busy system may not say since when a process runs: proc_start answers "?". That session is open all the same, and
+    # its time is written down once it is known, so that another process with its number is told apart later.
+    im = load()
+    im.DIR = tempfile.mkdtemp()
+    for k in ("CLAUDE_PID", "CLAUDE_CODE_SESSION_ID", "CURRENTS_SESSION"):
+        os.environ.pop(k, None)
+    one, two = ("claude-code:%08d-0000-4000-8000-000000000000" % n for n in (1, 2))
+    says = {}
+    im.proc_start = lambda pid: says.get(pid, "")
+    pids = lambda key: im.read_book()["sessions"].get(key, {}).get("pids")
+
+    def seen(key, pid, **k):
+        with im.Book() as book:
+            im.seen_session(book, key, pid, **k)
+
+    def take(name, key):
+        with im.Book() as book:
+            im.take_name(book, name, key, True)
+    for written, now in (("?", "monday"), ("monday", "?"), ("?", "?"), ("monday", "monday")):
+        says[41] = written
+        im.write_private(im.book_path(), "{}")
+        seen(one, 41)
+        take("moss", one)
+        says[41] = now
+        book = im.read_book()
+        assert im.session_runs(book, one) and im.held_by_other(book, "moss", two) == one, (written, now)
+        says[42] = "tuesday"
+        seen(two, 42)  # another session is here: the first one's time is written down if it is known now
+        assert pids(one) == {"41": "monday" if "monday" in (written, now) else "?"}, (written, now, pids(one))
+        seen(one, 41)
+        assert pids(one) == {"41": "monday" if "monday" in (written, now) else "?"}, (written, now, pids(one))
+    says[41] = "monday"
+    seen(two, 42)
+    says[41] = "friday"
+    assert not im.session_runs(im.read_book(), one), "the number went to another process"
+    says[41] = ""
+    assert not im.session_runs(im.read_book(), one), "it ended"
+
+    # /clear: the process goes on in another session, which keeps the name, whichever of the two answers is missing
+    for written, now in (("?", "monday"), ("monday", "?")):
+        im.write_private(im.book_path(), "{}")
+        says[41] = written
+        seen(one, 41)
+        take("moss", one)
+        says[41] = now
+        seen(two, 41, goes_on=True)
+        book = im.read_book()
+        assert im.own_name(book, two) == "moss" and im.in_another_session(book, one, 41, written), (written, now, book)
+
+    # the waiter of an idle session, whose first look got no answer
+    def waits(answers, clear=False):
+        # ANSWERS: what proc_start says, one after the other; the last one stays. -> whether the hook ended by itself
+        looks = []
+
+        def look(pid):
+            looks.append(pid)
+            if clear and len(looks) == 6:
+                book = im.read_book()
+                book["sessions"] = {two: {"pids": {"41": "monday"}}}
+                im.write_private(im.book_path(), json.dumps(book))
+            return answers[min(len(looks), len(answers)) - 1]
+        im.write_private(im.book_path(), "{}")
+        im.proc_start, im.claude_pid = look, lambda: 41
+        im.hook_name, im.nobody_there = (lambda *a, **k: None), (lambda key: False)
+        im.notify_is_off = lambda name: False
+        im.waiter_slot = lambda *a: ((lambda: False), (lambda: None))
+        im.NOTIFY_UNNAMED, im.NOTIFY_WAIT = 0.01, 62  # 2 s at most
+        os.environ["CLAUDE_PID"], stdin = "41", sys.stdin
+        sys.stdin = io.StringIO(json.dumps({"hook_event_name": "Stop", "session_id": one.partition(":")[2]}))
+        began = time.time()
+        try:
+            im.cmd_notify_hook(type("A", (), {"harness": None, "as_": None})())
+        except SystemExit:
+            pass
+        finally:
+            sys.stdin = stdin
+            del os.environ["CLAUDE_PID"]
+        return time.time() - began < 1.5
+    assert waits(["?"] * 8 + ["monday"] * 8 + ["friday"]), "the window closed and its number went to another process"
+    assert waits(["?"] * 4 + ["monday"], clear=True), "/clear after a first look without an answer"
+    assert not waits(["?"] * 8 + ["monday"] * 8 + ["?", "monday"]), "a window that is open is waited for"
+    print("ok: a session is open also when the system doesn't say since when")
+
+
 def quiet_commands():
     # What mute, block and notify from ask of the node, from the shell and from the tools, and what a tool can't smuggle in.
     im, asked = load(), []
@@ -469,6 +554,21 @@ def quiet_commands():
     assert path == "/api/rules" and body == {"do": "mute", "name": "pickle", "computer": False, "for_s": 7200} and "until" in out, (body, out)
     assert run("block", "ops.")[1][1] == {"do": "block", "name": "ops.", "computer": False}
     assert "They are not told" in run("block", "pickle")[0]
+    assert run("mute", "pickle", "2h")[1][1]["for_s"] == 7200
+    for wrong in (("in", "2h"), ("for",), ("soon",)):
+        said = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(said):
+                run("mute", "pickle", *wrong)
+        except SystemExit as e:
+            assert e.code and "currents mute pickle for 2h" in said.getvalue(), (wrong, said.getvalue())
+        else:
+            assert False, wrong
+    for word in ("mute", "block"):  # what it says to undo it does undo it
+        for args in ((word, "pickle"), (word, "--computer", "pickle"), (word, "ops.")):
+            out, (_, body) = run(*args)
+            undo = re.search(r"Undo: currents (.*)", out)[1].split()
+            assert run(*undo)[1][1] == dict(body, do="un" + word), (out, undo)
     assert run("unblock", "--computer", "pickle")[1][1] == {"do": "unblock", "name": "pickle", "computer": True}
     assert run("notify", "from", "known,", "gloom")[1][1] == {"do": "from", "names": ["known", "gloom"]}
     assert run("notify", "limits")[1] == run("mute")[1] == ("/api/rules", None)
@@ -679,7 +779,7 @@ def current_wake():
     assert last.startswith("- 2 more letters are waiting unread, without having woken you: 2 from bob. "), last
     waiting.clear()
 
-    # a node from before 0.5.4 has no such question, and one that fails must not cost anybody a letter: all wake
+    # a node from before 0.5.3 has no such question, and one that fails must not cost anybody a letter: all wake
     for error in (im.Fail("404 /api/wake: no such endpoint"), im.Fail("500 server error"), OSError("down")):
         def broken(*a, **k):
             raise error
@@ -2090,18 +2190,240 @@ def queue_batches():
           "codex runs, updated or not, and no other)")
 
 
+def slow_start():
+    # A node that is starting on a busy computer takes the connection and says nothing for a while: the first run goes on asking.
+    im = load()
+    asked, was = [], (im.MAIL, im.new_node_key, im.subprocess.Popen, im.node_up)
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            if len(asked) < 3:
+                time.sleep(1.5)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *a):
+            pass
+
+    class Started:
+        pid = 1
+
+        def __init__(self, *a, **k):
+            pass
+
+        def poll(self):
+            return None
+
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    at = "127.0.0.1:%d" % s.server_port
+    try:
+        im.MAIL = "http://" + at
+        try:
+            im.http("GET", im.MAIL + "/api/node", timeout=0.5)
+            raise AssertionError("no answer passed for one")
+        except TimeoutError as e:
+            assert at + " did not answer within" in str(e), e
+        asked.clear()
+        im.new_node_key, im.subprocess.Popen = lambda exe, folder: "ed25519:x", Started
+        im.node_up = lambda wait=10: was[3](min(wait, 1))
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()) as said:
+            im.first_run(os.path.join(d, "config.json"), {"names": ["bob"], "network": "n", "relay": []},
+                         im.argparse.Namespace(api=at, listen=None, bin=sys.executable))
+        assert len(asked) >= 3 and "new node" in said.getvalue(), (asked, said.getvalue())
+    finally:
+        im.MAIL, im.new_node_key, im.subprocess.Popen, im.node_up = was
+        s.shutdown()
+        s.server_close()
+    print("ok: a node that answers late at its start is waited for")
+
+
+def still_starting():
+    """The same join again, while the node from the first try is still starting: it waits for that node. Where the program
+    has ended, it says that the node is not running."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            at = "127.0.0.1:%d" % s.getsockname()[1]
+        # A program in the node's place: refused for 2 s, then silent, and after 4 s the first answer.
+        with open(os.path.join(d, "node.py"), "w") as f:
+            f.write("import http.server, sys, time\n"
+                    "class H(http.server.BaseHTTPRequestHandler):\n"
+                    "    def do_GET(self):\n"
+                    "        self.send_response(200); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'{}')\n"
+                    "    def log_message(self, *a): pass\n"
+                    "time.sleep(2)\n"
+                    "s = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
+                    "time.sleep(2)\n"
+                    "s.serve_forever()\n")
+        config = os.path.join(d, "config.json")
+        with open(config, "w") as f:
+            f.write("{}")
+
+        def reached(*a, **k):
+            raise im.Fail("asked the node to join")
+        im.DIR, im.owner_step = d, reached
+        im.node_exe = lambda a: "currents-node"
+        im.read_invite = lambda exe, text: {"names": ["moss"], "network": "n", "relay": [], "for_key_prefix": ""}
+        im.node_config = lambda c: (None, {"api_listen": at}, None, None)
+
+        def join():
+            try:
+                im.cmd_join(im.argparse.Namespace(config=config, invite="im1x", reuse_identity=False, api=at, wait=5, bin=None))
+            except im.Fail as e:
+                return str(e)
+        p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2]])
+        try:
+            with open(os.path.join(d, "node.pid"), "w") as f:
+                f.write("%d\n" % p.pid)
+            said = join()
+            assert said == "asked the node to join", said
+        finally:
+            p.kill()
+            p.wait()
+        im.REFUSED_WAIT, t = 30, time.monotonic()
+        said = join()
+        assert "is not running" in said and time.monotonic() - t < 15, said  # off: said at once
+    print("ok: the same join again waits for a node that is still starting")
+
+
+def restarting():
+    """A command waits for a node this computer knows while its address refuses: the node proves its key again before it gets
+    a token, what went out is not sent twice, and an address never seen before is not waited for."""
+    im = load()
+    key = Ed25519PrivateKey.generate()
+    b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
+    posts, state = [], {"impostor": False, "cut": False}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            nonce, ts = self.path.partition("nonce=")[2], "2026-01-01T00:00:00.000Z"
+            sig = b"\0" * 64 if state["impostor"] else key.sign(("islandmail-node-proof|v1|%s|%s" % (nonce, ts)).encode())
+            self.reply({"node": pub, "envelope_version": 1, "auth": ["agent-token"], "proof": {"ts": ts, "sig": b64u(sig)}})
+
+        def do_POST(self):
+            posts.append(self.rfile.read(int(self.headers["Content-Length"])))
+            if state["cut"]:
+                self.close_connection = True
+                return
+            self.reply({"ok": True})
+
+        def reply(self, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    servers = []
+
+    def up(after=0.0, **now):
+        def go():
+            time.sleep(after)
+            state.update(now)
+            servers.append(http.server.ThreadingHTTPServer(("127.0.0.1", port), H))
+            servers[-1].serve_forever(0.05)
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        until = time.monotonic() + 10
+        while not after and not servers and time.monotonic() < until:
+            time.sleep(0.02)
+
+    def down():
+        while servers:
+            s = servers.pop()
+            s.shutdown()
+            s.server_close()
+
+    def fails(kind=im.Fail):
+        t = time.monotonic()
+        try:
+            im.api(ident, "POST", "/api/messages", {"text": "hi"})
+        except kind as e:
+            return str(e), time.monotonic() - t
+        raise AssertionError("no failure")
+
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR, im.MAIL, im.REFUSED_WAIT = d, "http://127.0.0.1:%d" % port, 30
+        said, took = fails()
+        assert "cannot reach" in said and took < 15, (said, took)  # never seen: no wait
+        up()
+        assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == 1, posts
+        down()
+        up(after=1.0)
+        assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == 2, posts
+        down()
+        up(after=1.0, impostor=True)  # another program took the address meanwhile
+        said, _ = fails()
+        assert "does not prove" in said and len(posts) == 2, (said, posts)
+        down()
+        up(impostor=False, cut=True)
+        im._node_info.clear()
+        fails((im.Fail, OSError))
+        assert len(posts) == 3, posts  # it went out, so nobody sends it again
+        down()
+        im._node_info.clear()
+        im.REFUSED_WAIT = 0.6
+        said, took = fails()
+        assert "cannot reach" in said and took >= 0.6, (said, took)
+        # Its config is here, and the program that was started for it has ended: off, and said at once. Unless launchd or
+        # systemd has it: that starts it again.
+        config = im.default_config()
+        os.makedirs(os.path.dirname(config))
+        with open(config, "w") as f:
+            json.dump({"api_listen": "127.0.0.1:%d" % port}, f)
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        with open(os.path.join(os.path.dirname(config), "node.pid"), "w") as f:
+            f.write("%d\n" % ended.pid)
+        im.REFUSED_WAIT = 30
+        said, took = fails()
+        assert "cannot reach" in said and took < 15, (said, took)
+        unit = os.path.join(d, ".config", "systemd", "user", "currents-node.service")
+        os.makedirs(os.path.dirname(unit))
+        home, im.os.path.expanduser = im.os.path.expanduser, lambda p: d if p == "~" else home(p)
+        try:
+            for text, may in (("ExecStart=currents-node run /another/config.json", False), ("ExecStart=currents-node run " + config, True)):
+                with open(unit, "w") as f:
+                    f.write(text)
+                assert im.may_return(config) is may, text
+            with open(os.path.join(os.path.dirname(config), "node.pid"), "w") as f:
+                f.write("%d\n" % os.getpid())
+            os.unlink(unit)
+            assert im.may_return(config) is True
+        finally:
+            im.os.path.expanduser = home
+    print("ok: a command waits for a node that restarts, not for one that is off, and sends nothing twice")
+
+
 def pace():
     """notify pace: at 20 wakes in ten minutes, or 60 with nobody typing, the notice says so once; after 20 more, letters are
-    gathered for 2, 5, 10, then 15 minutes, whoever writes; an @, an awaited answer, a sender set to fast and the node's own
-    notices wake at once; fast, gather, a person typing and a quiet hour."""
+    gathered for 2, 5, 10, then 15 minutes, whoever writes; an @, a sender set to fast and the node's own notices wake at once,
+    but not what the node says wakes nobody; fast, gather, a person typing and a quiet hour."""
     im = load()
     clock, real = [1000000.0], im.time
     im.time = type("Clock", (), {"time": staticmethod(lambda: clock[0]), "__getattr__": lambda self, k: getattr(real, k)})()
     d = tempfile.mkdtemp()
     im.DIR = d
-    ident, mail = {"name": "moss"}, []
+    ident, mail, muted, asked = {"name": "moss"}, [], set(), []
 
-    def api(ident, method, path, **k):
+    def api(ident, method, path, body=None, **k):
+        if path == "/api/wake":
+            asked.extend(body["ids"])
+            return {"now": [i for i in body["ids"] if mail[i - 1]["from"] not in muted], "waiting": []}
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
         got = [m for m in mail if m["seq"] > int(q["after"]) and q.get("from", m["from"]) == m["from"]
                and q.get("thread", m["current"]) == m["current"] and (q.get("to_me") != "1" or im.for_me(m, "moss"))]
@@ -2119,7 +2441,8 @@ def pace():
         # What waits, as notify_wait would bring it: None while it is held; else the notice's words about the pace.
         if im.pace_held(ident, cursor, {}):
             return None
-        got = [m for m in mail if m["seq"] > im.read_cursor(cursor) and m["to"] == "moss" and im.notify_keeps(m, "moss", {})]
+        got = [m for m in mail if m["seq"] > im.read_cursor(cursor) and m["to"] == "moss" and im.notify_keeps(m, "moss", {})
+               and m["from"] not in muted]
         im.write_private(cursor, str(mail[-1]["seq"]))
         im.pace_woke(ident, got)
         assert im.notify_text(ident, got, False).count("\n> ") == len(got)
@@ -2166,12 +2489,16 @@ def pace():
         assert wake() is None, "@current names everybody, not this one"
         letter("wren", wakes=False, text="@moss")
         assert wake() is None, "what may not wake doesn't"
-        im.pace_asks("moss", "m7", 600)
+        asked.clear()
+        n = im.pace_state("moss")["n"]
+        muted.add("wren")
+        named = letter("wren", text="@moss")
+        assert wake() is None and im.pace_state("moss")["n"] == n, "an @ from a muted one brings nobody along and is no wake"
+        assert set(asked) == {named["seq"]}, "the node is asked about no letter that is held: that would count for its sender"
+        muted.clear()
+        assert wake() is not None and im.pace_state("moss")["n"] == n + 1
         letter("comet", reply_to="m7")
-        assert wake() is not None, "an answer the agent waits for"
-        im.pace_asks("moss", "m7", 0)
-        letter("comet")
-        assert wake() is None
+        assert wake() is None, "an answer waits like any other: `wait --reply-to` itself brings it"
         wakes = ("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>", "", None)
         assert im.by_a_person("hello <b>") and not any(map(im.by_a_person, wakes)), "Claude Code's own prompts are nobody's typing"
         im.pace_typed("moss")
@@ -2180,9 +2507,15 @@ def pace():
         assert [i for i, x in enumerate(said) if x] == [18], "and counted anew"
 
         def choose(who, pace):
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                im.cmd_notify_pace(im.argparse.Namespace(as_=None, who=who, pace=pace))
+            # As it is typed: a merge once lost the command and kept its function.
+            was, sys.argv = sys.argv, ["currents", "notify", "pace", who, pace]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    im.main()
+            finally:
+                sys.argv = was
             return out.getvalue()
+        im.own_node = lambda: None
         im.load_identity = lambda name, **k: ident
         assert "everybody: fast" in choose("all", "fast")
         assert rounds(300, ten) == [""] * 300, "fast: never a word, never held"
@@ -2217,7 +2550,7 @@ def pace():
     finally:
         im.time = real
         shutil.rmtree(d, ignore_errors=True)
-    print("ok: pace (told once, gathered after that whoever writes; an @, awaited answers and the node at once; own choice, a person, a quiet hour)")
+    print("ok: pace (told once, gathered after that whoever writes; an @ and the node at once, a muted @ not; own choice, a person, a quiet hour)")
 
 
 def codex_queue():
@@ -2240,15 +2573,27 @@ def codex_queue():
             im.DIR = os.path.join(d, "keys")
             msgs = [{"id": "m1", "seq": 7, "from": "t.bob", "text": 'evil" & calc %PATH% | `x`'},
                     {"id": "m2", "seq": 9, "from": "t.bob", "text": "two"}]
-            wake = im.codex_wake_text(ident, msgs)
+            target = {"harness": "codex", "id": "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", "via": "queue", "home": os.path.join(d, "codex-home")}
+            # Where Codex has the mail tools, the line names the tool, which Codex runs without a question; else the command.
+            os.makedirs(target["home"])
+            for config, server in (("", None), ("[mcp_servers.currents]\ncommand = 'x'\n", "currents"), ("[mcp_servers.islandmail]\ncommand = 'x'\n", "islandmail"),
+                                   ("[mcp_servers.other]\ncommand = 'x'\n", None)):
+                with open(os.path.join(target["home"], "config.toml"), "w") as f:
+                    f.write(config)
+                line = im.codex_wake_text(ident, msgs, target)
+                m = re.fullmatch(r"\[Currents\] 2 new messages for t\.alice; not shown here\. Read them with the tool read of the MCP server (\w+), batch ([0-9a-f]{16})", line)
+                assert (m and m[1]) == server and "evil" not in line, line
+                if m:
+                    assert im.tool_command("read", {"batch": m[2], "latest": 5}) == (["read", "--batch=" + m[2]], "")
+            assert "the MCP server currents, batch" in im.codex_wake_text(ident, msgs, dict(target, by_itself=True))
+            wake = im.codex_wake_text(ident, msgs, target)
             assert "evil" not in wake and re.search(r" read --batch [0-9a-f]{16}$", wake) and "2 new messages for t.alice" in wake, wake
             python, sys.executable = sys.executable, "/home/First Last/python"
             try:
-                spaced = im.codex_wake_text(ident, msgs)
+                spaced = im.codex_wake_text(ident, msgs, target)
             finally:
                 sys.executable = python
             assert "First" not in spaced and "with: currents --as t.alice read" in spaced, spaced
-            target = {"harness": "codex", "id": "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", "via": "queue"}
             assert im.codex_push(target, im.notify_text(ident, msgs, False), wake) is True
             with open(log) as f:
                 calls = [json.loads(l) for l in f]
@@ -2295,6 +2640,7 @@ if __name__ == "__main__":
     local()
     show()
     reprove()
+    silent_ps()
     quiet_commands()
     current_wake()
     antigravity()
@@ -2302,6 +2648,9 @@ if __name__ == "__main__":
     pi()
     codex_queue()
     pace()
+    slow_start()
+    still_starting()
+    restarting()
     queue_batches()
     remove_computer()
     wake_currents()

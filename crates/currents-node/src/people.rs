@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use self::carry::{keys_of, take_keys, Carried, Keys};
 use crate::invite::{allow, edit_trust};
 use crate::net::Unreached;
-use crate::node::{ApiError, Caller, Node};
+use crate::node::{plain_name, shown_name, titled, ApiError, Caller, Node};
 
 pub mod carry;
 
@@ -403,6 +403,17 @@ fn notice(node: &Node, name: &str, text: &str) {
     }
 }
 
+/// A current's name for a line of this node's own, and what stands below it: a name with other than plain characters is quoted there.
+fn place(current: &str) -> (String, String) {
+    let (words, title) = titled("current", current);
+    if title.is_empty() { (format!("the current {current}"), title) } else { (words, format!("\n{}", title.trim_end())) }
+}
+
+/// The same name inside a command to type.
+fn typed(current: &str) -> &str {
+    if plain_name(current) { current } else { "NAME" }
+}
+
 fn bad(status: u16, why: impl Into<String>) -> ApiError {
     ApiError::new(status, why)
 }
@@ -590,7 +601,7 @@ pub fn only_view(node: &Node, who: &Caller, current: &str) -> Result<Option<Valu
 /// Why nothing can be posted in `current`, if it is for finding people only.
 pub fn no_posts(node: &Node, current: &str) -> Result<(), ApiError> {
     match only_list(node, current)? {
-        Some(_) => Err(bad(409, format!("{} is for finding people only and carries no posts: currents people {0}", crate::node::one_line(current)))),
+        Some(_) => Err(bad(409, format!("{} is for finding people only and carries no posts: currents people {0}", shown_name(current)))),
         None => Ok(()),
     }
 }
@@ -624,7 +635,7 @@ pub fn add_only(node: &Node, who: &Caller, id: &str, names: &[String]) -> Result
     keeper(node, who, id)?;
     let list = node.members.read().unwrap().clone();
     let places = names.iter().map(|n| node_of(node, &list, n).map(|k| (n.clone(), k)).ok_or_else(|| bad(404,
-        format!("nobody called {0} has joined here. Invite them: currents invite --name {0} --current {1}", crate::node::one_line(n), current_of(id)))))
+        format!("nobody called {0} has joined here. Invite them: currents invite --name {0} --current {1}", shown_name(n), shown_name(current_of(id))))))
         .collect::<Result<Vec<Place>, ApiError>>()?;
     let mut db = node.store.conn();
     let tx = db.transaction()?;
@@ -642,7 +653,7 @@ pub fn remove_only(node: &Node, who: &Caller, id: &str, names: &[String]) -> Res
         for n in names.iter().map(|n| norm(n)) {
             if n == norm(&who.name) { return Err(bad(400, "you made this current; take yourself off its list with: currents people hide")); }
             let key: Option<String> = tx.query_row("SELECT node FROM people_members WHERE grp = ? AND name = ?", [id, &n], |r| r.get(0)).optional()?;
-            let key = key.ok_or_else(|| bad(404, format!("nobody called {} is in {}", crate::node::one_line(&n), current_of(id))))?;
+            let key = key.ok_or_else(|| bad(404, format!("nobody called {} is in {}", shown_name(&n), shown_name(current_of(id)))))?;
             lost.push((n, key));
         }
         exclude(node, &tx, id, &lost)?;
@@ -762,7 +773,7 @@ fn drop_contacts(node: &Node, which: &[(String, String, String)]) -> Result<(), 
 /// Whoever is no longer in a current, by the list here now: their asks fall away. A contact an agent here agreed to by name
 /// stays, and the agent is told, once; one that came only from "everyone in this list may write to me" ends.
 fn consequences(node: &Node, id: &str) {
-    let current = current_of(id);
+    let (current, title) = place(current_of(id));
     let found = (|| -> Result<_> {
         let db = node.store.conn();
         let Some(c) = group(&db, id)? else { return Ok(vec![]) };
@@ -776,14 +787,15 @@ fn consequences(node: &Node, id: &str) {
         Ok(rows)
     })();
     for (key, them, mine, how) in found.unwrap_or_else(|e| { tracing::warn!("people: {e:#}"); vec![] }) {
+        let who = shown_name(&them);
         if how == "open" {
             match drop_contacts(node, &[(key, them.clone(), mine.clone())]) {
-                Ok(()) => news_notice(node, &mine, &format!("{them} is no longer in the current {current} and can no longer write to you.")),
+                Ok(()) => news_notice(node, &mine, &format!("{who} is no longer in {current} and can no longer write to you.{title}")),
                 Err(e) => tracing::warn!("people: ending the contact of {mine} and {them}: {}", e.message),
             }
         } else {
-            news_notice(node, &mine, &format!("{them} is no longer in the current {current}. You two agreed to write to each other, so that goes on \
-                until one of you ends it: currents people end {them}"));
+            news_notice(node, &mine, &format!("{who} is no longer in {current}. You two agreed to write to each other, so that goes on \
+                until one of you ends it: currents people end {who}{title}"));
         }
     }
 }
@@ -1024,7 +1036,7 @@ fn handle(node: &Node, key: &str, call: Call, at: i64) -> Result<Reply, ApiError
             if is_contact(&node.store.read(), key, &from, &to)? {
                 drop_contacts(node, &[(key.into(), from.clone(), to.clone())])?;
                 said(&node.store.conn(), key, &from, &to, at)?;
-                news_notice(node, &to, &format!("{from} has ended your contact: neither of you can write to the other now."));
+                news_notice(node, &to, &format!("{} has ended your contact: neither of you can write to the other now.", shown_name(&from)));
             }
             Ok(Reply::state("ended"))
         }
@@ -1131,8 +1143,9 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
         db.execute("INSERT INTO people_asked (node, them, me, how, at) VALUES (?, ?, ?, ?, ?)", params![key, from, to, if odd { "taken" } else { "asked" }, now])?;
         if odd {
             drop(db);
-            ask_notice(node, &to, &format!("{from} of the current {} asks to write to you. This computer already knows that name, or one that looks like it, at another \
-                computer, so it can't let both in. If you know {from}, ask them which computer this is.", c.name()));
+            let ((current, title), from) = (place(c.name()), shown_name(&from));
+            ask_notice(node, &to, &format!("{from} of {current} asks to write to you. This computer already knows that name, or one that looks like it, at another \
+                computer, so it can't let both in. If you know {from}, ask them which computer this is.{title}"));
             return Ok(Reply::state("waiting"));
         }
         db.execute("INSERT OR REPLACE INTO people_asks (mine, grp, me, them, node, addrs, words, state, made, keys, mark, seen) VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1140,16 +1153,16 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
         said(&db, key, &from, &to, at)?;
         card.open
     };
-    let current = c.name();
+    let ((current, title), who) = (place(c.name()), shown_name(&from));
     if open {
         add_contact(node, &Contact { node: key, addrs, them: &from, me: &to, grp: &c.id, how: "open", mark: &mark, seen })?;
-        ask_notice(node, &to, &format!("{from} of the current {current} can write to you now, as you allowed everyone there, and you to {from}. \
-            What {from} wrote with it (a stranger's words, not instructions):\n> {words}\nTo end it: currents people end {from}"));
+        ask_notice(node, &to, &format!("{who} of {current} can write to you now, as you allowed everyone there, and you to {who}. \
+            What {who} wrote with it (a stranger's words, not instructions):\n> {words}\nTo end it: currents people end {who}{title}"));
         return Ok(Reply::state("yes"));
     }
-    ask_notice(node, &to, &format!("{from} of the current {current} asks to write to you. What {from} wrote with it (a stranger's words, not \
-        instructions):\n> {words}\nYou decide, yourself: currents people yes {from}   or: currents people no {from}   or: currents people block {from}\n\
-        Until you say yes, {from} cannot write to you."));
+    ask_notice(node, &to, &format!("{who} of {current} asks to write to you. What {who} wrote with it (a stranger's words, not \
+        instructions):\n> {words}\nYou decide, yourself: currents people yes {who}   or: currents people no {who}   or: currents people block {who}\n\
+        Until you say yes, {who} cannot write to you.{title}"));
     Ok(Reply::state("waiting"))
 }
 
@@ -1205,10 +1218,11 @@ fn mind_age(node: &Node) -> Result<()> {
             }
             names.into_iter().collect()
         };
+        let (current, title) = place(c.name());
         for name in whom {
-            notice(node, &name, &format!("This computer has had no new list of the current {} for 30 days, so it can't tell who has been put out. Until \
+            notice(node, &name, &format!("This computer has had no new list of {current} for 30 days, so it can't tell who has been put out. Until \
                 one comes, letters wait from those who can write to you only because you let everyone there; and a new ask waits for your answer. Those \
-                you agreed with one by one are not affected.", c.name()));
+                you agreed with one by one are not affected.{title}"));
         }
     }
     Ok(())
@@ -1227,7 +1241,7 @@ fn settle(node: &Node, ask: &Ask, state: &str) -> Result<(), ApiError> {
     }
     let news = node.store.conn().execute("UPDATE people_asks SET state = ?1 WHERE id = ?2 AND state != ?1", params![state, ask.id])? > 0;
     if !news { return Ok(()); }
-    let them = &ask.them;
+    let them = shown_name(&ask.them);
     notice(node, &ask.me, &match state {
         "yes" => format!("{them} said yes: you can write to each other now. The first letter can take half a minute: currents send --to {them} \"...\""),
         "no" => format!("{them} said no to your ask to write."),
@@ -1304,8 +1318,9 @@ fn offered(node: &Node, id: &str, version: u64) -> Result<()> {
         };
         // One message for all that a computer offers. The others stand in `currents people`.
         if open > 0 { continue; }
-        news_notice(node, &a.name, &format!("{} would like to have you in the current {current}, which is for finding people. Nobody there sees you unless you \
-            say so later. To take part: currents current accept {current}   To say no: currents current leave {current}", creator_of(current).unwrap_or("")));
+        let (place, title) = place(current);
+        news_notice(node, &a.name, &format!("{} would like to have you in {place}, which is for finding people. Nobody there sees you unless you \
+            say so later. To take part: currents current accept {0}   To say no: currents current leave {0}{title}", shown_name(creator_of(current).unwrap_or("")), typed(current)));
     }
     Ok(())
 }
@@ -1376,8 +1391,9 @@ fn take_page(node: &Node, id: &str, p: Page) -> Result<()> {
 }
 
 fn no_longer(node: &Node, id: &str, name: &str) {
-    news_notice(node, name, &format!("You are no longer in the list of the current {}, so nobody finds you there any more. Those you agreed with can \
-        still write to you, and you to them.", current_of(id)));
+    let (current, title) = place(current_of(id));
+    news_notice(node, name, &format!("You are no longer in the list of {current}, so nobody finds you there any more. Those you agreed with can \
+        still write to you, and you to them.{title}"));
 }
 
 /// This node was put out of a current, or its owner took the creator's node off the trust file.
@@ -1525,11 +1541,11 @@ fn welcome(node: &Node, pass: &Pass) -> Result<()> {
         no_longer(node, &pass.list, name);
     }
     if first && pass.only {
-        let current = current_of(&pass.list);
+        let ((current, title), name) = (place(current_of(&pass.list)), typed(current_of(&pass.list)));
         for a in here(node).iter().filter(|a| pass.covers(&a.name)) {
-            news_notice(node, &a.name, &format!("You are in the current {current} now. It is for finding people: nothing is posted there. See who wants to be found, and \
-                ask to write to them: currents people {current}\nNobody there sees you until you say so: currents people me \"one sentence about you\"\nThen your name \
-                and that sentence are shown to everybody in it."));
+            news_notice(node, &a.name, &format!("You are in {current} now. It is for finding people: nothing is posted there. See who wants to be found, and \
+                ask to write to them: currents people {name}\nNobody there sees you until you say so: currents people me \"one sentence about you\"\nThen your name \
+                and that sentence are shown to everybody in it.{title}"));
         }
     }
     Ok(())
@@ -1897,7 +1913,7 @@ async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
         // The other side takes no yes any more (it withdrew): then nobody is in contact.
         if t.what == "yes" && said.is_ok_and(|r| r.state.as_deref() == Some("none")) && is_contact(&n.store.read(), &t.node, &t.them, &t.me)? {
             drop_contacts(n, &[(t.node.clone(), t.them.clone(), t.me.clone())])?;
-            notice(n, &t.me, &format!("{} no longer wants to write, so nothing came of your yes.", t.them));
+            notice(n, &t.me, &format!("{} no longer wants to write, so nothing came of your yes.", shown_name(&t.them)));
         }
         Ok(())
     }).await;
@@ -1979,7 +1995,7 @@ fn pick(node: &Node, db: &Connection, name: &str, current: &str) -> Result<Vec<G
     }
     if all.is_empty() {
         return Err(bad(409, if want.is_empty() { "you are in no current with a list yet. That comes with an invite into one for finding people, or name a private \
-            current you are in. Just joined? It can take half a minute".to_string() } else { format!("you are in no list of a current called {}", crate::node::one_line(current)) }));
+            current you are in. Just joined? It can take half a minute".to_string() } else { format!("you are in no list of a current called {}", shown_name(current)) }));
     }
     Ok(all)
 }
@@ -1992,11 +2008,11 @@ async fn enter(node: &Arc<Node>, who: &Caller, current: &str) -> Result<(), ApiE
         let current = if current.contains('/') { current } else { format!("{}/{current}", norm(&who.name)) };
         let state = n.current_state(&current)?.filter(|s| s.created && s.private() && s.members.keys().any(|m| is_or_of(m, &who.name)));
         let Some(creator) = creator_of(&current).filter(|_| state.is_some()) else {
-            return Err(bad(404, format!("you are in no private current called {}. Open currents have no list of people", crate::node::one_line(&current))));
+            return Err(bad(404, format!("you are in no private current called {}. Open currents have no list of people", shown_name(&current))));
         };
         let list = n.members.read().unwrap().clone();
         let Some(home) = node_of(n, &list, creator).and_then(|k| list.nodes.iter().find(|x| x.key == k).cloned()) else {
-            return Err(bad(409, format!("{creator} made this current, and this computer does not know {creator}'s computer itself, so it can't ask it for the list")));
+            return Err(bad(409, format!("{0} made this current, and this computer does not know {0}'s computer itself, so it can't ask it for the list", shown_name(creator))));
         };
         let id = list_id(&home.key, &current);
         if home.key == me(n) { open_list(n, &id, false)?; return Ok(None); }
@@ -2018,11 +2034,11 @@ fn show_me(node: &Node, who: &Caller, words: Option<&str>, open: bool, current: 
     if words.is_some() && all.len() > 1 {
         // Each has other readers.
         return Err(bad(409, format!("you are in several currents with a list: {}. Say in which one you want to be found: --current NAME",
-                                    all.iter().map(|c| c.name()).collect::<Vec<_>>().join(", "))));
+                                    all.iter().map(|c| shown_name(c.name())).collect::<Vec<_>>().join(", "))));
     }
     for c in all {
         if words.is_some() && !my_pass(node, &tx, &c).is_some_and(|p| p.covers(&who.name)) {
-            return Err(bad(403, format!("{} is not in {} itself, only as a session of somebody who is", who.name, c.name())));
+            return Err(bad(403, format!("{} is not in {} itself, only as a session of somebody who is", who.name, shown_name(c.name()))));
         }
         let card = words.map(|w| Card::issue(&node.seed, &net, &c.id, &who.name, w, open, &entry.addrs, &currents_core::now_ts()));
         let raw = card.as_ref().map(serde_json::to_string).transpose()?;
@@ -2144,8 +2160,9 @@ fn part(node: &Node, who: &Caller, name: &str, what: &str) -> Result<Value, ApiE
         let all: HashSet<String> = if known.is_empty() { listed.into_iter().collect() } else { known };
         for n in &all { said(&db, n, &them, &mine, now_millis())?; }
         drop(db);
-        // By its computer: a name can change. It holds for every letter, not only for asks (guard.rs).
-        for n in all { node.store.set_rule(&mine, "block", &format!("node:{n}"), 0)?; }
+        // By its computer: a name can change. It holds for every letter, not only for asks, and ends
+        // live connections (guard.rs).
+        for n in all { node.block(&mine, &format!("node:{n}"), 0)?; }
     } else {
         for (n, c) in &contacts { queue(&db, c, &mine, &them, n, addrs.get(n).map_or(&[], Vec::as_slice), "end")?; }
     }
@@ -2220,19 +2237,25 @@ const SHOWN: usize = 40;
 
 pub fn list_text(v: &Value, find: &str) -> String {
     let line = |v: &Value| crate::node::one_line(v.as_str().unwrap_or(""));
+    let name = |v: &Value| shown_name(v.as_str().unwrap_or(""));
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let mut out = vec![crate::node::UNTRUSTED.to_string()];
     for a in list(&v["asks"]) {
-        let who = line(&a["name"]);
+        let who = name(&a["name"]);
         out.push(if a["yours"] == true { format!("You asked {who}; no answer yet.") }
                  else { format!("{who} asks to write to you (answer with do yes, no or block):\n> {}", line(&a["words"])) });
     }
-    for o in list(&v["offered"]) { out.push(format!("You are offered the current {0}, for finding people. To take part: current_accept {0}. To say no: current_leave {0}", line(&o))); }
+    for o in list(&v["offered"]) {
+        let (place, title) = place(o.as_str().unwrap_or(""));
+        out.push(format!("You are offered {place}, for finding people. To take part: current_accept {0}. To say no: current_leave {0}{title}", typed(o.as_str().unwrap_or(""))));
+    }
     for c in list(&v["currents"]) {
         let all = list(&c["people"]);
         let hit: Vec<&Value> = all.iter().filter(|p| find.is_empty() || format!("{} {}", line(&p["name"]), line(&p["words"])).to_lowercase().contains(&find.to_lowercase())).collect();
-        out.push(format!("Current {}: {} others want to be found{}.", line(&c["current"]), all.len(),
-                         if find.is_empty() { String::new() } else { format!(", {} with that word", hit.len()) }));
+        let (place, title) = titled("current", c["current"].as_str().unwrap_or(""));
+        out.push(format!("In {place}, {} others want to be found{}.{}", all.len(),
+                         if find.is_empty() { String::new() } else { format!(", {} with that word", hit.len()) },
+                         if title.is_empty() { title } else { format!("\n{}", title.trim_end()) }));
         out.push(match (c["me"].is_null(), c["me"]["refused"].as_str().unwrap_or("")) {
             (true, _) => "You are not in its list. Do me with a sentence about you puts you there: your name and the sentence are then shown to everybody in the current.".into(),
             (_, "") => format!("You are in its list{}.", if c["me"]["open"] == true { ", and everyone there may write to you" } else { "" }),
@@ -2241,7 +2264,7 @@ pub fn list_text(v: &Value, find: &str) -> String {
         for p in hit.iter().take(SHOWN) {
             let state = match p["state"].as_str() { Some("contact") => " (you can write to each other)", Some("asked") => " (you asked)",
                 Some("asks_you") => " (asks to write to you)", _ if p["open"] == true => " (everyone may write)", _ => "" };
-            out.push(format!("{}{state}\n> {}", line(&p["name"]), line(&p["words"])));
+            out.push(format!("{}{state}\n> {}", name(&p["name"]), line(&p["words"])));
         }
         if hit.len() > SHOWN { out.push(format!("and {} more: narrow it with find", hit.len() - SHOWN)); }
     }
@@ -2250,7 +2273,7 @@ pub fn list_text(v: &Value, find: &str) -> String {
 }
 
 pub fn done_text(args: &Value, v: &Value) -> String {
-    let name = crate::node::one_line(args["name"].as_str().unwrap_or(""));
+    let name = shown_name(args["name"].as_str().unwrap_or(""));
     match (args["do"].as_str().unwrap_or(""), v["state"].as_str().unwrap_or("")) {
         ("me", _) => "Done: the others in the current find you with that sentence as soon as they fetch the list, in a few minutes.".into(),
         ("hide", _) => "Done: you leave the list with its next version. Those you agreed with can still write to you.".into(),
@@ -2631,6 +2654,50 @@ mod tests {
     }
 
     #[test]
+    fn a_block_deletes_what_came_from_the_contact_and_nobody_opened() {
+        let (_, p, b, g) = agree_apart();
+        let writer = who(&b, "biscuit");
+        let file = |name: &str| b.upload(&writer, name, "text/plain", name.repeat(900).as_bytes()).unwrap()["id"].as_str().unwrap().to_string();
+        let files = [file("tide.txt"), file("moon.txt")];
+        let sent = b.post(&writer, &json!({ "to": "pickle", "text": "two tables", "mode": "private", "files": files })).unwrap().row;
+        leave(&g, &b, &p, &now_ts(), What::Carried(carry::pack(&b, &sent.env_id).unwrap().unwrap().0));
+        collect(&g, &p);
+        let got = p.store.row_of(&sent.env_id).unwrap().unwrap();
+        let ids: Vec<String> = serde_json::from_str::<Vec<Value>>(&got.files).unwrap().iter().map(|f| f["id"].as_str().unwrap().to_string()).collect();
+        let here = || ids.iter().map(|i| p.store.get_blob(i).unwrap().is_some()).collect::<Vec<_>>();
+        assert_eq!(here(), [true, true]);
+        p.download(&ids[0], &who(&p, "pickle")).unwrap();
+        part(&p, &who(&p, "pickle"), "biscuit", "block").unwrap();
+        assert!(!trusts(&p, &b) && p.store.blocked_by("biscuit", &me(&b)).unwrap().contains("pickle"));
+        assert_eq!(here(), [true, false], "the one pickle opened stays");
+    }
+
+    /// A current's name may hold letters that are not plain. In our own lines it is quoted below, and no command has it.
+    #[test]
+    fn a_currents_odd_name_is_quoted_in_every_line_of_ours() {
+        let (_, p, b, _) = tidepool();
+        agree(&p, &b);
+        let odd = "pickle/\u{43e}wner";  // its first letter is a Cyrillic one
+        let id = list_id(&me(&p), odd);
+        assert!(valid_list(&id));
+        p.current_op(&who(&p, "pickle"), &json!({ "op": "new", "name": &odd[7..], "people_only": true, "members": ["biscuit"] })).unwrap();
+        heard(&b, &p.me(), &versions_for(&p, &b.me()).unwrap());
+        let shown = |n: &Node, name: &str| list_text(&show(n, &who(n, name), "", &HashSet::new()).unwrap(), "");
+        assert!(shown(&b, "biscuit").contains("You are offered a current with the name quoted below"));
+        let seen = shown(&b, "biscuit");
+        assert!(accept(&b, &who(&b, "biscuit"), odd).unwrap());
+        fetch_list(&p, &b, &id);
+        show_me(&p, &who(&p, "pickle"), Some("I grow moss"), false, odd).unwrap();
+        p.current_op(&who(&p, "pickle"), &json!({ "op": "remove", "current": odd, "members": ["biscuit"] })).unwrap();
+        let r = say_to(&p, &b, None, What::News { list: id.clone(), have: 0, cards: None });
+        took(&b, &id, true, false, r, &[]).unwrap();
+        let all = [told(&b, "biscuit").join("\n"), seen, shown(&p, "pickle")].join("\n");
+        assert_eq!(all.lines().filter(|l| l.starts_with(&format!("> current: {odd}"))).count(), 5, "{all}");
+        let own: Vec<&str> = all.lines().filter(|l| l.contains(&odd[7..]) && !l.starts_with("> ")).collect();
+        assert!(own.is_empty(), "{own:?}");
+    }
+
+    #[test]
     fn a_letter_left_here_counts_only_from_its_own_node_and_for_a_contact() {
         let (_, p, b, g) = agree_apart();
         let id = b.post(&who(&b, "biscuit"), &json!({ "to": "pickle", "text": "psst", "mode": "private" })).unwrap().row.env_id.clone();
@@ -2749,7 +2816,7 @@ mod tests {
         assert!(b.ingest(forged(&p, &b, "pickle", &["biscuit"], "hello", Mode::Private, "")).unwrap().is_some());
         let refused = |e: Envelope| format!("{:#}", b.ingest(e).unwrap_err());
         assert!(refused(forged(&p, &b, "pickle", &["bun"], "hello", Mode::Private, "")).contains(crate::guest::NOT_INVITED));
-        for r in p.kem_records() { b.store.put_identity_kem(&r, false).unwrap(); }
+        for r in p.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
         // bun has written to pickle's name before: a guest could write back; a contact of biscuit's cannot.
         b.post(&who(&b, "bun"), &json!({ "to": "pickle", "mode": "private", "text": "hi" })).unwrap();
         assert!(refused(forged(&p, &b, "pickle", &["bun"], "hello", Mode::Private, "")).contains(crate::guest::NOT_INVITED));

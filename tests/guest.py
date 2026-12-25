@@ -9,6 +9,7 @@ With GUEST_BIN and GUEST_CLIENT, the node and client of an older release, biscui
 """
 import json
 import os
+import re
 import signal
 import socket
 import time
@@ -20,7 +21,7 @@ def main():
     a, work = suite_args("currents")
     old = os.environ.get("GUEST_BIN")
     theirs = {"biscuit": (os.path.abspath(old), os.path.abspath(os.environ["GUEST_CLIENT"]))} if old else {}
-    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "biscuit", "juniper")}
+    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "biscuit", "juniper", "other")}
     here = ("moss", "moss.tests", "heron", "pickle")
 
     def folder(who):
@@ -30,7 +31,7 @@ def main():
         host = "moss" if who in here else who
         env = client_env(folder(who), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"),
                          CODEX_HOME=os.path.join(work, host, "codex"), PYTHONUTF8="1")
-        return run_client(theirs.get(who, (0, a.currents))[1], env, "--as", who, *args, timeout=150)
+        return run_client(theirs.get(who, (0, a.currents))[1], env, "--as", "biscuit" if who == "other" else who, *args, timeout=150)
 
     def setup(who, *words):
         api, udp = ports[who]
@@ -69,7 +70,7 @@ def main():
             return [s.get("share") for s in json.load(f).get("scoped", [])]
 
     def invite(who, *more):
-        rc, out = cl("moss", "invite", "--name", who, *more)
+        rc, out = cl("moss", "invite", "--name", "biscuit" if who == "other" else who, *more)
         word = next((w for line in out.splitlines() for w in line.split() if w.startswith("im1")), "")
         rc, out = setup(who, "join", word)
         check("%s joins" % who, rc == 0, out[-300:])
@@ -112,6 +113,14 @@ def main():
         arrives("biscuit", "do write to me")
         sent("biscuit", "for heron, who wrote", "--to", "heron")
         arrives("heron", "for heron, who wrote")
+        # A letter that names everybody and reaches fewer: the answer goes to those, not to all it names.
+        sent("biscuit", "for moss, and it says all", "--to", "moss,all", "--thread", "oak")
+        arrives("moss", "for moss, and it says all")
+        letter = re.search(r'"id": "(\w+)"', cl("moss", "read", "--peek", "--thread", "oak", "--json")[1])  # the only one there
+        rc, out = cl("moss", "reply", letter.group(1) if letter else "none", "a secret for biscuit")
+        check("moss answers, and hears that not all get it", rc == 0 and "not to all" in out, out[-300:])
+        arrives("biscuit", "a secret for biscuit")
+        check("pickle has neither the letter nor the answer", not has("pickle", "for moss, and it says all") and not has("pickle", "a secret for biscuit"))
         sent("biscuit", "for pickle, who did not", "--to", "pickle")
         sent("biscuit", "to everybody", "--to", "all", "--open", "--thread", "garden")
         rc, out = cl("biscuit", "current", "new", "pizza", "@moss", "@pickle")
@@ -146,8 +155,13 @@ def main():
         # An open one: its members too, not who only reads along.
         rc, out = cl("moss", "current", "new", "town", "@pickle", "@biscuit", "--open")
         check("moss makes an open current with pickle and biscuit", rc == 0, out[-300:])
-        got, t = wait_for(lambda: "moss/town" in cl("biscuit", "list")[1]
-                          and cl("biscuit", "current", "send", "moss/town", "hello town")[0] == 0, timeout=90, every=2)
+        wait_for(lambda: "moss/town" in cl("biscuit", "list")[1], timeout=90, every=2)
+        rc, out = cl("biscuit", "current", "send", "moss/town", "for the three of us")
+        check("biscuit hears that everybody can read it, and nothing is sent", rc != 0 and "is an open current" in out
+              and "current send --open moss/town" in out, out[-500:])
+        rc, out = cl("biscuit", "current", "accept", "moss/town")
+        check("and so does the answer to its yes", rc == 0 and "It is open: everybody" in out, out[-300:])
+        got, t = wait_for(lambda: cl("biscuit", "current", "send", "--open", "moss/town", "hello town")[0] == 0, timeout=90, every=2)
         check("biscuit posts there", got, "%.0fs" % t)
         arrives("pickle", "hello town")
 
@@ -196,6 +210,23 @@ def main():
         invite("biscuit")
         sent("biscuit", "invited again", "--to", "moss")
         arrives("moss", "invited again")
+
+        # Somebody else's computer under the same name: heron had written to the first biscuit, not to this one.
+        rc, out = cl("moss", "remove", "biscuit")
+        check("moss removes biscuit once more", rc == 0, out[-300:])
+        invite("other")
+        sent("other", "the other biscuit to moss", "--to", "moss")
+        arrives("moss", "the other biscuit to moss")
+        for _ in range(3):
+            cl("other", "send", "--to", "heron", "the other biscuit to heron")
+            time.sleep(2)
+        sent("other", "and once more to moss", "--to", "moss")
+        arrives("moss", "and once more to moss")
+        check("heron doesn't have the other biscuit's letter", not has("heron", "the other biscuit to heron"))
+        sent("heron", "you may write to me too", "--to", "biscuit")
+        arrives("other", "you may write to me too")
+        sent("other", "thank you, heron", "--to", "heron")
+        arrives("heron", "thank you, heron")
 
         check("moss's node ran through", run(a.bin, "--version") and cl("moss", "whoami")[0] == 0)
     finally:

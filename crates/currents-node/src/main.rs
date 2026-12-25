@@ -154,8 +154,9 @@ async fn run(path: &Path) -> Result<()> {
     let listen = loopback(&cfg.api_listen, "api_listen")?;
     let ui_listen = cfg.ui_listen.as_deref().map(|a| loopback(a, "ui_listen")).transpose()?;
     let mut tries = if restart::count() > 0 { 100 } else { 0 };
-    let listener = loop {
-        match tokio::net::TcpListener::bind(listen).await {
+    // Ours from here on, but open only once the node can answer: until then a client is refused and knows to wait.
+    let reserved = loop {
+        match port::reserve(listen) {
             // The program before this one is just ending.
             Err(_) if tries > 0 => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!("binding {listen}: {}", port::taken(listen)),
@@ -250,10 +251,12 @@ async fn run(path: &Path) -> Result<()> {
         tracing::info!("read-only UI on http://{addr}/ui");
         tokio::spawn(api::serve(l, api::ui_router(state.clone()), 64, std::future::pending()));
     }
-    tracing::info!("HTTP API on http://{} ({} envelopes stored)", cfg.api_listen, node.store.count()?);
+    let stored = node.store.count()?;
     let cap = api::max_connections(open_files);
     let hosts = api::allowed_hosts(listen);
     tracing::info!("API: at most {cap} connections at once ({open_files} open files allowed); Host {}", hosts.join(", "));
+    let listener = port::open(reserved, listen)?;
+    tracing::info!("HTTP API on http://{} ({stored} envelopes stored)", cfg.api_listen);
     api::serve(listener, api::guarded(api::router(state), hosts), cap, asked_to_stop()).await;
     // The other nodes hear it at once, so that live connections wait for this one instead of for its silence. Whatever
     // is still at work cannot hold this up: the store is whole at any moment.
