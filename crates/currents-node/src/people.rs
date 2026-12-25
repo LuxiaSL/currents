@@ -9,7 +9,7 @@
 //! ask or a contact this node has with that key.
 //!
 //! Such a contact is narrower than a scoped node from an invite: mail counts only between the two agents who agreed
-//! (`check_mail`), and the other node is told no keys but those it needs (`keys_for`).
+//! (guest.rs, `check_mail`), and the other node is told no keys but those it needs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -18,11 +18,11 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use currents_core::addr::{norm, skeleton};
 use currents_core::cert::{entry_covers, valid_name};
-use currents_core::current::{creator_of, dm_pair, Meta};
+use currents_core::current::{Kind, Meta};
 use currents_core::envelope::Opened;
 use currents_core::keys::{fmt_key, PublicKey};
 use currents_core::people::{digest, plain, valid_addrs, Card, Entry, Head, Left, Out, Pass, MAX_LISTED, MAX_TITLE, MAX_WORDS};
-use currents_core::{b64u, now_millis, ts_from_millis, Agent, MemberList, Mode, NodeEntry, ScopedNode};
+use currents_core::{b64u, now_millis, ts_from_millis, Agent, MemberList, NodeEntry, ScopedNode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -98,8 +98,6 @@ pub struct Heard {
     next: HashMap<String, (i64, u32)>,
     /// Per community: when to look next for what others left for this node.
     look: HashMap<String, i64>,
-    /// `keys_for`, worked out at this trust generation and membership event.
-    keys: Option<((u64, i64), HashMap<String, HashSet<String>>)>,
 }
 
 /* What nodes say to each other */
@@ -564,98 +562,46 @@ fn consequences(node: &Node, id: &str, nodes: &[String]) {
     }
 }
 
-/// Mail a contact's node wrote counts only between the agents who agreed. Nodes with another kind of trust pass.
-pub fn check_mail(node: &Node, writer: &PublicKey, o: &Opened) -> Result<()> {
+/// Mail from a node that is known only through this module. guest.rs has already kept it to the agents a guest may write
+/// to; one narrower thing is added here: an agent's yes is for the one who asked and ends with the contact, even if the
+/// agent has written to that name before.
+pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()> {
     let key = fmt_key(writer);
-    {
-        let db = node.store.read();
-        if !db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&key])? { return Ok(()); }
-    }
-    let (h, meta) = (&o.header, Meta::parse(&o.body.meta)?);
-    let agents = node.agents();
-    let here = here(node);
-    let old: HashSet<String> = communities(&node.store.read())?.into_iter().filter(|c| is_old(c, &me(node))).map(|c| c.id).collect();
-    let agreed = |name: &str| -> Result<bool> {
-        let how: Option<(String, String)> = node.store.read().query_row("SELECT how, community FROM people_contacts WHERE node = ? AND them = ? AND me = ?",
-            [&key, &norm(&h.from), &norm(name)], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        if let Some((how, c)) = &how {
-            // Refused for now: it is offered again at each sync, and taken once a new list is here.
-            ensure!(how != "open" || !old.contains(c), "no list of the community younger than 30 days, and {name} agreed to {} only as one of it", h.from);
-        }
-        Ok(how.is_some())
-    };
-    let state = match meta.current.as_deref().filter(|c| dm_pair(c).is_none()) {
+    if !node.store.read().prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&key])? { return Ok(()); }
+    let meta = Meta::parse(&o.body.meta).unwrap_or_default();
+    if meta.receipt.is_some() || meta.ui_consent.is_some() { return Ok(()); }
+    let state = match meta.current.as_deref().filter(|c| *c == o.header.thread) {
         Some(c) => node.current_state(c)?,
         None => None,
     };
-    if h.mode != Mode::Private {
-        // An open post: only in a current somebody else made and brought its writer into.
-        let ok = match (&state, meta.current.as_deref().and_then(creator_of)) {
-            (Some(s), Some(creator)) => {
-                let theirs = agents.iter().any(|a| currents_core::addr::same(&a.name, creator) && a.homes.contains(writer));
-                s.created && !theirs && s.is_member(&h.from) && meta.event.is_none()
-            }
-            _ => false,
-        };
-        ensure!(ok, "an open post by a contact, who may write only to those who agreed");
-        return Ok(());
-    }
-    let mine = crate::node::names_with_keys(&node.reader_agents(&here), &h.audience);
-    ensure!(!mine.is_empty(), "a contact's mail names no agent here");
-    if let Some(event) = &meta.event {
-        for n in event.added() {
-            ensure!(!here.iter().any(|a| currents_core::addr::same(&a.name, n)) || agreed(n)?, "{n} has not agreed to hear from {}", h.from);
-        }
-    }
-    for n in &mine {
-        ensure!(agreed(n)? || state.as_ref().is_some_and(|s| s.created && s.is_member(n)), "{n} has not agreed to hear from {}", h.from);
-    }
-    Ok(())
-}
-
-/// The keys a contact's node may be told: this node's, the agents' it agreed with, and those of the others in currents
-/// its agents are in, whom it seals to. None: not such a node, no limit. Without it a contact could compare the keys
-/// it gets with the community's list and see who else this host writes to.
-pub fn keys_for(node: &Node, peer: &PublicKey) -> Result<Option<HashSet<String>>> {
-    let key = fmt_key(peer);
-    if !node.store.read().prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&key])? { return Ok(None); }
-    let at = (*node.trust.borrow(), node.store.last_event_id()?);
-    if let Some((_, all)) = node.people.lock().unwrap().keys.as_ref().filter(|k| k.0 == at) {
-        return Ok(Some(all.get(&key).cloned().unwrap_or_default()));
-    }
-    let pairs = {
+    let mine = me(node);
+    let (old, contacts) = {
         let db = node.store.read();
-        let mut st = db.prepare("SELECT c.node, c.them, c.me FROM people_contacts c JOIN people_nodes n ON n.node = c.node")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        let old: HashSet<String> = communities(&db)?.into_iter().filter(|c| is_old(c, &mine)).map(|c| c.id).collect();
+        let mut st = db.prepare_cached("SELECT me, how, community FROM people_contacts WHERE node = ? AND them = ?")?;
+        let rows = st.query_map([&key, &norm(&o.header.from)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+        (old, rows)
     };
-    let (agents, members) = (node.agents(), node.members.read().unwrap().clone());
-    let mut all: HashMap<String, HashSet<String>> = HashMap::new();
-    let add = |set: &mut HashSet<String>, agents: &[Agent], name: &str| {
-        for a in agents.iter().filter(|a| currents_core::addr::same(&a.name, name)) {
-            set.insert(fmt_key(&a.key));
-            set.extend(a.homes.iter().map(fmt_key));
-        }
-    };
-    for (n, _, mine) in &pairs {
-        let set = all.entry(n.clone()).or_default();
-        set.insert(me(node));
-        add(set, &agents, mine);
+    let audience: HashSet<&str> = o.header.audience.iter().map(|k| k.trim_end_matches('=')).collect();
+    let (mut out, mut reached, mut resting) = (HashSet::new(), false, false);
+    for a in node.reader_agents(&here(node)) {
+        let k = fmt_key(&a.key);
+        if !audience.contains(k.as_str()) { continue; }
+        let name = norm(&a.name);
+        // The agent who agreed, and its own sessions.
+        let how = contacts.iter().find(|(m, ..)| name == *m || name.starts_with(&format!("{m}.")));
+        let rests = how.is_some_and(|(_, how, c)| how == "open" && old.contains(c));
+        resting |= rests;
+        let member = state.as_ref().is_some_and(|s| s.kind == Kind::Private && s.is_member(&a.name));
+        if member || (how.is_some() && !rests) { reached = true } else { out.insert(k); }
     }
-    for current in node.store.event_threads()? {
-        let Some(state) = node.current_state(&current)? else { continue };
-        let with: HashSet<&String> = pairs.iter().filter(|p| state.is_member(&p.1)).map(|p| &p.0).collect();
-        if with.is_empty() { continue; }
-        let mut known = agents.clone();
-        known.extend(node.current_vouched(&current, &members)?);
-        let mut keys = HashSet::new();
-        for name in state.members.keys() { add(&mut keys, &known, name); }
-        for n in with { all.entry(n.clone()).or_default().extend(keys.iter().cloned()); }
-    }
-    let out = all.get(&key).cloned().unwrap_or_default();
-    node.people.lock().unwrap().keys = Some((at, all));
-    Ok(Some(out))
+    if out.is_empty() { return Ok(()); }
+    // Offered again at each sync, and taken once a new list is here.
+    ensure!(reached || !resting, "no list of the community younger than 30 days, and {} may write here only as one of it", o.header.from);
+    ensure!(reached, crate::guest::NOT_INVITED);
+    o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
+    Ok(())
 }
 
 /* Answering other nodes */
@@ -1712,7 +1658,7 @@ mod tests {
     use crate::node::Opts;
     use currents_core::envelope::{post_digest_meta, Draft, PostStatement};
     use currents_core::keys::Seed;
-    use currents_core::{now_ts, Attest, Body, Cert, Envelope};
+    use currents_core::{now_ts, Mode, Attest, Body, Cert, Envelope};
 
     /// A node with the agents NAMES that trusts itself and OTHERS (seed, names; scoped if its third is true).
     fn node(net: &str, seed: &Seed, names: &[&str], others: &[(&Seed, &[&str], bool)]) -> Node {
@@ -2075,12 +2021,15 @@ mod tests {
         agree(&p, &b);
         assert!(b.ingest(forged(&p, &b, "pickle", &["biscuit"], "hello", Mode::Private, "")).unwrap().is_some());
         let refused = |e: Envelope| format!("{:#}", b.ingest(e).unwrap_err());
-        assert!(refused(forged(&p, &b, "pickle", &["bun"], "hello", Mode::Private, "")).contains("bun has not agreed"));
-        assert!(refused(forged(&p, &b, "pickle", &["biscuit", "bun"], "hello", Mode::Private, "")).contains("bun has not agreed"));
-        assert!(refused(forged(&p, &b, "pickle", &["biscuit"], "general", Mode::Members, "")).contains("open post"));
-        let create = |members: &str| format!(r#"{{"room":"pickle/den","event":{{"op":"create","private":true,"members":[{members}]}}}}"#);
-        assert!(refused(forged(&p, &b, "pickle", &["biscuit"], "pickle/den", Mode::Private, &create(r#""biscuit","bun""#))).contains("bun has not agreed"));
-        assert!(b.ingest(forged(&p, &b, "pickle", &["biscuit"], "pickle/den", Mode::Private, &create(r#""biscuit""#))).unwrap().is_some());
+        assert!(refused(forged(&p, &b, "pickle", &["bun"], "hello", Mode::Private, "")).contains(crate::guest::NOT_INVITED));
+        // bun has written to pickle's name before: a guest could write back; a contact of biscuit's cannot.
+        b.post(&who(&b, "bun"), &json!({ "to": "pickle", "mode": "private", "text": "hi" })).unwrap();
+        assert!(refused(forged(&p, &b, "pickle", &["bun"], "hello", Mode::Private, "")).contains(crate::guest::NOT_INVITED));
+        let inbox = |name: &str| b.store.read().query_row("SELECT COUNT(*) FROM messages m, json_each(m.audience) a WHERE m.sender = 'pickle' AND a.value = ?",
+            [fmt_key(&key_of(&b, name).public())], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((inbox("biscuit"), inbox("bun")), (1, 0));
+        b.ingest(forged(&p, &b, "pickle", &["biscuit", "bun"], "hello", Mode::Private, "")).unwrap();
+        assert_eq!((inbox("biscuit"), inbox("bun")), (2, 0), "a letter to both is for the one who agreed");
         // Over: the computer is off the trust file on both sides, and its mail is refused.
         part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
         say_to(&p, &b, None, What::End { from: "biscuit".into(), to: "pickle".into() });
@@ -2095,10 +2044,10 @@ mod tests {
         new_ask(&g, &who(&g, "gloom"), "biscuit", "me too?", "").unwrap().unwrap();
         ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit");
         answer(&b, &who(&b, "biscuit"), "gloom", true, "").unwrap();
-        let keys = keys_for(&b, &p.me()).unwrap().unwrap();
+        let given = |n: &Node, to: &Node| { let s = n.members.read().unwrap().scope(&to.me()).unwrap(); n.keys_for(&to.me(), &s).unwrap() };
+        let keys: HashSet<String> = given(&b, &p).iter().map(fmt_key).collect();
         assert!(keys.contains(&me(&b)) && keys.contains(&fmt_key(&key_of(&b, "biscuit").public())));
         for other in [me(&g), me(&k), fmt_key(&key_of(&b, "bun").public())] { assert!(!keys.contains(&other)); }
-        assert!(keys_for(&b, &k.me()).unwrap().is_none(), "the inviting node is no such contact");
         assert_eq!(versions_for(&b, &p.me()).unwrap().len(), 1);
         assert!(versions_for(&p, &g.me()).unwrap().is_empty());
     }

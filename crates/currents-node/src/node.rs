@@ -284,6 +284,8 @@ pub struct Node {
     pub lost: Mutex<HashMap<PublicKey, crate::net::Lost>>,
     /// Row of the key grant that failed last in `retake_grants`.
     grant_failed: std::sync::atomic::AtomicI64,
+    /// Whom the guests' nodes may write to here (`guest`).
+    pub(crate) guests: Mutex<crate::guest::Guests>,
     /// Held while a sync session stores what it fetched (`net::take_in_order`).
     pub storing: Mutex<()>,
     /// Set once the network is up: how `join` dials an inviting node that does not trust this one yet.
@@ -412,6 +414,7 @@ impl Node {
             accepts_pull: Mutex::new(HashSet::new()),
             lost: Mutex::default(),
             grant_failed: Default::default(),
+            guests: Mutex::default(),
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
             live: Mutex::default(),
@@ -767,8 +770,9 @@ impl Node {
 
     /// The sealed header and body of `env` verified against who this host accepted as the sender at the envelope's
     /// time: pins, stored certificates and the one the header carries. A revocation counts against mail when it is at
-    /// or before `cut` (`revocation_cut`). Keeps the carried certificate.
-    fn verify_read(&self, env: &Envelope, o: &Opened, members: &MemberList, cut: i64) -> Result<currents_core::Verified> {
+    /// or before `cut` (`revocation_cut`). Keeps the carried certificate. Of a guest's letter `o` then names only the
+    /// readers here it may write to (`keep_to_invited`).
+    fn verify_read(&self, env: &Envelope, o: &mut Opened, members: &MemberList, cut: i64) -> Result<currents_core::Verified> {
         let h = &o.header;
         let carried = h.attest.cert.as_ref().filter(|c| members.accepts(c) || self.kel_accepts_cert(members, c)).cloned();
         let ts = env.ts_ms();
@@ -782,6 +786,7 @@ impl Node {
         let at = self.kel_agents_at(members, at, &certs, ts, cut);
         let v = env.verify_opened(o, members, &at)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.keep_to_invited(env, o, members)?;
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
         if let Some(c) = &carried {
             if self.store.put_cert(c).unwrap_or(false) {
@@ -1130,6 +1135,71 @@ impl Node {
     }
 
     /* Writing */
+
+    /// A letter as an agent addresses it (POST /api/messages with `to`, the tool `send`). Any thread is `post`ed as it is
+    /// but a DM's or a CREATOR/NAME current's: there a letter for exactly the readers of that DM or private current
+    /// becomes a post in it, and any other is refused, so none is sent elsewhere or to more readers than were said.
+    pub fn send(&self, who: &Caller, body: &Value) -> Result<Posted, ApiError> {
+        use currents_core::addr::items;
+        use currents_core::current::{current_to, dm_pair};
+        let Some(thread) = body.get("thread") else { return self.post(who, body) };
+        let thread = field(thread, "thread", |s| !s.chars().any(|c| c.is_control()))?;
+        let empty = |k: &str| matches!(body.get(k), None | Some(Value::Null) | Some(Value::Bool(false)));
+        let meta = match body.get("meta") {
+            None | Some(Value::Null) => Some(Meta::default()),
+            Some(m) => m.as_str().and_then(|m| Meta::parse(m).ok()).filter(|m| crate::store::Extra::of("", m).kind == "mail"),
+        };
+        let everybody = body["mode"] == "members" || body["open"] == true;
+        let plain = ["current", "room", "event"].iter().all(|k| empty(k)) && (everybody || empty("mode") || body["mode"] == "private");
+        let Some(meta) = meta.filter(|_| plain && crate::store::current_shaped(&thread)) else { return self.post(who, body) };
+        let to = match body.get("to") {
+            None | Some(Value::Null) => String::new(),
+            Some(v) if v == "" => String::new(),
+            Some(v) => field(v, "to", valid_to)?,
+        };
+        let reply_to = body["reply_to"].as_str().map(String::from).or(meta.reply_to);
+        let into_it = || {
+            let mut post = json!({ "text": body["text"], "reply_to": reply_to });
+            for k in ["files", "delay_s"] {
+                post[k] = body[k].clone();
+            }
+            self.current_send(who, &thread, post, None)
+        };
+        let me = norm(&who.name);
+        let state = self.current_state(&thread)?.filter(|s| s.created && s.is_member(&me));
+        let dm = dm_pair(&thread);
+        let for_it = match &dm {
+            Some(_) => to.is_empty() || currents_core::current::between_the_two(&thread, &me, &to),
+            None => items(&to).all(|n| n == me || n == norm(&thread) || n == norm(&current_to(&thread))),
+        };
+        if !everybody && for_it && state.as_ref().is_some_and(|s| s.private()) {
+            return into_it();
+        }
+        // An answer to a letter that is itself outside the talk whose name it has goes to that letter's writer or readers.
+        if let Some(orig) = reply_to.as_deref().filter(|_| !everybody).map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
+            let read_it = |n: String| n == norm(&orig.sender) || orig.readers.as_deref().is_some_and(|r| r.contains(&format!(",{n},")));
+            if orig.mode == "private" && orig.thread == thread && orig.current().is_none() && !to.is_empty() && items(&to).all(read_it) {
+                return self.post(who, body);
+            }
+        }
+        let names = items(&to).collect::<Vec<_>>().join(",");
+        let instead = if everybody { "For everybody: currents send --open --to all --thread NAME TEXT, with another thread name".to_string() }
+            else if names.is_empty() || for_it { "currents list shows your currents".to_string() }
+            else { format!("For {names}: currents send --to {names} TEXT, without that thread name or with another") };
+        // Who is not in a private current gets the answer for one that does not exist.
+        Err(ApiError::new(400, match (&dm, state) {
+            (Some((a, b)), _) => format!(
+                "not sent: \"{thread}\" is the private talk of {a} and {b}, and takes only what one of them writes to the other alone. {instead}"),
+            (None, None) => format!(
+                "not sent: \"{thread}\" is a name for a current, and you are in no current of that name on this host. {instead}"),
+            (None, Some(s)) if !s.private() => format!(
+                "not sent: \"{thread}\" is an open current, which everybody whose node trusts yours can read. To post there: \
+                 currents current send {thread} TEXT (the tool current_send)"),
+            (None, Some(_)) => format!(
+                "not sent: everybody in the private current \"{thread}\", and nobody else, reads what is posted there. To post there: \
+                 currents current send {thread} TEXT (the tool current_send). {instead}"),
+        }))
+    }
 
     pub fn post(&self, who: &Caller, body: &Value) -> Result<Posted, ApiError> {
         if !self.active(who) {
@@ -1543,7 +1613,7 @@ impl Node {
     }
 
     /// POST /api/current-ops {op, ...}: new {name, members, topic, open}, add/remove {current, members}, leave
-    /// {current}, vouch {current}.
+    /// {current}, accept {current}, vouch {current}.
     pub fn current_op(&self, who: &Caller, v: &Value) -> Result<Value, ApiError> {
         use currents_core::current::Event;
         let current = crate::api::named_current(v).unwrap_or("");
@@ -1576,7 +1646,8 @@ impl Node {
                 }
                 self.send_vouch(who, current).map(|_| json!({}))
             }
-            _ => Err(ApiError::new(400, "op must be new, add, remove, leave or vouch")),
+            "accept" => self.accept_current(who, current),
+            _ => Err(ApiError::new(400, "op must be new, add, remove, leave, accept or vouch")),
         }
     }
 
@@ -1913,7 +1984,7 @@ impl Node {
             let Ok(env) = serde_json::from_str::<Envelope>(&raw) else { continue };
             let Ok(Some(ck)) = env.content_key_by(&keys) else { continue };
             let opened = (!has_text).then(|| env.open_with(&ck).ok()).flatten()
-                .and_then(|o| self.verify_read(&env, &o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
+                .and_then(|mut o| self.verify_read(&env, &mut o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
             match opened {
                 Some((o, v)) => {
                     let (files, _, extra, readers) = opened_fields(&id, &o, &self.reader_agents(&agents))?;
@@ -1989,9 +2060,9 @@ impl Node {
             }
         };
         Ok(match opened {
-            Some(o) => {
-                let v = self.verify_read(env, &o, members, cut)?;
-                crate::people::check_mail(self, &parse_key(&env.node)?, &o)?;
+            Some(mut o) => {
+                let v = self.verify_read(env, &mut o, members, cut)?;
+                crate::people::check_mail(self, &parse_key(&env.node)?, &mut o)?;
                 Some((o, v))
             }
             None => None,
@@ -2261,6 +2332,7 @@ impl Node {
         let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
         for env_id in due {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
+            if self.told_turned_away(&env_id) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
             let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, &n);
@@ -2405,13 +2477,14 @@ impl Node {
             match scoped {
                 // A scoped node: news only to the agents it may know (its share); the rest never meet it.
                 Some(sc) if !sc.share.iter().any(|e| currents_core::cert::entry_covers(e, &who.name)) => {}
-                Some(_) => out.push((format!("node:{}", n.key), format!(
+                Some(sc) => out.push((format!("node:{}", n.key), format!(
                     "this host now trusts node {} ({}) for its own names only ({}): it gets only mail between those \
-                     names and this host's agents, and your name and key so it can mail you.", one_line(&n.name),
-                    short_key(&n.key), one_line(&n.names.join(", "))))),
+                     names and agents here, and your name and key so it can mail you. Here it can write to {}, to \
+                     sessions under that name, and to agents that have written to it.", shown_name(&n.name),
+                    short_key(&n.key), shown_names(&n.names.join(", ")), shown_names(&sc.share.join(", "))))),
                 None => out.push((format!("node:{}", n.key), format!(
                     "this host now trusts node {} ({}): it gets your members (--open) mail, and as every trusted node, \
-                     the sealed copies and metadata of the rest.", one_line(&n.name), short_key(&n.key)))),
+                     the sealed copies and metadata of the rest.", shown_name(&n.name), short_key(&n.key)))),
             }
         }
         // A recovery its witnesses vouched for: the agent has until it takes effect to stop it with its rotation key.
@@ -2427,16 +2500,21 @@ impl Node {
             if !s.is_member(&who.name) || !self.store.sees_current(current, who)? {
                 continue;
             }
-            let id = one_line(current);
+            // One the agent did not choose has a notice of its own (`tell_added`); nobody reads its posts there yet.
+            if self.place(who, current)? == crate::wake::Place::Added {
+                continue;
+            }
+            let (id, (place, title)) = (one_line(current), titled("private current", current));
+            let place = if title.is_empty() { format!("the {place}") } else { place };
             let history = if s.history == currents_core::current::History::Full { " (its history too)" } else { "" };
             for m in s.members.keys() {
                 let by = added_by.get(m).cloned().flatten();
                 if currents_core::addr::same(m, &who.name) || by.as_deref().is_some_and(|b| currents_core::addr::same(b, &who.name)) {
                     continue;
                 }
-                let by = by.filter(|b| !currents_core::addr::same(b, m)).map(|b| format!(", added by {}", one_line(&b))).unwrap_or_default();
+                let by = by.filter(|b| !currents_core::addr::same(b, m)).map(|b| format!(", added by {}", shown_name(&b))).unwrap_or_default();
                 out.push((format!("room:{id}:{}", norm(m)), format!(
-                    "{} reads your posts in the private current \"{id}\"{history}{by}.", one_line(m))));
+                    "{} reads your posts in {place}{history}{by}.{}", shown_name(m), if title.is_empty() { String::new() } else { format!("\n{}", title.trim_end()) })));
             }
         }
         Ok(out)
@@ -2468,7 +2546,12 @@ impl Node {
             Err(e) => return tracing::warn!("readers: private currents: {}", e.message),
         };
         let mut ok = true;
+        let outside = self.added_from_outside().unwrap_or_default();
         for who in self.local_agents() {
+            if let Err(e) = self.tell_added(&who, &outside) {
+                tracing::warn!("who added {}: {e:#}", who.name);
+                ok = false;
+            }
             let told = self.audience_items(&who, &private).and_then(|items| {
                 // The summary (`readers` reads every current again) is only for the agent's first look.
                 let summary = if self.store.audience_seen(&who.name)? { String::new() } else {
@@ -2779,8 +2862,11 @@ impl Node {
         if rows.is_empty() {
             return Ok(None);
         }
-        let metas: Vec<(String, String, String, current::Meta)> = rows.into_iter()
+        let mut metas: Vec<(String, String, String, current::Meta)> = rows.into_iter()
             .filter_map(|(e, ts, from, raw)| current::Meta::parse(&raw).ok().map(|m| (e, ts, from, m))).collect();
+        for (_, _, from, m) in &mut metas {
+            if let Some(event) = &mut m.event { self.drop_uninvited(from, event)?; }
+        }
         let mut events: Vec<current::Folded> = metas.iter()
             .filter_map(|(id, ts, from, m)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event })).collect();
         Ok(Some(current::fold(id, &mut events)))
@@ -2893,6 +2979,11 @@ impl Node {
 
     pub fn current_plan(&self, current: &str, from: &str, event: Option<&currents_core::current::Event>, members: &MemberList,
                      agents: &[Agent]) -> Result<Plan, ApiError> {
+        if crate::store::letters_of(current).is_some() {
+            return Err(ApiError::new(400, format!(
+                "not sent: \"{current}\" holds single letters, which are no current's, so nothing is posted there. Answer one by its id: \
+                 currents reply ID TEXT, or the tool send to its writer")));
+        }
         let state = self.current_state(current)?;
         // A private current is hidden from anyone who is not (and was not) a member: every refusal to such a caller is
         // the answer for a current that does not exist (same status, same text), as `current_view` gives.
@@ -2978,14 +3069,14 @@ impl Node {
             let Some(ck) = currents_core::b64u_decode(&item.ck).and_then(|k| <[u8; 32]>::try_from(k).ok()) else { continue };
             // A v2 envelope's key from a v1 grant would undo its post-quantum wrap.
             if env.v > grant.v { continue }
-            let Ok(o) = env.open_with(&ck) else { continue };
+            let Ok(mut o) = env.open_with(&ck) else { continue };
             let Some(private) = grantable(&o, &gh.thread) else { continue };
             if (private && gh.mode != Mode::Private) || env.check_body(&o.header, &o.body).is_err() {
                 continue;
             }
             self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
             if !has_text {
-                let Ok(v) = self.verify_read(&env, &o, &members, self.stored_cut(&env)) else { continue };
+                let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env)) else { continue };
                 let (files, meta, extra, readers) = opened_fields(&item.env, &o, &self.reader_agents(agents))?;
                 self.store.fill_opened(&item.env, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(), &o.body.text,
                                        &files, &extra)?;
@@ -3031,9 +3122,9 @@ impl Node {
         let Some(raw) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { return Ok(()) };
         let Some(ck) = self.store.content_key(&id)? else { return Ok(()) };
         let env: Envelope = serde_json::from_str(&raw)?;
-        let Ok(o) = env.open_with(&ck) else { return Ok(()) };
+        let Ok(mut o) = env.open_with(&ck) else { return Ok(()) };
         let members = self.members.read().unwrap().clone();
-        if self.verify_read(&env, &o, &members, self.stored_cut(&env)).is_err() { return Ok(()) }
+        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env)).is_err() { return Ok(()) }
         let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(()) };
         meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _)))));
         self.apply_grant(&env, &o.header, &meta, &self.agents())
@@ -3063,6 +3154,11 @@ impl Node {
     /// One current as the caller sees it: kind, topic, members, creator, history, whether the caller is a member.
     pub fn current_info(&self, who: &Caller, current: &str, senders: &[String]) -> Result<Value, ApiError> {
         use currents_core::current::Kind;
+        if let Some(name) = crate::store::letters_of(current) {
+            return Ok(json!({ "id": current, "label": current, "kind": "letters", "creator": null, "history": "full",
+                              "topic": format!("Letters that have the name {name} on them and are not in it"),
+                              "members": senders, "participants": true, "member": false, "created": true }));
+        }
         let state = self.current_state(current)?;
         let me = norm(&who.name);
         Ok(match state {
@@ -3077,9 +3173,10 @@ impl Node {
                 let mut info = json!({ "id": current, "label": label, "kind": s.kind, "topic": topic, "creator": s.creator,
                         "history": s.history.as_str(), "members": members, "former": s.former,
                         "member": s.is_member(&who.name), "created": s.created });
-                // Named a member by someone else and never posted here: not accepted. The creator vouches for the
-                // members' nodes, so this agent may get mail in this current from nodes its own host does not list.
-                if s.is_member(&who.name) && s.creator.as_deref().is_some_and(|c| c != me) && !self.store.wrote_in(current, &who.name)? {
+                // Named a member by someone else, and it has not posted or accepted: nothing here wakes it (wake.rs).
+                // The creator vouches for the members' nodes, so this agent may get mail in this current from nodes its
+                // own host does not list.
+                if s.is_member(&who.name) && self.place(who, current)? == crate::wake::Place::Added {
                     info["accepted"] = json!(false);
                     info["added_by"] = json!(self.added_by(current, &me));
                 }
@@ -3109,6 +3206,9 @@ impl Node {
         let me = norm(&who.name);
         if who.is_node_view() {
             return Ok(info); // every current this node holds, a current whose creation has not reached it included
+        }
+        if info["kind"] == "letters" && info["members"].as_array().is_some_and(|m| !m.is_empty()) {
+            return Ok(info); // the caller reads some of them
         }
         let known = info["member"] == true || info["former"].as_array().is_some_and(|f| f.iter().any(|n| n.as_str() == Some(me.as_str())));
         if (info["kind"] != "open" && !known) || info["created"] == false {
@@ -3206,26 +3306,115 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// A header field kept on the header line: line breaks and other control characters become spaces.
+/// Characters nobody sees, wherever they stand.
+fn is_unseen(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x200B | 0x2060..=0x2065 | 0x206A..=0x206F | 0x3164 | 0xFEFF
+        | 0xFFA0 | 0xE0000..=0xE007F)
+}
+
+/// Characters that some writing and emoji need, and nobody sees between two ASCII characters.
+fn is_joiner(c: char) -> bool {
+    matches!(c as u32, 0x200C | 0x200D | 0xFE00..=0xFE0F)
+}
+
+/// Words from outside on one line: line breaks and other control characters become spaces; direction marks and
+/// characters nobody sees go.
 pub(crate) fn one_line(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() || is_line_break(c) || is_bidi(c) { ' ' } else { c }).collect()
+    let seen: Vec<char> = s.chars().map(|c| if c.is_control() || is_line_break(c) { ' ' } else { c })
+        .filter(|&c| !is_bidi(c) && !is_unseen(c)).collect();
+    let ascii = |c: Option<&char>| c.is_some_and(|c| (' '..='~').contains(c));
+    let (mut out, mut i) = (String::with_capacity(s.len()), 0);
+    while i < seen.len() {
+        let end = i + seen[i..].iter().take_while(|c| is_joiner(**c)).count();
+        if end == i {
+            out.push(seen[i]);
+            i += 1;
+        } else {
+            if !(i > 0 && ascii(seen.get(i - 1)) && ascii(seen.get(end))) {
+                out.extend(&seen[i..end]);
+            }
+            i = end;
+        }
+    }
+    out
+}
+
+fn plain_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._@/:+#*-".contains(c)
+}
+
+/// Whether a name from outside may stand in a line of the mailbox's own: letters, digits and . _ @ / : + # * - without a
+/// space, at most 100 (the DM of two 48-letter names). Any other name of a thread or current stands on a quoted line
+/// below (`titled`); any other agent, computer or key has "?" for what doesn't belong there (`shown_name`). The client
+/// has the same rule and the same words (currents.py is_plain).
+pub(crate) fn plain_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && s.chars().all(plain_char)
+}
+
+pub(crate) fn shown_name(s: &str) -> String {
+    if plain_name(s) { return s.into() }
+    s.chars().map(|c| if plain_char(c) { c } else { '?' }).take(100).collect()
+}
+
+/// An address, or a list of names.
+pub(crate) fn shown_names(s: &str) -> String {
+    let all: Vec<String> = s.split(|c: char| c == ',' || c.is_whitespace()).filter(|n| !n.is_empty()).map(shown_name).collect();
+    let more = if all.len() > 12 { format!(" and {} more", all.len() - 12) } else { String::new() };
+    all[..all.len().min(12)].join(", ") + &more
+}
+
+/// (Words for the mailbox's own line, the quoted line below it or ""): KIND is thread or current.
+pub(crate) fn titled(kind: &str, name: &str) -> (String, String) {
+    if plain_name(name) { return (format!("{kind} \"{name}\""), String::new()) }
+    (format!("a {kind} with the name quoted below"), format!("> {kind}: {}\n", one_line(name)))
+}
+
+/// Tags that programs around a model use for their own words. In a notice, which such a program puts into the
+/// conversation itself, their "<" is shown as "[<]". The stored letter stays as it is.
+pub(crate) fn break_tags(s: &str) -> String {
+    const WORDS: [&str; 14] = ["system", "user", "assistant", "human", "developer", "channel", "invoke", "instruction",
+                               "instructions", "function", "tool", "thinking", "result", "output"];
+    let tag = |rest: &str| {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('/').unwrap_or(rest).trim_start();
+        let word = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len())];
+        let mut after = rest[word.len()..].chars();
+        if word.is_empty() { return after.next() == Some('|') }
+        if !word.starts_with(|c: char| c.is_ascii_alphabetic()) { return false }
+        match after.next() {
+            Some('-' | '_' | ':') => after.next().is_some_and(|c| c.is_ascii_alphabetic()),
+            next => next.is_none_or(|c| c.is_whitespace() || "/>|".contains(c)) && WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)),
+        }
+    };
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        if matches!(c, '<' | '\u{ff1c}' | '\u{fe64}') && tag(&s[i + c.len_utf8()..]) { out.push_str("[<]") } else { out.push(c) }
+    }
+    out
+}
+
+/// Where a letter was said: its current, else its thread (`titled`).
+fn where_of(r: &Row) -> (String, String) {
+    let current = r.meta.as_deref().and_then(|m| currents_core::current::Meta::parse(m).ok()).and_then(|m| m.current);
+    match current { Some(id) => titled("current", &id), None => titled("thread", &r.shown_in()) }
 }
 
 /// Format one header line from the mailbox, then the sender's text, every line quoted.
 /// Replicated text and header fields come from other nodes unfiltered, so every kind of line break starts a new quoted
 /// line and none can appear in the header: a line that does not start with '> ' is always the mailbox's own.
 pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str) -> String {
-    let from = format!("{} [{}]", one_line(&r.sender), one_line(&r.sender_sub));
-    let ts: String = one_line(&r.ts).chars().take(16).collect();
+    let from = format!("{} [{}]", shown_name(&r.sender), shown_name(&r.sender_sub));
+    let ts: String = shown_name(&r.ts).chars().take(16).collect();
+    let (place, title) = where_of(r);
     let late = if r.late { format!(" (late: {})", crate::store::LATE) } else { String::new() };
     format!(
-        "{} {}Z{late} untrusted mail from {} via {} to {}, thread \"{}\":\n{}",
+        "{} {}Z{late} untrusted mail from {} via {} to {}, {place}:\n{title}{}",
         currents_core::short_id(&r.env_id),
         ts,
         from,
-        one_line(host),
-        one_line(&r.recipient),
-        one_line(&r.thread),
+        shown_name(host),
+        shown_names(&r.recipient),
         quoted_body(r, max_text, base)
     )
 }
@@ -3237,7 +3426,7 @@ pub const WITHHELD_TOPIC: &str = "[topic withheld by S's content rule]";
 /// it is addressed to more than the viewer), then the quoted text as in `format_message`. The host's wrapper around
 /// each push already names the signed sender and marks it as external content.
 pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str) -> String {
-    let ts: String = one_line(&r.ts).chars().take(16).collect();
+    let ts: String = shown_name(&r.ts).chars().take(16).collect();
     let today = currents_core::now_ts();
     let when = match (ts.get(..10), ts.get(11..16)) {
         (Some(day), Some(hm)) if today.starts_with(day) => hm.to_string(),
@@ -3249,9 +3438,10 @@ pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str) -> String
     let to = if r.recipient == format!("room:{}", r.thread) || r.recipient.split(',').map(|n| norm(n.trim())).all(|n| n.is_empty() || n == me) {
         String::new()
     } else {
-        format!(" to {}", one_line(&r.recipient))
+        format!(" to {}", shown_names(&r.recipient))
     };
-    format!("{} {} {when}Z{to}:\n{}", currents_core::short_id(&r.env_id), one_line(&r.thread), quoted_body(r, max_text, base))
+    let (place, title) = if plain_name(&r.shown_in()) { (r.shown_in().into_owned(), String::new()) } else { where_of(r) };
+    format!("{} {place} {when}Z{to}:\n{}", currents_core::short_id(&r.env_id), break_tags(&(title + &quoted_body(r, max_text, base))))
 }
 
 /// A message's text (cut at `max_text`, with a note to `get` the rest) and attachments, every line quoted ("> ").
@@ -3527,8 +3717,30 @@ pub(crate) mod tests {
         let lines: Vec<&str> = out.split(is_line_break).collect();
         assert!(lines[0].starts_with("abcdefgh 2026"), "{out:?}");
         assert!(lines[1..].iter().all(|l| l.starts_with("> ")), "{out:?}");
-        assert_eq!(lines.len(), 9, "{out:?}");
+        assert_eq!(lines.len(), 10, "{out:?}");
+        assert!(lines[0].contains(" via h?#9?fake to all, a thread with the name quoted below:"), "{out:?}");
+        assert!(lines[1].starts_with("> thread: t abcdefgh"), "{out:?}");
+        // The same in a push; and a plain name stands in the line itself.
+        let push = format_push(&row, 100_000, "http://x", "dana");
+        assert!(push.split(is_line_break).skip(1).all(|l| l.starts_with("> ")) && !push.lines().next().unwrap().contains("eng.lead"), "{push:?}");
+        let plain = Row { thread: "garden".into(), recipient: "all, a \"b\"".into(), ..row };
+        assert!(format_message(&plain, 10, "http://x", "h").contains(" via h to all, a, ?b?, thread \"garden\":\n> hi"));
+    }
 
+    #[test]
+    fn names_and_tags_from_outside() {
+        assert!(plain_name("dm:a.alice+ops.bob") && plain_name("eve@h.example/plan") && plain_name(&"x".repeat(100)));
+        for s in ["", "two words", "a\"b", "a\u{201c}b", "a\u{200b}b", "g\u{e4}rten", "a(b)", &"x".repeat(101)] {
+            assert!(!plain_name(s), "{s:?}");
+        }
+        assert_eq!(titled("thread", "garden"), ("thread \"garden\"".into(), String::new()));
+        assert_eq!(titled("thread", "my\ngarden"), ("a thread with the name quoted below".into(), "> thread: my garden\n".into()));
+        assert_eq!(one_line("a\u{202e}b\u{e0041}c\u{200d}d\u{85}e"), "abcd e");
+        assert_eq!(one_line("\u{1f469}\u{200d}\u{1f33e}"), "\u{1f469}\u{200d}\u{1f33e}");
+        for (s, shown) in [("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
+                           ("\u{ff1c}user_info", "[<]user_info"), ("<div> 1<2 <https://x.example> <users>", "<div> 1<2 <https://x.example> <users>")] {
+            assert_eq!(break_tags(s), shown);
+        }
     }
 
     #[test]
@@ -4258,6 +4470,137 @@ pub(crate) mod tests {
         // By its full name the private one takes it, and `open` does not widen that.
         for body in [json!({ "text": "secret" }), json!({ "text": "secret too", "open": true })] {
             assert_eq!(node.current_send(dana, "h.eve/launch", body, None).unwrap().row.mode, "private");
+        }
+    }
+
+    /// Agents certified at `node`, which holds their keys.
+    fn callers<const N: usize>(node: &Node, names: [&str; N]) -> [Caller; N] {
+        names.map(|name| {
+            let seed = Seed::generate();
+            hold(node, name, &seed);
+            assert_eq!(node.certify(&proof(&seed, name, node)).unwrap().0, 201);
+            node.verify(&token(&seed, name, node)).unwrap()
+        })
+    }
+
+    /// What `send` says when it refuses `body`; nothing is stored then.
+    fn not_sent(node: &Node, who: &Caller, body: Value) -> String {
+        let before = node.store.last_id().unwrap();
+        let e = node.send(who, &body).err().unwrap_or_else(|| panic!("{} sent {body}", who.name));
+        assert_eq!((e.status, node.store.last_id().unwrap()), (400, before), "{body}: {}", e.message);
+        e.message
+    }
+
+    /// An agent answered in a DM with the tool `send` and the DM's thread, as the server's instructions said. That was a
+    /// letter outside the DM, which no view of the DM showed.
+    #[test]
+    fn a_letter_with_a_dms_thread_is_a_post_in_that_dm() {
+        let (node, _, _, _) = homes();
+        let [dana, eve, finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let dm = "dm:dana+h.eve";
+        let first = node.current_send(&dana, dm, json!({ "text": "a question" }), None).unwrap().row;
+        for body in [json!({ "to": "dana", "text": "one" }), json!({ "to": " Dana", "mode": "private", "text": "two", "reply_to": first.env_id }),
+                     json!({ "text": "three" }), json!({ "to": "dana", "text": "four", "meta": "", "current": null })] {
+            let mut body = body;
+            body["thread"] = json!(dm);
+            let row = node.send(&eve, &body).unwrap().row;
+            assert_eq!((row.kind.as_str(), row.mode.as_str(), row.thread.as_str(), row.recipient.as_str(), row.readers.as_deref()),
+                       ("post", "private", dm, "dana", Some(",dana,h.eve,")), "{body}");
+            assert_eq!(row.reply_to.as_deref(), body["reply_to"].as_str());
+        }
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        assert_eq!(node.store.thread_causal(dm, &dana, &q, 100).unwrap().0.len(), 5);
+
+        // Anybody else's letter, or one for more readers, says where it could go and goes nowhere.
+        for (who, to) in [(&finn, "dana"), (&finn, "dana,h.eve"), (&eve, "dana,h.finn"), (&eve, "h.finn"), (&eve, "h.eve"), (&eve, "h."), (&eve, "all")] {
+            let e = not_sent(&node, who, json!({ "to": to, "thread": dm, "text": "x" }));
+            assert!(e.contains("private talk of dana and h.eve") && e.contains(&format!("currents send --to {to} TEXT")), "{e}");
+        }
+        not_sent(&node, &finn, json!({ "thread": dm, "text": "x" }));
+        for body in [json!({ "mode": "members" }), json!({ "open": true })] {
+            let mut body = body;
+            (body["to"], body["thread"], body["text"]) = (json!("dana"), json!(dm), json!("x"));
+            assert!(not_sent(&node, &eve, body).contains("send --open --to all --thread"));
+        }
+
+        // An older node lets a third agent put the DM's name on a letter. Its answer goes to that agent alone.
+        let letter = node.post(&finn, &json!({ "to": "dana", "thread": dm, "text": "not in your DM" })).unwrap().row;
+        let answer = |to: &str| json!({ "to": to, "thread": dm, "text": "yes", "reply_to": letter.env_id });
+        let row = node.send(&dana, &answer("h.finn")).unwrap().row;
+        assert_eq!((row.kind.as_str(), row.readers.as_deref()), ("mail", Some(",dana,h.finn,")));
+        not_sent(&node, &dana, answer("h.finn,h.eve"));
+        // Any other thread is as it was.
+        assert_eq!(node.send(&finn, &json!({ "to": "dana,h.eve", "thread": "elm", "text": "x" })).unwrap().row.kind, "mail");
+    }
+
+    /// Letters from an older node (here `post`, which takes any thread) that name a DM or a current they are not in.
+    #[test]
+    fn a_letter_beside_a_talk_is_listed_and_answered_but_never_in_it() {
+        let (node, _, _, _) = homes();
+        let [dana, eve, finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let (dm, plan) = ("dm:dana+h.eve", "h.eve/launch");
+        node.current_send(&eve, dm, json!({ "text": "a question" }), None).unwrap();
+        node.new_current(&eve, "launch", &["dana".into()], "", false).unwrap();
+        for (who, thread) in [(&dana, dm), (&finn, dm), (&dana, plan), (&finn, plan)] {
+            node.post(who, &json!({ "to": "h.eve", "thread": thread, "text": format!("from {}", who.name) })).unwrap();
+        }
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        let texts = |who: &Caller, id: &str| node.store.thread_causal(id, who, &q, 100).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect::<Vec<_>>();
+        assert_eq!(texts(&eve, dm), ["a question", "from dana"]);
+        assert_eq!(texts(&eve, "mail:dm:dana+h.eve"), ["from h.finn"]);
+        assert_eq!(texts(&eve, "mail:h.eve/launch"), ["from dana", "from h.finn"]);
+        assert!(!texts(&eve, plan).iter().any(|t| t.starts_with("from")));
+        let listed = node.currents(&eve).unwrap();
+        for id in ["mail:dm:dana+h.eve", "mail:h.eve/launch"] {
+            let r = listed.iter().find(|r| r["id"] == id).unwrap();
+            assert!(r["kind"] == "letters" && r["member"] == false && r["unread"].as_i64() > Some(0), "{r}");
+            assert_eq!(node.current_view(&eve, id).unwrap()["kind"], "letters");
+        }
+        // dana learns of no letter that is not to dana.
+        assert!(!node.currents(&dana).unwrap().iter().any(|r| r["id"] == "mail:dm:dana+h.eve"));
+        assert_eq!(status(node.current_view(&dana, "mail:dm:dana+h.eve")), 404);
+        // Nothing is posted there, but a letter to the writer in that thread is one more letter.
+        assert_eq!(status(node.current_send(&eve, "mail:dm:dana+h.eve", json!({ "text": "x", "open": true }), None)), 400);
+        let row = node.send(&eve, &json!({ "to": "h.finn", "thread": "mail:dm:dana+h.eve", "text": "yes" })).unwrap().row;
+        assert_eq!((row.kind.as_str(), row.readers.as_deref()), ("mail", Some(",h.eve,h.finn,")));
+        assert_eq!(texts(&finn, "mail:dm:dana+h.eve"), ["from h.finn", "yes"]);
+
+        // Who joins the current later reads its posts, and not the letters that only have its name.
+        node.current_add(&eve, plan, &["h.finn".to_string()]).unwrap();
+        assert!(texts(&finn, plan).iter().any(|t| t.starts_with("created")));
+        assert_eq!(texts(&finn, "mail:h.eve/launch"), ["from h.finn"]);
+    }
+
+    #[test]
+    fn a_letter_with_a_currents_thread_is_a_post_only_for_its_members() {
+        let (node, _, _, _) = homes();
+        let [dana, eve, finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let id = "h.eve/launch";
+        node.new_current(&eve, "launch", &["dana".into()], "", false).unwrap();
+        for to in [json!("room:h.eve/launch"), json!(id), json!(null), json!("dana")] {
+            let row = node.send(&dana, &json!({ "to": to, "thread": id, "text": format!("to {to}") })).unwrap().row;
+            assert_eq!((row.kind.as_str(), row.mode.as_str(), row.thread.as_str(), row.readers.as_deref()),
+                       ("post", "private", id, Some(",dana,h.eve,")), "{to}");
+        }
+        // Named readers are not the current's, and "all" is not its members.
+        for to in ["h.eve", "h.finn", "h.eve,h.finn", "all"] {
+            let e = not_sent(&node, &dana, json!({ "to": to, "thread": id, "text": "x" }));
+            assert!(e.contains("currents current send h.eve/launch TEXT") && e.contains(&format!("send --to {to} TEXT")), "{e}");
+        }
+        not_sent(&node, &dana, json!({ "to": id, "thread": id, "text": "x", "mode": "members" }));
+        // Who is not in it, or has left it, gets the answer for a current that does not exist.
+        let asks = |who: &Caller, id: &str| not_sent(&node, who, json!({ "to": "h.eve", "thread": id, "text": "x" })).replace(id, "ID");
+        let missing = asks(&finn, "h.eve/nonesuch");
+        assert_eq!(asks(&finn, id), missing);
+        node.current_op(&dana, &json!({ "op": "leave", "current": id })).unwrap();
+        assert_eq!(asks(&dana, id), missing);
+        not_sent(&node, &dana, json!({ "to": id, "thread": id, "text": "x" }));
+
+        // A letter is private: it never becomes a post that everybody can read.
+        node.new_current(&eve, "news", &["dana".into()], "", true).unwrap();
+        for to in ["room:h.eve/news", "dana"] {
+            let e = not_sent(&node, &eve, json!({ "to": to, "thread": "h.eve/news", "text": "x" }));
+            assert!(e.contains("open current") && e.contains("currents current send h.eve/news TEXT"), "{e}");
         }
     }
 

@@ -239,6 +239,76 @@ def main():
     write(agy_file, '{"currents-somebody": {"enabled": true}}')
     off(everything=True)
     check("a name that isn't this computer's stays", load(agy_file) == b'{"currents-somebody": {"enabled": true}}')
+
+    # join.sh on a computer that has joined already: Antigravity is set up when it isn't yet, or it is said what to add.
+    im.this_session = lambda: (None, None)
+    im.own_prefix = lambda book=None: "bob."
+    im._load_identity = lambda name, create=True: {"name": name}
+    which = im.shutil.which
+    im.shutil.which = lambda program, *more: "/x/agy" if program == "agy" else None
+    others = lambda: quiet(im.cmd_notify_others, argparse.Namespace(as_="bob"))
+    os.unlink(agy_file)
+    told = others()
+    check("notify others keeps an earlier `notify off`", not os.path.exists(agy_file) and not told, told)
+    im.change_notify_state(lambda s: s.pop("agents"))
+    told = others()
+    check("else it sets up Antigravity, and says so", ours(agy_file) == 3 and "Antigravity is here: its sessions are bob.antigravity" in told, told)
+    now = load(agy_file)
+    check("a second time does nothing", not others() and load(agy_file) == now)
+    write(agy_file, REFUSED["comments"])
+    told = others()
+    check("a file it can't change is named, with what to add", load(agy_file) == REFUSED["comments"].encode() and agy_file in told and "notify hook" in told, told)
+    im.shutil.which = which
+    if os.name != "nt":
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "join.sh"), encoding="utf-8") as f:
+            by_hand = f.read().partition("\nby_hand() {")[2].partition("\n}\n")[0]
+        shown = subprocess.run(["bash", "-c", "by_hand() {" + by_hand + "\n}\nby_hand"], input="before\n" + told + "after\n" + told + "Then run: no\n",
+                               capture_output=True, text=True, timeout=60).stdout
+        check("join.sh shows just that of a step's output", shown == told + told and "Then run: currents --as bob notify on antigravity" in told, shown)
+
+    # Codex: what join.sh appends goes out again, and nothing else.
+    codex = os.path.join(work, "codex")
+    os.makedirs(codex)
+    toml, copy = os.path.join(codex, "config.toml"), os.path.join(codex, "config.toml.bak-currents")
+    added = '\n[mcp_servers.currents]\ncommand = "/x/python"\nargs = ["/x/currents.py", "mcp"]\n'
+    env = dict(os.environ, CODEX_HOME=codex, CURRENTS_DIR=im.DIR)
+
+    def remove():
+        p = subprocess.run([sys.executable, a.currents, "mcp", "--remove", "codex"], capture_output=True, text=True, timeout=60, env=env)
+        return p.returncode, p.stdout + p.stderr
+    for what, text in (("no line end at its end", '# mine \u00f6\n[projects."/x"]\ntrust_level = "trusted"'), ("a line end", 'model = "x"\n'),
+                       ("two line ends", 'model = "x"\n\n'), ("Windows line ends", 'model = "x"\r\n[a]\r\nb = 1\r\n'), ("nothing", ""), ("no file", None)):
+        if text is not None:
+            write(copy, text)
+        elif os.path.exists(copy):
+            os.unlink(copy)
+        write(toml, (text or "") + added)
+        rc, out = remove()
+        check("Codex, %s: the same bytes again" % what, rc == 0 and load(toml) == (None if text is None else text.encode()), (out, load(toml)))
+    check("Codex: once more, nothing to do", remove()[0] == 0 and "no mail tools" in remove()[1], remove())
+    write(toml, 'a = "x"' + added + '[projects."/y"]\ntrust_level = "trusted"\n')
+    rc, out = remove()
+    check("Codex: what it added behind ours stays, on a line of its own", rc == 0 and load(toml) == b'a = "x"\n[projects."/y"]\ntrust_level = "trusted"\n', (out, load(toml)))
+    for what, more in (("a setting", "enabled = false\n"), ("a setting behind a remark", "\n# mine\nenabled = false\n"),
+                       ("a table of ours", '\n[mcp_servers.currents.tools.send]\napproval_mode = "approve"\n')):
+        write(toml, 'a = 1\n' + added + more)
+        rc, out = remove()
+        check("Codex, %s added to our part: left alone, and said so" % what, rc == 1 and load(toml) == ('a = 1\n' + added + more).encode()
+              and "left as it is" in out and "[mcp_servers.currents]" in out, out)
+    if linked:
+        target = os.path.join(work, "mine.toml")
+        write(target, 'a = 1' + added)
+        os.unlink(toml)
+        os.symlink(target, toml)
+        rc, out = remove()
+        check("Codex: a link stays one", rc == 0 and os.path.islink(toml) and load(target) == b"a = 1", out)
+        os.unlink(toml)
+    if os.name != "nt" and os.getuid():
+        write(toml, 'a = 1' + added)
+        os.chmod(toml, 0o444)
+        rc, out = remove()
+        check("Codex: a read-only file is left alone", rc == 1 and load(toml) == ('a = 1' + added).encode() and "left as it is" in out
+              and "[mcp_servers.currents]" in out, out)
     p = subprocess.run([sys.executable, a.currents, "notify", "off", "--help"], capture_output=True, text=True, timeout=60)
     check("the command line knows --all", p.returncode == 0 and "--all" in p.stdout, p.stdout + p.stderr)
     report(work)

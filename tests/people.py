@@ -135,8 +135,12 @@ def main():
         rc, out = cl("pickle", "send", "--to", "bun", "hello bun")
         check("bun, who agreed to nothing, is not reached", rc != 0, out[-300:])
 
-        # snail joins with an invite while gloom's computer is off; then moss's is off, and gloom has the list from the others.
         net.nodes["m"].start()
+        # Somebody who has had no list with anybody in it yet has nobody but moss to ask.
+        got, t = wait_for(lambda: "biscuit" in people("gloom"), timeout=60, every=2)
+        check("gloom has a list with biscuit in it", got, "%.1fs" % t)
+
+        # snail joins with an invite while gloom's computer is off; then moss's is off, and gloom has the list from the others.
         net.nodes["g"].stop()
         rc, out = cl("moss", "invite", "--name", "snail", "--community", "--config", cfg)
         invite = next((w for w in out.split() if w.startswith("im1")), "")

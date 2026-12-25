@@ -541,7 +541,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
         // {current, text, files?, reply_to?, open?}: a post in a current, where the current's plan decides recipients
         // and mode. `open`: it is for everyone (`Node::meant_for_all`).
         Some(current) => n.current_send(&who, current, v.clone(), None),
-        None => n.post(&who, &v),
+        None => n.send(&who, &v),
     })).await?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
@@ -557,8 +557,13 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 /// Messages as clients see them; a reply carries a short quote of the message it answers, when the viewer can see it.
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
+    let mut places = HashMap::new();
     rows.iter().map(|r| {
         let mut m = r.to_message();
+        // Absent: it may. The client wakes nobody for a message that has it.
+        if !node.wakes_by(who, r, &mut places) {
+            m["wakes"] = json!(false);
+        }
         // The node that wrote and signed the envelope, by this host's name for it.
         m["host"] = json!(node.host_name(&r.writer));
         m["node"] = json!(r.writer);

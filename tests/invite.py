@@ -233,6 +233,7 @@ def main():
         # The current the invite named.
         got, t = wait_for(lambda: [r for r in js("b", "list") or [] if r.get("id") == "alice/plan"], timeout=30)
         check("bob is in alice/plan", bool(got), "%.1fs" % t)
+        check("the invite he used is his yes to it", got and "accepted" not in got[0], json.dumps(got)[:300])
         posted = []
         got, t = wait_for(lambda: posted.append(cl("b", "current", "send", "alice/plan", "thanks for the invite")) or posted[-1][0] == 0,
                           timeout=30, every=1)
@@ -313,7 +314,7 @@ def main():
         node_a.stop()
         rc, reply, err = join("c", erin, wait=3)
         check("an unreachable inviter: join falls back to a reply line", rc == 0 and reply.startswith("imr1")
-              and len(reply) <= 260 and "could not be reached" in err, (reply + err)[-300:])
+              and len(reply) <= 260 and "can't be reached now" in err and "currents accept" in err, (reply + err)[-900:])
         check("A's node is down meanwhile", True)
         check("node A restarts", node_a.start())
         rc, out, err = cl("a", "accept", flip(reply, "imr1", NAME_AT), "--config", a_cfg)
@@ -346,7 +347,7 @@ def main():
         check("and the same key next time", again == d_key, again)
         rc, kinv, err = cl("a", "invite", "--name", "dora,dmitri", "--key", d_key, "--current", "plan", "--config", a_cfg)
         check("alice invites dora and dmitri into alice/plan for D's node key only", rc == 0 and kinv.startswith("im1")
-              and len(kinv) <= 300 + RELAY_CHARS and "only for node" in err, "%d chars %s" % (len(kinv), err[-200:]))
+              and len(kinv) <= 300 + RELAY_CHARS and "only at node " + d_key in err, "%d chars %s" % (len(kinv), err[-200:]))
         rc, out, err = cl("a", "invite", "--name", "x", "--key", "ed25519:nope", "--config", a_cfg)
         check("an invite for a malformed key is refused", rc != 0 and "--key" in err, err[-200:])
         rc, out, err = join("c", kinv)

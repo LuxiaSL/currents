@@ -51,14 +51,18 @@ def main():
         env.pop(k, None)
     user_settings = os.path.join(claude, "settings.json")
 
+    def as_session(who):
+        # alice is the Claude Code session in PROJECT, whose hooks run below, and so are her commands; others are typed in
+        # a terminal.
+        return dict(env, CURRENTS_SESSION="claude-code:unknown-session") if who == "alice" else env
+
     def cl(who, *args, timeout=60, stdin=None):
-        p = subprocess.run([sys.executable, im, "--as", who, *args], env=env, capture_output=True, text=True,
+        p = subprocess.run([sys.executable, im, "--as", who, *args], env=as_session(who), capture_output=True, text=True,
                            timeout=timeout, cwd=project, input=stdin)
         return p.returncode, p.stdout, p.stderr
 
     def send(text, to="alice", thread="general", who="s.peer"):
-        # alice's name belongs to the session in PROJECT; from a terminal beside it that takes --take.
-        rc, out, err = cl(who, *(["--take"] if who == "alice" else []), "send", "--open", "--to", to, "--thread", thread, text)
+        rc, out, err = cl(who, "send", "--open", "--to", to, "--thread", thread, text)
         m = re.search(r"sent ([a-z2-7]{8}) ", out)
         return m.group(1) if rc == 0 and m else None
 
@@ -71,7 +75,7 @@ def main():
         return cl("alice", "watch", "--mine", "--until", *args, timeout=timeout)
 
     def background_watch(*args):
-        p = subprocess.Popen([sys.executable, im, "--as", "alice", "watch", "--mine", "--until", *args], env=env,
+        p = subprocess.Popen([sys.executable, im, "--as", "alice", "watch", "--mine", "--until", *args], env=as_session("alice"),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=project)
         time.sleep(3)  # it has read its starting point and opened the stream
         return p
@@ -127,7 +131,8 @@ def main():
         m3 = send("three")
         rc, out, _ = cl("alice", "read", "--to-me", "--latest", "20")
         check("read shows the new mail", rc == 0 and "> two" in out and "> three" in out, out[-200:])
-        check("read moved the default cursor to the newest mail it showed", open(cursor("main")).read().strip() == str(seq(m3)))
+        # alice is a session, whose watch has a file of its own; it began where main is.
+        check("read moved the default cursor to the newest mail it showed", open(cursor("main-session")).read().strip() == str(seq(m3)))
         send("four")
         rc, out, _ = watch()
         check("re-armed watch wakes for new mail only, not what was read", rc == 0 and "> four" in out and "> two" not in out, out[-200:])
@@ -207,7 +212,7 @@ def main():
         check("re-armed without --from-now, the working hook gets the mail it missed", rc == 0 and len(events) == 2
               and str(events[1]["event"]["message"]["id"]) == str(m_down), err[-300:])
         check("and now the cursor moves past it", open(cursor("hooks")).read().strip() == str(seq(m_down)))
-        with open(cursor("main"), "w") as f:
+        with open(cursor("main-session"), "w") as f:
             f.write(str(seq(m_down)))  # the default watcher below starts after these
 
 
@@ -359,7 +364,7 @@ def main():
 
         # wait: a reply to a message (one already here returns at once), a mention, a timeout (exit 3).
         def bg(*args):
-            return subprocess.Popen([sys.executable, im, "--as", "alice", *args], env=env, stdout=subprocess.PIPE,
+            return subprocess.Popen([sys.executable, im, "--as", "alice", *args], env=as_session("alice"), stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, cwd=project)
         q = send("question for peer", to="s.peer", thread="q", who="alice")
         w = bg("wait", "--reply-to", q, "--timeout", "60")
@@ -387,7 +392,7 @@ def main():
         with open(hook, "w") as f:
             f.write("import json, sys\nev = json.load(sys.stdin)\njson.dump({'ev': ev}, open(%r, 'w'))\n" % dump)
         w = subprocess.Popen([sys.executable, im, "--as", "alice", "watch", "--name", "exectest", "--mine", "--from-now", "--until",
-                              "--exec", "%s %s" % (sys.executable, hook)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              "--exec", "%s %s" % (sys.executable, hook)], env=as_session("alice"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, cwd=project)
         time.sleep(2)
         send("exec me", thread="exec")

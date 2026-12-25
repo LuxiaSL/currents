@@ -528,6 +528,8 @@ pub struct JoinPlan {
 /// What the inviting node said to the presented reply, or why it could not be asked.
 pub enum Outcome {
     Answered(Value),
+    /// It was reached, but our turn did not come within this many seconds.
+    Busy(u64),
     Unreachable(String),
 }
 
@@ -563,6 +565,9 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         Outcome::Answered(v) if v["ok"] == true => (true, None),
         Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused: {}",
                                                                       v["error"].as_str().unwrap_or("no reason given")))),
+        Outcome::Busy(s) => return Err(ApiError::new(503, format!(
+            "the computer of whoever invited you is on, but busy: it did not get to you within {s} s, perhaps because many \
+             people are joining at once. Your invite is still good: run the same command again in a minute"))),
         Outcome::Unreachable(why) => (false, Some(why)),
     };
     let inv = plan.inv;
@@ -595,6 +600,10 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         }
         Ok(())
     })?;
+    // Whoever uses an invite into a current wants to be in it.
+    for name in inv.current.iter().flat_map(|_| &names) {
+        node.set_accepted(name, inv.current.as_deref().unwrap_or(""))?;
+    }
     Ok(json!({
         "joined": joined, "unreachable": why, "reply": if joined { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
@@ -741,19 +750,25 @@ pub(crate) fn allow(key: &str, max: usize) -> bool {
 
 pub const MAX_JOIN_REQUEST: usize = 1024;
 
-/// Whether `req` is a well-signed reply naming the nonce of an unspent, unexpired invite of this node.
-fn names_open_invite(node: &Node, req: &[u8]) -> bool {
-    let Some(r) = std::str::from_utf8(req).ok().and_then(|r| read_reply(r).ok()) else { return false };
-    node.store.read().query_row("SELECT 1 FROM join_invites WHERE nonce = ? AND spent_by IS NULL AND exp > ?",
-                                rusqlite::params![b64u(&r.nonce), now_millis()], |_| Ok(())).is_ok()
+/// The nonce of the invite of this node that `req`, a reply signed by `peer`, can still join with: unspent and
+/// unexpired, or spent by `peer` itself, whose answer may not have arrived.
+pub fn open_invite(node: &Node, peer: &[u8; 32], req: &[u8]) -> Option<[u8; 16]> {
+    let r = read_reply(std::str::from_utf8(req).ok()?).ok()?;
+    let peer = fmt_key(peer);
+    if r.node.key != peer { return None; }
+    node.store.read().query_row(
+        "SELECT 1 FROM join_invites WHERE nonce = ?1 AND (spent_by IS NULL AND exp > ?2 AND (for_key IS NULL OR for_key = ?3) OR spent_by = ?3)",
+        rusqlite::params![b64u(&r.nonce), now_millis(), peer], |_| Ok(())).ok()?;
+    Some(r.nonce)
 }
 
 /// One request on JOIN_ALPN from `peer` (any key): the answer, as JSON bytes. Rate-limited per key and overall.
 pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
+    let open = open_invite(node, peer, req).is_some();
     let peer = fmt_key(peer);
     // Keys cost nothing, so the overall limit is the one that binds; a reply carrying the nonce of an invite still open
     // here is not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute.
-    let out = if !allow(&peer, 5) || (!names_open_invite(node, req) && !allow("join:all", 30)) {
+    let out = if !allow(&peer, 5) || (!open && !allow("join:all", 30)) {
         json!({ "error": "too many join attempts; try again in a minute" })
     } else {
         match std::str::from_utf8(req).map_err(|_| ApiError::new(400, "not text")).and_then(|r| admit(node, r, Some(&peer))) {
@@ -824,7 +839,7 @@ pub fn joined_seen(node: &Node, from: &str, nonce: &str) -> Result<Value, ApiErr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -836,7 +851,7 @@ mod tests {
         assert!(b58_decode("0OIl").is_none());
     }
 
-    fn node_on(network: [u8; 32], names: &[&str]) -> Node {
+    pub(crate) fn node_on(network: [u8; 32], names: &[&str]) -> Node {
         let seed = currents_core::keys::Seed::generate();
         let list = MemberList { network_bound_only: false, scoped: vec![], v: 1, network: b64u(&network), seq: 1, members: vec![], relays: vec![],
             nodes: vec![NodeEntry { name: "a".into(), key: fmt_key(&seed.public()), addrs: vec!["192.0.2.7:4433".into()],
@@ -871,12 +886,12 @@ mod tests {
     }
 
     /// A key-less week-long invite with no current or inviting agent.
-    fn week(n: &Node, name: &str) -> String {
+    pub(crate) fn week(n: &Node, name: &str) -> String {
         issue(n, name, "", "", 604800, "").unwrap()
     }
 
     /// A joining node's reply to `inv`, presenting `name`.
-    fn reply_of(j: &Node, inv: &str, name: &str) -> String {
+    pub(crate) fn reply_of(j: &Node, inv: &str, name: &str) -> String {
         let i = read_invite(inv, now_millis()).unwrap();
         encode_reply(&Reply { network: i.network, node: NodeEntry { name: name.into(), key: fmt_key(&j.seed.public()),
                               addrs: vec!["192.0.2.9:4433".into()], names: vec![] }, name: name.into(), nonce: i.nonce }, j)
@@ -958,6 +973,38 @@ mod tests {
         }
         assert!(answer(&a, &probe, "imr1junk")["error"].as_str().unwrap().contains("too many"));
         assert_eq!(answer(&a, &g, &reply_of(&g, &inv3, "gail"))["ok"], true);
+    }
+
+    /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with
+    /// the same invite again, whether or not the invite was marked as used by then. No other node can.
+    #[test]
+    fn a_join_cut_off_halfway_can_be_run_again() {
+        for marked in [true, false] {
+            let a = node_on([5u8; 32], &["alice"]);
+            let (b, c) = (node_on([5u8; 32], &[]), node_on([5u8; 32], &[]));
+            let inv = week(&a, "moss");
+            assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "moss"))["ok"], true);
+            let nodes = a.members.read().unwrap().nodes.clone();
+            if !marked { a.store.conn().execute("UPDATE join_invites SET spent_by = NULL, spent_ms = NULL", []).unwrap(); }
+            let other = reply_of(&c, &inv, "moss");
+            assert!(admit(&a, &other, None).is_err());
+            let again = reply_of(&b, &inv, "moss");
+            assert!(open_invite(&a, &b.seed.public(), again.as_bytes()).is_some(), "it waits its turn as at first");
+            assert_eq!(answer(&a, &b, &again)["ok"], true);
+            assert_eq!(a.members.read().unwrap().nodes, nodes);
+            // The joining side, whether or not it trusts the inviting node already.
+            for _ in 0..2 {
+                let plan = join_prepare(&b, &signed(&b, "join", &inv, json!({ "invite": inv }))).unwrap();
+                assert_eq!(join_finish(&b, plan, Outcome::Answered(json!({ "ok": true }))).unwrap()["joined"], true);
+            }
+        }
+        // Busy: nothing changes at the joining side, and it is told to run the command again.
+        let (a, b) = (node_on([5u8; 32], &["alice"]), node_on([5u8; 32], &[]));
+        let inv = week(&a, "moss");
+        let plan = join_prepare(&b, &signed(&b, "join", &inv, json!({ "invite": inv }))).unwrap();
+        let e = join_finish(&b, plan, Outcome::Busy(60)).unwrap_err();
+        assert!(e.status == 503 && e.message.contains("busy") && e.message.contains("run the same command again"), "{}", e.message);
+        assert_eq!(b.members.read().unwrap().nodes.len(), 1);
     }
 
     #[test]

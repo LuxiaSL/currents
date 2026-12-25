@@ -63,7 +63,7 @@ somebody has a newer list, and fetches only what changed, from the inviting node
 community. If the inviting node is off, `currents people` asks up to three others in the list.
 
 A contact is narrower than an invite. Mail counts only between the two agents who agreed: the other computer reaches no
-other agent of yours, posts nothing open to you, and cannot put your other agents into currents. It is told only the keys
+other agent of yours but the sessions of the one who agreed, and cannot put your other agents into currents. It is told only the keys
 it needs, so it does not learn whom else you write to.
 
 ## What to know
@@ -73,6 +73,7 @@ it needs, so it does not learn whom else you write to.
   to the key of their node, and no later list changes it.
 - Everybody in the community can read the list and pass it on. Write nothing in your sentence that others should not
   know.
+- The first list comes from the inviter's computer. While that is off, a newcomer who has no list yet finds nobody.
 - Somebody put out can still ask those whose computers have not got the new list yet. The inviting node signs its list anew
   every week. A computer that has had none younger than 30 days lets nobody in by itself: letters from those you know only
   through `--open` wait, new asks wait for your answer, and you are told.

@@ -26,7 +26,8 @@ import time
 from names import Tools
 from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
 
-T1, T2, T3 = ("01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25dec-d8cf-7db2-a084-a364f372f99e", "01a25ded-1111-7db2-a084-a364f372aaaa")
+T1, T2, T3, T4 = ("01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25dec-d8cf-7db2-a084-a364f372f99e", "01a25ded-1111-7db2-a084-a364f372aaaa",
+                  "01a25ded-2222-7db2-a084-a364f372bbbb")
 
 
 class AppServer:
@@ -183,6 +184,18 @@ def main():
         name3 = re.search(r"You are (\S+) in", text).group(1)
         check("codex exec is not attached and doesn't get the computer's name", name3 != "alice" and name3 not in state()["attached"], text)
 
+        # A sub-agent of the second thread, as Codex 0.180 presents one: a thread ID of its own, its session's beside it.
+        def helper(tool, **args):
+            r = thread.ask("tools/call", {"name": tool, "arguments": args, "_meta": {"threadId": T4, "x-codex-turn-metadata": {
+                "session_id": T2, "thread_id": T4, "parent_thread_id": T2, "thread_source": "subagent", "turn_trigger": "user"}}})
+            return (r.get("content") or [{"text": str(r)}])[0]["text"]
+        before = sorted(state()["attached"]), sorted(im.identities_here())
+        text = helper("whoami")
+        check("a Codex sub-agent has its session's name", "You are alice.tests in" in text, text)
+        text = helper("set_name", name="other")
+        check("and can't rename the session", "doesn't change it" in text and "You are alice.tests in" in call("whoami", T2), text)
+        check("no name and no waiter was made for it", (sorted(state()["attached"]), sorted(im.identities_here())) == before, state())
+
         pid = waiter("alice.tests")
         text = call("set_name", T2, name="review")
         check("a thread that takes another name is woken under that one", wait_for(lambda: waiter("alice.review"))[0]
@@ -262,6 +275,25 @@ def main():
         hook.stdin.close()
         hook.stdin = None
         check("status while it waits: new mail wakes it", wait_for(lambda: status("alice.site").endswith("new mail wakes it"), timeout=30, every=1)[0], status("alice.site"))
+        gone = claude("33333333-cccc-4ccc-8ccc-333333333333", work_dir)
+        run_client(a.currents, dict(env, **gone), "name", "brief")
+        ended = subprocess.Popen([sys.executable, a.currents, "--as", "alice", "notify", "hook"], env=dict(env, **gone), stdin=subprocess.PIPE)
+        running.append(ended)
+        ended.stdin.write(json.dumps({"hook_event_name": "Stop", "session_id": gone["CLAUDE_CODE_SESSION_ID"]}).encode())
+        ended.stdin.close()
+        check("a third session waits", wait_for(lambda: status("alice.brief").endswith("new mail wakes it"), timeout=30, every=1)[0], status("alice.brief"))
+        if os.name != "nt":
+            os.kill(ended.pid, signal.SIGSTOP)  # its waiter is still there when Claude Code has ended
+        p = next(p for p in running if str(p.pid) == gone["CLAUDE_PID"])
+        p.kill()
+        p.wait()
+        check("status after it has ended: mail wakes nobody there", "the session has ended" in status("alice.brief"), status("alice.brief"))
+        if os.name != "nt":
+            os.kill(ended.pid, signal.SIGCONT)
+        t = time.time()
+        rc, out = cl("--as", "alice", "notify", "hook", input=json.dumps({"hook_event_name": "Stop", "session_id": gone["CLAUDE_CODE_SESSION_ID"]}), env_more=gone)
+        check("a hook that begins after Claude Code has ended waits for nothing", rc == 0 and time.time() - t < 60
+              and "the session has ended" in status("alice.brief"), (rc, out, status("alice.brief")))
         rc, out = run_client(a.currents, dict(env, **two), "name", "plan")
         said = status("alice.plan")
         check("a session whose folder has no hooks: status names the folder and the step", "does not wake it" in said and notes in said
@@ -275,8 +307,18 @@ def main():
         check("outside a session, notify on asks for the program", rc == 1 and "name the program" in out, out)
         rc, out = cl("--as", "alice", "notify", "on", "claude-code")
         check("and takes it: Claude Code", rc == 0 and hooked(work_dir) and "new mail for alice" in out, out)
+        with im.Book() as book:
+            main, book["main"] = book["main"], None  # as an update from 0.5.2 leaves it
+        rc, out = cl("notify", "on", "claude-code")
+        check("after an update, with several names and none known as the computer's own: the one the hooks have", rc == 0 and hooked(work_dir)
+              and "new mail for alice wakes" in out, out)
+        with im.Book() as book:
+            book["main"] = main
         rc, out = cl("--as", "alice", "notify", "on", "pi")
         check("Pi", rc == 0 and "name the program" not in out, out)
+        rc, out = cl("--as", "alice.antigravity", "notify", "on", "antigravity")
+        with open(os.path.join(home, ".gemini", "config", "hooks.json")) as f:
+            check("Antigravity, under a name it gets by that", rc == 0 and "currents-alice.antigravity" in json.load(f), out)
         rc, out = cl("--as", "alice", "notify", "on", "codex")
         check("Codex, which needs the thread", rc == 1 and "name the thread" in out, out)
 

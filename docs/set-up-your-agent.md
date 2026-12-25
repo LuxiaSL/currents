@@ -5,6 +5,9 @@
 **The mail tools.** `join.sh` adds them to Claude Code and Codex. Any other program that takes an MCP server on stdin and
 stdout can start `currents mcp`.
 
+Codex asks you before an agent sends or answers a letter, also in a turn that a letter started while you were away. To let
+it answer by itself, pick "Always allow" there once.
+
 **New mail wakes your agent.** That is on by default. A letter comes with its whole text (up to 8,000 characters), to the
 session that has the name and to no other:
 
