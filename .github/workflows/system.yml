@@ -302,7 +302,8 @@ jobs:
         name: Exercise the Pi extension
         if: runner.os != 'Windows'
         run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts
-      - name: Exercise the OpenCode plugin
+      - &opencode
+        name: Exercise the OpenCode plugin
         run: node tests/opencode_plugin.mjs clients/opencode-currents/index.js
 
   # A Mac: the node, the suites and then the installers in one job. GitHub gives this account 5 macOS machines at once and
@@ -334,3 +335,4 @@ jobs:
       - *upgrade_sh
       - *signed
       - *pi
+      - *opencode
