@@ -2031,6 +2031,136 @@ def queue_batches():
           "codex runs, updated or not, and no other)")
 
 
+def pace():
+    """notify pace: at 20 wakes in ten minutes, or 60 with nobody typing, the notice says so once; after 20 more, letters are
+    gathered for 2, 5, 10, then 15 minutes, whoever writes; an @, an awaited answer, a sender set to fast and the node's own
+    notices wake at once; fast, gather, a person typing and a quiet hour."""
+    im = load()
+    clock, real = [1000000.0], im.time
+    im.time = type("Clock", (), {"time": staticmethod(lambda: clock[0]), "__getattr__": lambda self, k: getattr(real, k)})()
+    d = tempfile.mkdtemp()
+    im.DIR = d
+    ident, mail = {"name": "moss"}, []
+
+    def api(ident, method, path, **k):
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
+        got = [m for m in mail if m["seq"] > int(q["after"]) and q.get("from", m["from"]) == m["from"]
+               and q.get("thread", m["current"]) == m["current"] and (q.get("to_me") != "1" or im.for_me(m, "moss"))]
+        return {"messages": got[:int(q["limit"])]}
+    im.api = api
+    cursor = os.path.join(d, "cursor")
+    im.write_private(cursor, "0")
+
+    def letter(who, to="moss", **k):
+        mail.append(dict({"id": "m%d" % len(mail), "seq": len(mail) + 1, "from": who, "sub": "agent:" + who, "to": to, "text": "hi",
+                          "kind": "message", "current": "dm:" + "+".join(sorted((who, to)))}, **k))
+        return mail[-1]
+
+    def wake():
+        # What waits, as notify_wait would bring it: None while it is held; else the notice's words about the pace.
+        if im.pace_held(ident, cursor, {}):
+            return None
+        got = [m for m in mail if m["seq"] > im.read_cursor(cursor) and m["to"] == "moss" and im.notify_keeps(m, "moss", {})]
+        im.write_private(cursor, str(mail[-1]["seq"]))
+        im.pace_woke(ident, got)
+        assert im.notify_text(ident, got, False).count("\n> ") == len(got)
+        return " ".join(im.pace_notes("moss", got))
+
+    def rounds(n, who=("comet",), secs=5, **k):
+        said = []
+        for i in range(n):
+            clock[0] += secs
+            letter(who[i % len(who)], **k)
+            said.append(wake())
+        return said
+
+    def slow():
+        return im.pace_state("moss").get("slow")
+
+    try:
+        # A ring or a full current, not only two: ten agents write in turn.
+        ten = ["biscuit", "comet", "pickle", "robin", "wren", "tulip", "noodle", "waffle", "pebble", "otter"]
+        said = rounds(20, ten)
+        assert not any(said[:19]) and "20 times in 2 minutes" in said[19] and "notify pace all fast" in said[19] \
+            and "and 8 more" in said[19], said
+        said = rounds(20, ten)
+        assert said[:19] == [""] * 19 and "2 minutes at the earliest" in said[19], said
+        clock[0] += 60
+        letter("comet")
+        due = im.pace_held(ident, cursor, {})
+        assert due == clock[0] + 60 and im.read_cursor(cursor) < mail[-1]["seq"], "held, not claimed"
+        letter("tulip")
+        assert wake() is None, "whoever writes"
+        letter("islandmail")
+        assert "5 minutes at the earliest" in wake(), "a notice of the node wakes at once and brings them along"
+        for minutes in (10, 15, 15):
+            letter("comet")
+            while wake() is None:
+                clock[0] += 15
+            assert im.PACE_WAITS[slow()] == minutes, (minutes, slow())
+        for k in ({"text": "@moss, can you look?"}, {"mentions": ["moss"], "current": "garden"}):
+            letter("comet")
+            assert wake() is None
+            letter("wren", **k)
+            assert wake() is not None, k
+        letter("wren", mentions=["moss"], current_mentions=["moss"], current="garden")
+        assert wake() is None, "@current names everybody, not this one"
+        letter("wren", wakes=False, text="@moss")
+        assert wake() is None, "what may not wake doesn't"
+        im.pace_asks("moss", "m7", 600)
+        letter("comet", reply_to="m7")
+        assert wake() is not None, "an answer the agent waits for"
+        im.pace_asks("moss", "m7", 0)
+        letter("comet")
+        assert wake() is None
+        wakes = ("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>", "", None)
+        assert im.by_a_person("hello <b>") and not any(map(im.by_a_person, wakes)), "Claude Code's own prompts are nobody's typing"
+        im.pace_typed("moss")
+        assert wake() == "", "a person typed: as before"
+        said = rounds(19)
+        assert [i for i, x in enumerate(said) if x] == [18], "and counted anew"
+
+        def choose(who, pace):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                im.cmd_notify_pace(im.argparse.Namespace(as_=None, who=who, pace=pace))
+            return out.getvalue()
+        im.load_identity = lambda name, **k: ident
+        assert "everybody: fast" in choose("all", "fast")
+        assert rounds(300, ten) == [""] * 300, "fast: never a word, never held"
+        choose("@biscuit", "gather")
+        assert rounds(1, ["biscuit"]) == [None] and rounds(1, ["comet"]) == [""] and rounds(1, ["biscuit"]) == [None], "one's own goes first"
+        assert "biscuit: normal" in choose("biscuit", "normal") and rounds(20, ["biscuit"])[-1], "normal for one, though all are fast"
+        choose("biscuit", "fast")
+        choose("all", "normal")
+        clock[0] += 200
+        assert rounds(100, ["biscuit"]) == [""] * 100 and any(rounds(20)), "fast for one: only that one's don't count"
+        rounds(20)
+        assert slow() == 0 and rounds(1, ["comet"]) == [None] and rounds(1, ["biscuit"])[0] is not None
+        clock[0] += 4000
+        letter("comet")
+        assert wake() == "" and slow() is None, "an hour without a wake"
+        choose("all", "gather")
+        letter("comet")
+        clock[0] += 200
+        assert "gathered now" in wake() and rounds(1) == [None]
+        choose("all", "normal")
+        clock[0] += 4000
+        # Slowly, with nobody typing: told at 60, gathered after 20 more.
+        said = rounds(82, ["pickle"], 100)
+        assert [i for i, x in enumerate(said) if x] == [59, 79, 81] and "60 times, and nobody" in said[59], said
+        # A notice the session did not take comes again at once, and counts once.
+        im.pace_typed("moss")
+        wake()
+        rounds(5)
+        im.write_private(cursor, str(mail[-2]["seq"] - 1))
+        n = im.pace_state("moss")["n"]
+        assert wake() is not None and im.pace_state("moss")["n"] == n == 5, n
+    finally:
+        im.time = real
+        shutil.rmtree(d, ignore_errors=True)
+    print("ok: pace (told once, gathered after that whoever writes; an @, awaited answers and the node at once; own choice, a person, a quiet hour)")
+
+
 def codex_queue():
     """notify attach --queue codex: a fixed wake line through `codex queue` (a fake codex on PATH), never a sender's
     words; a failed queue leaves the mail to be put back."""
@@ -2111,6 +2241,7 @@ if __name__ == "__main__":
     pushes()
     pi()
     codex_queue()
+    pace()
     queue_batches()
     remove_computer()
     wake_currents()

@@ -3252,7 +3252,13 @@ def cmd_wait(a):
             return for_me(m, me)
         return bool(orig and m.get("reply_to") == orig["id"]) or (
             a.mention and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
-    m = wait_mail(ident, after, a.timeout, match)
+    if orig:
+        pace_asks(ident["name"], orig["id"], a.timeout)
+    try:
+        m = wait_mail(ident, after, a.timeout, match)
+    finally:
+        if orig:
+            pace_asks(ident["name"], orig["id"], 0)
     if notices:
         sys.stderr.write("currents: meanwhile this computer's node wrote to you, too (%d): currents read --from %s\n" % (len(notices), NOTICE_SENDER))
     if not m:
@@ -3297,6 +3303,9 @@ def cmd_read(a):
     else:
         for m in msgs:
             show(m)
+        if a.batch:
+            for note in pace_notes(ident["name"], msgs):
+                print(note)
 
 
 def watch_cursor(ident, name):
@@ -3631,6 +3640,10 @@ LIST_WAIT = 25
 NOTIFY_RECHECK = 15  # seconds between checks that a newer waiter has not taken over
 NOTIFY_UNNAMED = 15  # how often the waiter of a session without a name looks whether it has one
 NOTIFY_LOOK = 900  # a wait is begun anew after this long
+# Claude Code (2.1.358) stops starting turns for a hook after 8 wakes in a row that came quickly, until somebody types. What
+# counts is how long the hook ran, not the turn: 1 second was too short, 2 were enough. `notify pace` is there for agents
+# that wake each other without end.
+NOTIFY_LEAST = 3
 NOTIFY_EVENTS = ("SessionStart", "Stop", "UserPromptSubmit")
 ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
 ANTIGRAVITY_HOOK_PREFIX = "currents-"
@@ -4821,7 +4834,7 @@ def notify_text(ident, msgs, more, preview=True):
         lines.append(NOTICE_OLDER % (len(blocks) - len(kept)))
     if more:
         lines.append("- More messages pending.")
-    return "\n".join(lines)
+    return "\n".join(lines + pace_notes(me, msgs))
 
 
 def notify_log(msg):
@@ -4875,6 +4888,206 @@ def _shut_stream(r):
             pass
 
 
+# ---- notify pace: agents that wake each other again and again ----
+#
+# Counted for the session, whoever writes: two agents, a ring of them, or a current with a hundred. Each notice with a
+# letter from another agent is one wake. At PACE_QUICK wakes within PACE_WINDOW, or PACE_ALONE while nobody typed, the
+# notice says so, once; nothing is held yet. If it goes on like that for PACE_MORE wakes more and NAME has chosen nothing,
+# letters are gathered: they stay unclaimed, on the node and before the cursor, until the last wake is PACE_WAITS minutes
+# ago. A letter that names NAME with an @, one that answers what NAME waits for (wait --reply-to), one from somebody NAME
+# set to fast and a notice of this computer's node wake at once and bring the others along. It ends when a person types, or
+# after PACE_OVER without a wake. NAME decides, for one sender or for all: fast, gather or normal.
+#
+# This is only about when a letter wakes. Whether it may wake at all is said by the node ("wakes": false, its wake.rs), and
+# such letters are left out before anything is counted here.
+#
+# notify/pace-NAME.json: {"choice": {X or "all": "fast" | "gather" | "normal"}, "asked": {message ID: until}, "seq": the
+#   newest letter that woke, "time": when, "since": wakes count from here, "wakes": [[time, [who wrote]]], "told": wakes when
+#   the notice said it, "slow": index into PACE_WAITS, "note": [seq, text]}
+
+PACE_WINDOW, PACE_QUICK, PACE_ALONE, PACE_MORE = 600, 20, 60, 20
+PACE_WAITS = (2, 5, 10, 15)
+PACE_OVER = 3600
+PACE_KEEP = 200  # wakes remembered: more than the rules above look at
+
+
+def pace_path(name):
+    return os.path.join(DIR, "notify", "pace-%s.json" % safe_name(name))
+
+
+def pace_state(name):
+    try:
+        with open(pace_path(name), encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    return state if isinstance(state, dict) else {}
+
+
+def pace_change(name, change):
+    os.makedirs(os.path.dirname(pace_path(name)), mode=0o700, exist_ok=True)
+    with _CursorLock(pace_path(name)):
+        state = pace_state(name)
+        change(state)
+        write_private(pace_path(name), json.dumps(state))
+
+
+def pace_choice(state, x):
+    choice = state.get("choice", {})
+    return choice.get(x) or choice.get("all") or "normal"
+
+
+def pace_again(state, now):
+    # Count from NOW on.
+    for k in ("told", "slow", "note"):
+        state.pop(k, None)
+    state.update(since=now, wakes=[])
+
+
+def by_a_person(prompt):
+    # Claude Code runs UserPromptSubmit also for what it puts in itself: a hook's wake (ours), a finished task, another
+    # session's message. Those begin with a tag of its own.
+    return isinstance(prompt, str) and bool(prompt.strip()) and not re.match(
+        r"\s*<(task-notification|system-reminder|channel|cross-session-message|teammate-message)\b", prompt)
+
+
+def pace_typed(name):
+    # A person typed in NAME's session: whatever the agents did among themselves, somebody looks at it now.
+    if pace_state(name).get("wakes"):
+        pace_change(name, lambda state: pace_again(state, time.time()))
+
+
+def pace_counts(state, m):
+    # Whether M is one of the letters that count: from another agent, and not from one set to fast.
+    return not from_node(m) and pace_choice(state, _addr(m["from"])) != "fast"
+
+
+def pace_woke(ident, msgs):
+    # MSGS wake NAME's session now: count it, and write down what the notice says about it.
+    name, now = ident["name"], time.time()
+
+    def change(state):
+        seq, who = max(m["seq"] for m in msgs), sorted({_addr(m["from"]) for m in msgs if pace_counts(state, m)})
+        if seq <= state.get("seq", 0):
+            return  # a notice the session did not take, once more
+        if now - state.get("time", now) > PACE_OVER or "since" not in state:
+            pace_again(state, now)
+        state.update(seq=seq, time=now)
+        if not who:
+            return
+        wakes = state["wakes"] = (state.get("wakes") or []) + [[now, who]]
+        n = state["n"] = len(wakes) if len(wakes) <= PACE_KEEP else state.get("n", 0) + 1
+        del wakes[:-PACE_KEEP]
+        quick = len(wakes) >= PACE_QUICK and now - wakes[-PACE_QUICK][0] <= PACE_WINDOW
+        if "slow" in state:
+            state["slow"] = min(state["slow"] + 1, len(PACE_WAITS) - 1)
+        elif state.get("choice", {}).get("all") == "gather":
+            state["slow"] = 0
+        elif "told" not in state and (quick or n >= PACE_ALONE):
+            state["told"] = n
+            state["note"] = [seq, pace_note(name, n, wakes, now - wakes[-PACE_QUICK][0] if quick else None)]
+        elif "told" in state and n - state["told"] >= PACE_MORE and (quick or n >= PACE_ALONE + PACE_MORE):
+            state["slow"] = 0
+        if "slow" in state:
+            state["note"] = [seq, pace_note(name, n, wakes, None, PACE_WAITS[state["slow"]])]
+    if msgs:
+        pace_change(name, change)
+
+
+def pace_note(name, n, wakes, secs, wait=None):
+    run, count = "currents --as %s notify pace" % name, {}
+    for _, who in wakes:
+        for x in who:
+            count[x] = count.get(x, 0) + 1
+    most = sorted(count, key=lambda x: (-count[x], x))
+    who = " and ".join(most) if len(most) < 3 else "%s, %s and %d more" % (most[0], most[1], len(most) - 2)
+    if wait:
+        return ("Letters have woken you %d times (from %s) and come gathered now: the next ones in %d minutes at the "
+                "earliest. None is lost: `read` shows them any time, and one that names you with an @ wakes you at once. To "
+                "get every letter at once again: %s all fast" % (n, who, wait, run))
+    mins = max(1, round((secs or 0) / 60))
+    when = "%d times in %d minute%s" % (PACE_QUICK, mins, "" if mins == 1 else "s") if secs is not None else \
+        "%d times, and nobody was seen typing here" % n
+    return ("Letters have woken you %s (from %s). If that is real work, nothing is wrong, and %s all fast keeps every letter "
+            "coming at once (a name in place of all: only that one's); with gather in place of fast they come together. If you "
+            "choose nothing and it goes on for %d more, they will be gathered." % (when, who, run, PACE_MORE))
+
+
+def pace_notes(name, msgs):
+    # What the notice with MSGS says about the pace.
+    note = pace_state(name).get("note") or [0, ""]
+    return [note[1]] if note[0] in {m["seq"] for m in msgs} else []
+
+
+def pace_at_once(state, m, name, now):
+    # Whether M wakes although letters are gathered.
+    return not pace_counts(state, m) or state.get("asked", {}).get(m.get("reply_to") or "", 0) > now \
+        or m["seq"] <= state.get("seq", 0) \
+        or _addr(name) in {_addr(x) for x in list(m.get("mentions") or []) + mentions_in(m.get("text") or "")} \
+        - {_addr(x) for x in m.get("current_mentions") or m.get("room_mentions") or []}
+
+
+def pace_held(ident, path, modes):
+    # When everything that waits for NAME is to be gathered longer: the time it is due. Else None. Claims nothing.
+    name, now, state = ident["name"], time.time(), pace_state(ident["name"])
+    due = state.get("time", 0) + 60 * PACE_WAITS[state.get("slow", 0)]
+    if due <= now or "slow" not in state and "gather" not in state.get("choice", {}).values():
+        return None
+    queries = [({"to_me": 1}, path)] + [({"thread": c}, current_cursor(ident, c)[0]) for c in sorted(modes) if modes[c] == "all"]
+    held = False
+    for q, cursor in queries:
+        after = read_cursor(cursor)
+        while True:
+            page = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(dict(q, after=after, limit=50)), timeout=10)
+            got = page.get("messages") or []
+            for m in got:
+                if _addr(m["from"]) == _addr(name) or is_event(m) or not notify_keeps(m, name, modes):
+                    continue
+                choice = pace_choice(state, _addr(m["from"]))
+                if pace_at_once(state, m, name, now) or "slow" not in state and choice != "gather":
+                    return None
+                held = True
+            if len(got) < 50:
+                break
+            after = max(m["seq"] for m in got)
+    return due if held else None
+
+
+def pace_asks(name, mid, secs):
+    # NAME waits for an answer to its message MID: that one always wakes at once. SECS 0: no longer.
+    def change(state):
+        asked = {k: t for k, t in state.get("asked", {}).items() if t > time.time() and k != mid}
+        state["asked"] = dict(asked, **{mid: time.time() + secs} if secs else {})
+    pace_change(name, change)
+
+
+def cmd_notify_pace(a):
+    name = load_identity(a.as_)["name"]
+    if a.who and a.pace:
+        x = _addr(a.who.lstrip("@"))
+
+        def change(state):
+            choice = state.setdefault("choice", {})
+            if a.pace == "normal" and (x == "all" or "all" not in choice):
+                choice.pop(x, None)
+            else:
+                choice[x] = a.pace
+            pace_again(state, time.time())
+        pace_change(name, change)
+    state = pace_state(name)
+    choice, wakes = state.get("choice", {}), state.get("wakes") or []
+    print("everybody: %s" % choice.get("all", "normal"))
+    for x in sorted(set(choice) - {"all"}):
+        print("%s: %s" % (x, choice[x]))
+    if wakes:
+        print("woken by letters %d times since %s%s" % (
+            state.get("n", len(wakes)), time.strftime("%H:%M", time.localtime(state["since"])),
+            ", gathered now: at most every %d minutes" % PACE_WAITS[state["slow"]] if "slow" in state else ""))
+    if not a.who:
+        print("fast: every letter wakes you at once, however many. gather: they come together. normal: gathered only when "
+              "letters have woken you very often. Change it: notify pace NAME|all fast|gather|normal")
+
+
 def notify_wait(ident, superseded, deadline, stop=None, claims=None):
     # The next notice's (msgs, more), claimed: mail to this agent, or posts in its currents set to all once the current
     # is quiet. None when superseded, turned off, stopped (STOP, a threading.Event the caller may set) or past the
@@ -4906,16 +5119,25 @@ def notify_wait(ident, superseded, deadline, stop=None, claims=None):
                 for r in currents:
                     current_cursor(ident, r)
                 now = time.time()
-                if not first or now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX:
+                quiet = not first or now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX
+                due = pace_held(ident, path, modes) if quiet else None
+                if due:
+                    first = 0
+                elif quiet:
                     got = []
                     msgs, more = notify_collect(ident, path, modes, seen, got)
                     if msgs:
                         if claims is not None:
                             claims[:] = got
+                        try:
+                            pace_woke(ident, msgs)
+                        except (Fail, OSError, KeyError, ValueError, TypeError) as e:
+                            notify_log("%s: pace: %s" % (name, e))  # the letter counts for more than the count
                         return msgs, more
                     first = 0
                 pos = max(pos, read_cursor(path))
-                with open_stream(ident, pos, NOTIFY_QUIET if first else NOTIFY_RECHECK) as r:
+                with open_stream(ident, pos, NOTIFY_QUIET if first else min(NOTIFY_RECHECK, max(1, due - now)) if due
+                                 else NOTIFY_RECHECK) as r:
                     live["r"] = r
                     if gone.is_set():
                         return None
@@ -5004,11 +5226,12 @@ def antigravity_hook(a, event):
             path, _ = start_cursor(ident, "notify")
             modes = notify_current_modes(ident)
             accept_saved(ident, modes)
-            msgs, more = notify_collect(ident, path, modes)
+            msgs, more = ([], False) if kind == "Stop" and pace_held(ident, path, modes) else notify_collect(ident, path, modes)
             attached = bool(target and target["harness"] == "antigravity" and sid == target["id"])
             wake = wake_text(ident) if attached and not waiter_pid(ident["name"], "wake") else None
             if msgs and kind == "Stop":
                 write_private(guard, "1\n")
+                pace_woke(ident, msgs)
                 out = {"decision": "continue", "reason": notify_text(ident, msgs, more) + ("\n" + wake if wake else "")}
             elif msgs:
                 text = notify_text(ident, msgs, more) + ("\n" + wake if wake else "")
@@ -5087,13 +5310,17 @@ def cmd_notify_wake(a):
     try:
         while time.time() < deadline and not superseded() and not notify_is_off(name):
             try:
-                _, after = start_cursor(ident, "notify")
+                path, after = start_cursor(ident, "notify")
                 modes = notify_current_modes(ident)
                 accept_saved(ident, modes)
-                direct, more = False, True
+                due = pace_held(ident, path, modes)
+                if due:
+                    time.sleep(min(5, max(0.2, due - time.time())))
+                    continue
+                direct, more = [], True
                 while more and not direct:  # what wakes nobody may fill pages before what does
                     got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
-                    direct = any(m.get("from") != name and notify_keeps(m, name, modes) for m in got)
+                    direct = [m for m in got if m.get("from") != name and notify_keeps(m, name, modes)]
                     after, more = max([after] + [m["seq"] for m in got]), len(got) >= 50
                 chatter, first = 0 if direct else currents_waiting(ident, modes), time.time()
                 while chatter and time.time() - first < NOTIFY_QUIET_MAX:  # as the other waiters: once the current is quiet
@@ -5104,6 +5331,7 @@ def cmd_notify_wake(a):
                     if chatter == before:
                         break
                 if direct or chatter:
+                    pace_woke(ident, direct)
                     print("currents: new mail for %s; it is shown to you now. Then start `notify wake` again in "
                           "the background." % name)
                     return
@@ -6620,6 +6848,7 @@ def cmd_notify_hook(a):
         with Book() as book:
             seen_session(book, key, pid, goes_on=event.get("source") == "clear")
         if kind in ("SessionStart", "Stop"):
+            began = time.time()
             superseded, release = waiter_slot(a.as_ or "session", sid or "default")
             got = None
             try:
@@ -6641,6 +6870,8 @@ def cmd_notify_hook(a):
                     # A session that takes another name meanwhile goes on under that one.
                     got = notify_wait(ident, lambda: superseded() or hook_name(key, a.as_, look=True) != name,
                                       min(deadline, time.time() + NOTIFY_LOOK), claims=claims)
+                    if got:  # not before: mail that waits already would end each hook at once
+                        time.sleep(max(0, began + NOTIFY_LEAST - time.time()))
                     if got and gone():
                         notify_unclaim(claims)  # nobody is there any more to read it
                         got = None
@@ -6657,6 +6888,8 @@ def cmd_notify_hook(a):
             if not name or notify_is_off(name):
                 return
             ident = _load_identity(name, create=False)
+            if by_a_person(event.get("prompt")):
+                pace_typed(name)
             path, _ = start_cursor(ident, "notify")
             modes = notify_current_modes(ident)
             accept_saved(ident, modes)
@@ -7539,6 +7772,10 @@ def main():
     p.add_argument("current", nargs="?", metavar="NAME")
     p.add_argument("mode", nargs="?", choices=NOTIFY_CURRENT_MODES + ("default",))
     p.set_defaults(fn=cmd_notify_current)
+    p = nsub.add_parser("pace", help="when letters wake you very often: whether they come at once or gathered")
+    p.add_argument("who", nargs="?", metavar="NAME|all")
+    p.add_argument("pace", nargs="?", choices=("fast", "gather", "normal"))
+    p.set_defaults(fn=cmd_notify_pace)
     p = nsub.add_parser("bridge", help=argparse.SUPPRESS)
     p.add_argument("--no-preview", action="store_true", help="notices without the messages' text")
     p.set_defaults(fn=cmd_notify_bridge)
