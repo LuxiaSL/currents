@@ -379,12 +379,25 @@ static EDIT: Mutex<()> = Mutex::new(());
 /// edited trust file is valid and on disk: a refused edit spends nothing. A crash between the two leaves the trust file
 /// edited and the invite unspent, which the same node completes on its next try (its names are already its own, so
 /// no other node can use the invite).
-fn edit_trust(node: &Node, f: impl FnOnce(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
+/// The client and people with an editor write this file too: if it is no longer what was read when the new one is
+/// about to take its place, `f` runs again on what is there now, so it must give the same from any start.
+fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
     -> Result<MemberList, ApiError> {
     let _g = EDIT.lock().unwrap();
+    for _ in 0..20 {
+        if let Some(list) = try_edit_trust(node, &mut f)? { return Ok(list); }
+        tracing::info!("the trust file was changed by somebody else meanwhile; doing this change again on the new one");
+    }
+    Err(ApiError::new(503, "the trust file is being changed all the time; try again soon"))
+}
+
+/// One try of `edit_trust`. None: somebody else changed the file meanwhile; nothing is written or spent.
+fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
+    -> Result<Option<MemberList>, ApiError> {
     let path = node.opts.members_file.as_deref().ok_or_else(|| ApiError::new(503, "this node has no trust file to edit"))?;
     crate::private_fs::check_writers(path).map_err(|e| ApiError::new(409, format!("{e:#}")))?;
-    let mut list = crate::config::Config::parse_members(&std::fs::read(path).map_err(anyhow::Error::from)?)
+    let was = std::fs::read(path).map_err(anyhow::Error::from)?;
+    let mut list = crate::config::Config::parse_members(&was)
         .map_err(|e| ApiError::new(409, format!("trust file is not valid now: {e:#}")))?;
     let cur = node.members.read().unwrap().seq;
     if list.network != node.members.read().unwrap().network {
@@ -396,7 +409,8 @@ fn edit_trust(node: &Node, f: impl FnOnce(&mut MemberList, &str, &rusqlite::Tran
         f(&mut list, &fmt_key(&node.seed.public()), &tx)?;
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
-        write_atomic(path, &serde_json::to_vec_pretty(&list).expect("JSON"))?;
+        // Dropped without a commit, `tx` takes back what `f` wrote.
+        if !replace_if_unchanged(path, &was, &serde_json::to_vec_pretty(&list).expect("JSON"))? { return Ok(None); }
         tx.commit()
     };
     // The file is written either way: adopt it, as the trust watcher would.
@@ -405,13 +419,14 @@ fn edit_trust(node: &Node, f: impl FnOnce(&mut MemberList, &str, &rusqlite::Tran
     // As when the trust watcher adopts a change: held identities newly in our names, and a sync with the new peer now.
     node.certify_identities();
     node.resync.notify_one();
-    Ok(list)
+    Ok(Some(list))
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ApiError> {
+/// Puts `data` in the place of the file at `path` if that still holds `was`. False: it does not.
+fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<bool, ApiError> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", b64u(&currents_core::random_bytes::<6>())));
-    let r = (|| -> std::io::Result<()> {
+    let r = (|| -> std::io::Result<bool> {
         // Owner-only whatever the umask, so the node never writes a trust file it would then refuse.
         let mut f = crate::private_fs::options().write(true).create_new(true).open(&tmp)?;
         // Keep who may read it (iroh-relay's allowlist, say); never group or other write.
@@ -422,9 +437,12 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ApiError> {
         }
         f.write_all(data)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        // Last, after all that takes time.
+        if std::fs::read(path)? != was { return Ok(false); }
+        std::fs::rename(&tmp, path)?;
+        Ok(true)
     })();
-    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    if !matches!(r, Ok(true)) { let _ = std::fs::remove_file(&tmp); }
     r.map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()).into())
 }
 
@@ -546,6 +564,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     let mut suggested: Vec<String> = Vec::new();
     let mut names = Vec::new();
     let list = edit_trust(node, |list, me, _| {
+        (added_name, suggested) = (false, Vec::new()); // of an earlier try
         // A fresh host (this node alone on its trust file) takes the inviter's relays: it has no others and may need
         // them to reach the inviter. An existing host keeps its own: an inviter must not route all of its traffic
         // through relays of the inviter's choosing. Those it lacks are suggested.
@@ -977,6 +996,40 @@ mod tests {
         assert!(joined_for(&a, "alice").unwrap()["joined"].as_array().unwrap().is_empty(), "not a join");
         let spent: i64 = a.store.conn().query_row("SELECT count(*) FROM join_invites WHERE spent_by IS NOT NULL", [], |x| x.get(0)).unwrap();
         assert_eq!(spent, 0);
+    }
+
+    /// The client wrote the trust file between the node's reading and its writing: the friend it had let in was gone.
+    #[test]
+    fn a_trust_edit_keeps_what_somebody_else_wrote_meanwhile() {
+        let a = node_on([8u8; 32], &["alice"]);
+        let path = a.opts.members_file.clone().unwrap();
+        let entry = |name: &str| NodeEntry { name: name.into(), key: fmt_key(&currents_core::keys::Seed::generate().public()), addrs: vec![], names: vec![name.into()] };
+        let (friend, ours) = (entry("friend"), entry("ours"));
+        let mut tries = 0;
+        let list = edit_trust(&a, |list, _, db| {
+            tries += 1;
+            db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, full) VALUES (?, 'written', '', '', 0, 0)", [format!("n{tries}")])
+                .map_err(anyhow::Error::from)?;
+            if tries == 1 {
+                let mut theirs = crate::config::Config::parse_members(&std::fs::read(&path).unwrap()).unwrap();
+                theirs.nodes.push(friend.clone());
+                theirs.seq += 1;
+                std::fs::write(&path, serde_json::to_vec(&theirs).unwrap()).unwrap();
+            }
+            list.nodes.push(ours.clone());
+            Ok(())
+        }).unwrap();
+        assert_eq!(tries, 2);
+        let on_disk = crate::config::Config::parse_members(&std::fs::read(&path).unwrap()).unwrap();
+        for l in [&list, &on_disk, &*a.members.read().unwrap()] {
+            for n in [&friend, &ours] {
+                assert_eq!(l.nodes.iter().filter(|x| x.key == n.key).count(), 1, "{}", n.name);
+            }
+        }
+        let written: i64 = a.store.conn().query_row("SELECT count(*) FROM join_invites WHERE name = 'written'", [], |x| x.get(0)).unwrap();
+        assert_eq!(written, 1, "the first try's store writes are taken back");
+        let left = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("tmp-")).count();
+        assert_eq!(left, 0, "no file of the first try is left");
     }
 
     #[test]
