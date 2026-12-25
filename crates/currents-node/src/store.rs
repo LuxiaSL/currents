@@ -217,7 +217,7 @@ CREATE VIEW replicated AS SELECT messages.*, e.env FROM messages LEFT JOIN envel
 const STORE_VERSION: i64 = currents_core::versions::STORE;
 
 /// Each message `m` and attachment id `b.value` it names, without reading the many rows that name none.
-const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b WHERE m.blobs != '[]'";
+pub(crate) const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b WHERE m.blobs != '[]'";
 
 /// Read-only connections (`Store::read`).
 pub(crate) const READERS: usize = 8;
@@ -284,6 +284,8 @@ pub struct Extra {
     pub reply_to: Option<String>,
     /// Written here just now: not stored once its sender's certificate is revoked.
     pub fresh: bool,
+    /// Keys it is sealed to whose agents here do not see it (`guard`, block).
+    pub hide: Vec<String>,
 }
 
 impl Extra {
@@ -296,7 +298,7 @@ impl Extra {
                    else if meta.current.is_some() { "post" } else { "mail" };
         let mentions = (!meta.mentions.is_empty())
             .then(|| format!(",{},", meta.mentions.iter().map(|m| norm(m)).collect::<Vec<_>>().join(",")));
-        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), fresh: false }
+        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), fresh: false, hide: vec![] }
     }
 }
 
@@ -698,6 +700,11 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
+/// The keys a row is sealed to, without those whose agents do not see it.
+fn audience(h: &Header, extra: &Extra) -> Result<String> {
+    Ok(serde_json::to_string(&h.audience.iter().filter(|k| !extra.hide.contains(k)).collect::<Vec<_>>())?)
+}
+
 /// Keeps the envelope JSON of the row just inserted (`envelopes`).
 fn put_envelope(db: &Connection, json: &str) -> Result<()> {
     db.execute("INSERT INTO envelopes (id, env) VALUES (?, ?)", params![db.last_insert_rowid(), json])?;
@@ -926,6 +933,7 @@ impl Store {
         }
         crate::invite::init(&db)?;
         crate::wake::init(&db)?;
+        crate::guard::init(&db)?;
         let mut free = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
@@ -1132,7 +1140,7 @@ impl Store {
                 if replay { None } else { extra.meta.as_deref() },
                 if replay { None } else { extra.mentions.as_deref() },
                 if replay { None } else { extra.reply_to.as_deref() },
-                if replay { "[]".to_string() } else { serde_json::to_string(&h.audience)? },
+                if replay { "[]".to_string() } else { audience(h, extra)? },
                 key.trim_end_matches('='),
                 (!replay).then(|| seal_ck(&self.ck_key, &env.id, ck)).transpose()?,
             ],
@@ -1179,7 +1187,6 @@ impl Store {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn get(&self, id: i64, viewer: &Caller) -> Result<Option<Row>> {
         let mut row = row_by(&self.read(), "id = ?", params![MAX_TEXT, id])?.filter(|r| self.visible(r, viewer));
         self.screen_rows(viewer, row.as_mut_slice())?;
@@ -1664,6 +1671,12 @@ impl Store {
                                   AND day != 'local' AND {})", Served::sql()), served.params([id.to_string().into()]), |r| r.get(0)).optional()?)
     }
 
+    /// Whether a peer that is served an envelope naming attachment `id` may have it (`served_blob`), held here or not.
+    pub fn serves_blob(&self, id: &str, served: &Served) -> Result<bool> {
+        Ok(self.read().prepare(&format!("SELECT 1 FROM {NAMING} AND b.value = ?6 AND day != 'local' AND {}", Served::sql()))?
+            .exists(served.params([id.to_string().into()]))?)
+    }
+
     pub fn envelopes(&self, ids: &[String]) -> Result<Vec<String>> {
         let db = self.read();
         let mut st = db.prepare("SELECT env FROM replicated WHERE env_id = ?")?;
@@ -1987,11 +2000,17 @@ impl Store {
     /* Attachments */
 
     pub fn put_blob(&self, id: &str, data: &[u8], now_ms: i64) -> Result<()> {
-        let db = self.conn();
-        db.execute(
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let asked = crate::guard::asked_for(&tx, id)?;
+        let new = tx.execute(
             "INSERT OR IGNORE INTO blobs (id, data, size, created) VALUES (?, ?, ?, ?)",
             params![id, data, data.len() as i64, now_ms],
         )?;
+        if new > 0 {
+            crate::guard::stored_blob(&tx, id, data.len(), asked)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2014,10 +2033,12 @@ impl Store {
         Ok(self.read().prepare("SELECT 1 FROM blobs WHERE id = ?")?.exists([id])?)
     }
 
-    /// Blob ids some stored envelope references that this node does not hold yet.
+    /// Blob ids some stored envelope references that this node does not hold yet, without those that wait to be opened
+    /// (`guard`).
     pub fn missing_blobs(&self, after: &str, limit: usize) -> Result<Vec<String>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT id FROM pending_blobs WHERE id > ? ORDER BY id LIMIT ?")?;
+        let mut st = db.prepare("SELECT id FROM pending_blobs p WHERE id > ?
+            AND NOT EXISTS (SELECT 1 FROM guard_ask a WHERE a.id = p.id AND a.wanted = 0) ORDER BY id LIMIT ?")?;
         let rows = st.query_map(params![after, i64::try_from(limit)?], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -2515,7 +2536,7 @@ impl Store {
                     parents = ?, audience = ?, agent_key = ?, agent_sig = ?, readers = ?, text = ?, files = ?, kind = ?, \
                     meta = ?, mentions = ?, reply_to = ?, ck = ? WHERE env_id = ? AND mode = 'sealed'",
                    params![h.from, v.sender_sub, h.to, h.thread, h.mode.as_str(), serde_json::to_string(&h.parents)?,
-                           serde_json::to_string(&h.audience)?, h.attest.key.trim_end_matches('='), h.attest.sig, readers,
+                           audience(h, extra)?, h.attest.key.trim_end_matches('='), h.attest.sig, readers,
                            text, files, extra.kind, extra.meta, extra.mentions, extra.reply_to,
                            seal_ck(&self.ck_key, env_id, ck)?, env_id])?;
         Ok(())
