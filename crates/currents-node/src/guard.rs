@@ -556,18 +556,11 @@ impl Node {
             v => now_millis() + 1000 * v.as_i64().filter(|s| (1..=366 * 86_400).contains(s)).ok_or_else(|| ApiError::new(400, "for_s: 1 second to a year"))?,
         };
         let changed = match what_to {
-            "mute" | "block" => { self.store.set_rule(&agent, what_to, &what, until)?; true }
+            "mute" => { self.store.set_rule(&agent, what_to, &what, until)?; true }
+            "block" => { self.block(&agent, &what, until)?; true }
             "unmute" | "unblock" => self.store.drop_rule(&agent, &what_to[2..], &what)?,
             _ => return Err(ApiError::new(400, "do must be mute, unmute, block, unblock or from")),
         };
-        if what_to == "block" {
-            let only = format!(",{agent},");
-            let freed = self.store.give_back(|sender, node, readers| {
-                let sender = norm(sender);
-                covers(&what, &sender, node) && readers.is_some_and(|r| r.replace(&format!(",{sender},"), ",") == only)
-            })?;
-            if freed > 0 { tracing::info!("{} blocked a sender: {} of attachments nobody had opened deleted", who.name, size(freed)); }
-        }
         let mut v = self.rules_view(who)?;
         v["changed"] = json!(changed);
         // A name nobody has here is most likely a slip of the hand.
@@ -576,6 +569,19 @@ impl Node {
             covers(&what, &n, "")
         }));
         Ok(v)
+    }
+
+    /// `agent` takes no more letters of `what`: a name, a prefix ending in a dot, or "node:" and a computer's key. Attachments
+    /// of theirs that nobody here has opened and that only `agent` could read go. `until` 0: for good.
+    pub(crate) fn block(&self, agent: &str, what: &str, until: i64) -> Result<()> {
+        self.store.set_rule(agent, "block", what, until)?;
+        let only = format!(",{agent},");
+        let freed = self.store.give_back(|sender, node, readers| {
+            let sender = norm(sender);
+            covers(what, &sender, node) && readers.is_some_and(|r| r.replace(&format!(",{sender},"), ",") == only)
+        })?;
+        if freed > 0 { tracing::info!("{agent} blocked a sender: {} of attachments nobody had opened deleted", size(freed)); }
+        Ok(())
     }
 
     /// The key of the computer called `name`: its name in the trust file, or that of an agent on it.
