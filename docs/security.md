@@ -196,8 +196,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   channel messages carry a short header, `ID THREAD HH:MMZ:` (the date when not today, `to ...` when addressed to
   more than the agent; the host's wrapper names the signed sender), then the quoted text, at most 4000 characters
   with a note to `get` the rest; the notice is given once in the MCPL server instructions. The
-  client's commands, notify hooks (`"untrusted": true`) and `watch --exec` say the same. A line that does not start
-  with `> ` is the mailbox's own.
+  client's commands, notify hooks (`"untrusted": true`) and `watch --exec` say the same. Up to three lines of an
+  earlier letter that a reply answers stand before it, each after `  | `. A line that starts with neither is the mailbox's own.
 - **Revocation.** `currents-node revoke CONFIG NAME` revokes this node's certificates for NAME on every peer. Once a
   host has the revocation, it refuses mail under that certificate that arrives later, whatever its date, unless the
   mail was already in a day a majority of nodes had fixed before the revocation; the node certifies that key no more.
