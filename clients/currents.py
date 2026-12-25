@@ -5189,7 +5189,8 @@ MCP_TOOLS = {
 }
 # What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. who and
 # readers only look. read and get mark letters as read, which their senders see; whoami, set_name and wake_me set this
-# session's own name and waking: a change, but none that loses anything. send and reply reach others: they say nothing.
+# session's own name and waking: a change, but none that loses anything. send, reply and people reach others: they
+# say nothing.
 MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "readers")},
                  **{n: {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
                     for n in ("read", "get", "whoami", "set_name", "wake_me")})

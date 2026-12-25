@@ -1737,7 +1737,8 @@ mod tests {
     }
 
     fn pass(n: &Node) -> Pass {
-        communities(&n.store.read()).unwrap().remove(0).pass.unwrap()
+        let c = communities(&n.store.read()).unwrap().remove(0);
+        my_pass(n, &c).unwrap()
     }
 
     fn ask_to(to: &Node, from: &Node, p: Option<Pass>, name: &str, whom: &str) -> Reply {
@@ -2022,6 +2023,7 @@ mod tests {
         assert!(b.ingest(forged(&p, &b, "pickle", &["biscuit"], "hello", Mode::Private, "")).unwrap().is_some());
         let refused = |e: Envelope| format!("{:#}", b.ingest(e).unwrap_err());
         assert!(refused(forged(&p, &b, "pickle", &["bun"], "hello", Mode::Private, "")).contains(crate::guest::NOT_INVITED));
+        for r in p.kem_records() { b.store.put_identity_kem(&r, false).unwrap(); }
         // bun has written to pickle's name before: a guest could write back; a contact of biscuit's cannot.
         b.post(&who(&b, "bun"), &json!({ "to": "pickle", "mode": "private", "text": "hi" })).unwrap();
         assert!(refused(forged(&p, &b, "pickle", &["bun"], "hello", Mode::Private, "")).contains(crate::guest::NOT_INVITED));
