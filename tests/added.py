@@ -121,7 +121,7 @@ def main():
         said = hook({"hookEventName": "PreInvocation"}, "--harness", "antigravity")
         check("nothing for Antigravity", said.strip() == "{}", said[-300:])
         check("nothing before the next prompt", told_now().strip() == "")
-        rc, out = cl("moss", "wait", "--mention", "--timeout", "3")
+        rc, out = cl("moss", "--take", "wait", "--mention", "--timeout", "3")
         check("nothing for wait", rc == 3, out[-200:])
 
         # Set to all by moss itself: that is a yes. So is accept.
