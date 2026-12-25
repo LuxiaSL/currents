@@ -547,6 +547,11 @@ def proc_start(pid):
         return "?"
 
 
+def same_start(a, b):
+    # Whether two answers of proc_start for one process number may mean the same process. "?" fits every one that runs.
+    return bool(a and b) and (a == b or "?" in (a, b))
+
+
 def claude_pid():
     # The Claude Code process around this one. Claude Code names it to hooks and commands; an MCP server is told only
     # its messaging socket (PID.sock), or is its child.
@@ -712,14 +717,14 @@ def session_runs(book, key):
             return True  # attached by hand: mail starts a turn in it at any time
         return time.time() - s.get("seen", 0) < SESSION_IDLE  # nobody says when a thread is closed for good
     if key.startswith("claude-code:") or s.get("pids"):
-        return any(proc_start(int(p)) == t != "" for p, t in s.get("pids", {}).items() if p.isdigit())
+        return any(same_start(proc_start(int(p)), t) for p, t in s.get("pids", {}).items() if p.isdigit())
     return time.time() - s.get("seen", 0) < SESSION_IDLE
 
 
 def in_another_session(book, key, pid, started):
     # Whether the Claude Code process PID went on from session KEY to another one (/clear, resume): it runs still, KEY
     # doesn't, and a waiter of KEY's has nobody left to wake.
-    return any(k != key and k.startswith("claude-code:") and s.get("pids", {}).get(str(pid)) == started
+    return any(k != key and k.startswith("claude-code:") and same_start(s.get("pids", {}).get(str(pid)), started)
                for k, s in book["sessions"].items())
 
 
@@ -766,17 +771,22 @@ def seen_session(book, key, pid=None, goes_on=None):
     # longer running, and if this one goes on from it (GOES_ON: /clear, which empties a session and gives it a new ID;
     # None: not known), it keeps the name.
     s = book["sessions"].setdefault(key, {})
+    now = proc_start(pid) if pid else ""
     if key.startswith("claude-code:") and pid:
         for other, o in list(book["sessions"].items()):
-            if other != key and other.startswith("claude-code:") and o.get("pids", {}).pop(str(pid), None) == proc_start(pid):
+            if other != key and other.startswith("claude-code:") and same_start(o.get("pids", {}).pop(str(pid), None), now):
                 if goes_on or (goes_on is None and not s and not own_name(book, key)):
                     for x in book["names"].values():
                         if x.get("session") == other:
                             x["session"] = key
-    pids = {p: t for p, t in s.get("pids", {}).items() if p.isdigit() and t and proc_start(int(p)) == t}
-    if pid:
-        pids[str(pid)] = proc_start(pid)
+    pids = {p: t for p, t in s.get("pids", {}).items() if p.isdigit() and same_start(proc_start(int(p)), t)}
+    if pid and (now != "?" or str(pid) not in pids):  # a time that is known isn't given up for "?"
+        pids[str(pid)] = now
     s["pids"] = pids
+    # Where the system didn't say since when a process runs, it is asked again: its number may go to another one later.
+    for x in book["sessions"].values():
+        for p in [p for p, t in x.get("pids", {}).items() if t == "?" and p.isdigit()]:
+            x["pids"][p] = proc_start(int(p))
     if time.time() - s.get("seen", 0) > 60 or key.startswith("codex:"):
         s["seen"] = int(time.time())
     if key.startswith("claude-code:"):
@@ -7045,8 +7055,11 @@ def cmd_notify_hook(a):
                 started = started or proc_start(pid)
 
                 def gone():
+                    nonlocal started
                     now = proc_start(pid)  # "?": it runs, and a busy system didn't say since when
-                    return (superseded() or not now or "?" not in (now, started) and now != started
+                    if started == "?" and now:
+                        started = now  # from here on another process with this number is told apart
+                    return (superseded() or not same_start(now, started)
                             or in_another_session(read_book(), key, pid, started))
                 while time.time() < deadline and not gone():
                     if nobody_there(key):

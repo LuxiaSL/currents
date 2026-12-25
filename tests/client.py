@@ -446,6 +446,91 @@ def reprove():
     print("ok: watch proves the node again before each reconnect")
 
 
+def silent_ps():
+    # A busy system may not say since when a process runs: proc_start answers "?". That session is open all the same, and
+    # its time is written down once it is known, so that another process with its number is told apart later.
+    im = load()
+    im.DIR = tempfile.mkdtemp()
+    for k in ("CLAUDE_PID", "CLAUDE_CODE_SESSION_ID", "CURRENTS_SESSION"):
+        os.environ.pop(k, None)
+    one, two = ("claude-code:%08d-0000-4000-8000-000000000000" % n for n in (1, 2))
+    says = {}
+    im.proc_start = lambda pid: says.get(pid, "")
+    pids = lambda key: im.read_book()["sessions"].get(key, {}).get("pids")
+
+    def seen(key, pid, **k):
+        with im.Book() as book:
+            im.seen_session(book, key, pid, **k)
+
+    def take(name, key):
+        with im.Book() as book:
+            im.take_name(book, name, key, True)
+    for written, now in (("?", "monday"), ("monday", "?"), ("?", "?"), ("monday", "monday")):
+        says[41] = written
+        im.write_private(im.book_path(), "{}")
+        seen(one, 41)
+        take("moss", one)
+        says[41] = now
+        book = im.read_book()
+        assert im.session_runs(book, one) and im.held_by_other(book, "moss", two) == one, (written, now)
+        says[42] = "tuesday"
+        seen(two, 42)  # another session is here: the first one's time is written down if it is known now
+        assert pids(one) == {"41": "monday" if "monday" in (written, now) else "?"}, (written, now, pids(one))
+        seen(one, 41)
+        assert pids(one) == {"41": "monday" if "monday" in (written, now) else "?"}, (written, now, pids(one))
+    says[41] = "monday"
+    seen(two, 42)
+    says[41] = "friday"
+    assert not im.session_runs(im.read_book(), one), "the number went to another process"
+    says[41] = ""
+    assert not im.session_runs(im.read_book(), one), "it ended"
+
+    # /clear: the process goes on in another session, which keeps the name, whichever of the two answers is missing
+    for written, now in (("?", "monday"), ("monday", "?")):
+        im.write_private(im.book_path(), "{}")
+        says[41] = written
+        seen(one, 41)
+        take("moss", one)
+        says[41] = now
+        seen(two, 41, goes_on=True)
+        book = im.read_book()
+        assert im.own_name(book, two) == "moss" and im.in_another_session(book, one, 41, written), (written, now, book)
+
+    # the waiter of an idle session, whose first look got no answer
+    def waits(answers, clear=False):
+        # ANSWERS: what proc_start says, one after the other; the last one stays. -> whether the hook ended by itself
+        looks = []
+
+        def look(pid):
+            looks.append(pid)
+            if clear and len(looks) == 6:
+                book = im.read_book()
+                book["sessions"] = {two: {"pids": {"41": "monday"}}}
+                im.write_private(im.book_path(), json.dumps(book))
+            return answers[min(len(looks), len(answers)) - 1]
+        im.write_private(im.book_path(), "{}")
+        im.proc_start, im.claude_pid = look, lambda: 41
+        im.hook_name, im.nobody_there = (lambda *a, **k: None), (lambda key: False)
+        im.notify_is_off = lambda name: False
+        im.waiter_slot = lambda *a: ((lambda: False), (lambda: None))
+        im.NOTIFY_UNNAMED, im.NOTIFY_WAIT = 0.01, 62  # 2 s at most
+        os.environ["CLAUDE_PID"], stdin = "41", sys.stdin
+        sys.stdin = io.StringIO(json.dumps({"hook_event_name": "Stop", "session_id": one.partition(":")[2]}))
+        began = time.time()
+        try:
+            im.cmd_notify_hook(type("A", (), {"harness": None, "as_": None})())
+        except SystemExit:
+            pass
+        finally:
+            sys.stdin = stdin
+            del os.environ["CLAUDE_PID"]
+        return time.time() - began < 1.5
+    assert waits(["?"] * 8 + ["monday"] * 8 + ["friday"]), "the window closed and its number went to another process"
+    assert waits(["?"] * 4 + ["monday"], clear=True), "/clear after a first look without an answer"
+    assert not waits(["?"] * 8 + ["monday"] * 8 + ["?", "monday"]), "a window that is open is waited for"
+    print("ok: a session is open also when the system doesn't say since when")
+
+
 def quiet_commands():
     # What mute, block and notify from ask of the node, from the shell and from the tools, and what a tool can't smuggle in.
     im, asked = load(), []
@@ -2376,6 +2461,7 @@ if __name__ == "__main__":
     local()
     show()
     reprove()
+    silent_ps()
     quiet_commands()
     current_wake()
     antigravity()
