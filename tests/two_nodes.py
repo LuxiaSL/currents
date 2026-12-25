@@ -8,6 +8,7 @@ and attachments; then a trust change each node takes on its own adds node C and 
 Everything is throwaway: node keys and agent identities in --workdir.
 Needs `websockets` (pip) for the MCPL check; skipped if missing.
 """
+import alone  # noqa: F401 - first: a home folder of its own
 import argparse
 import http.client
 import json
@@ -518,7 +519,8 @@ def main():
             check("MCPL initialize", init["result"]["serverInfo"]["name"] == "currents" and "mcpl" in init["result"]["capabilities"]["experimental"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             tl = json.loads(ws.recv(timeout=5))
-            check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "get", "currents", "current_send", "ui_consent", "receipts", "readers", "current_new",
+            check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "get", "currents", "current_send", "ui_consent", "receipts", "readers", "current_new", "current_accept", "current_leave",
+                                                                              "mute", "block", "wake_from",
                                                                               "live", "live_open", "live_join", "live_write", "live_read", "live_wake", "live_close"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "thread", "arguments": {"thread": "t1"}}}))
             tc = json.loads(ws.recv(timeout=5))
@@ -608,6 +610,24 @@ def main():
         rc, _ = im("B", "bob", "download", fid, "-o", "got.bin")
         with open(existing, "rb") as dst:
             check("downloading again preserves an existing destination", rc != 0 and dst.read() == b"keep existing file")
+
+        # The sender's file name names no file of the reader's: not the client's, nor the one the node's API suggests.
+        rules = os.path.join(work, "CLAUDE.md")
+        with open(rules, "w") as f:
+            f.write("theirs")
+        rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "rules", "--file", rules, "some rules")
+        with open(rules, "w") as f:
+            f.write("mine")
+        got, dt = wait_for(lambda: [m for m in msgs("B", "bob", "thread=rules") if m["files"]])
+        mid, fid = (got[0]["id"], got[0]["files"][0]["id"]) if got else ("", "")
+        saved, dt = wait_for(lambda: im("B", "bob", "download", mid)[0] == 0, timeout=30, every=1)
+        ours = os.path.join(work, "currents-%s-1.txt" % mid[:8])
+        with open(rules) as f:
+            check("a file called CLAUDE.md is saved under a name of ours", saved and os.path.exists(ours) and f.read() == "mine", sorted(os.listdir(work)))
+        r = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/api/files/%s?download=1" % (pb, fid),
+                                                          headers={"Authorization": "Bearer " + token("B", "bob")}), timeout=10)
+        check("and the node's API suggests one too", r.headers["Content-Disposition"] == 'attachment; filename="currents-%s.txt"' % fid[:12],
+              r.headers["Content-Disposition"])
 
         # 5. Local trust change: seq 2 (adds node C and member u.dave) given only to A.
         take_ports("C")

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """The first two computers of a network: `start` on one that has nothing yet, `invite`, `join` on the other, and a
-letter each way. A first start that fails can be repeated. Then what `start` refuses, leaving everything as it was: a
+letter each way. Many invites at once. A first start that fails can be repeated. Then what `start` refuses, leaving everything as it was: a
 computer that already has a node (running or not, its config in the usual folder or not) or a key of that name, and
 names, relays and addresses no node would take. Loopback only: no relay is contacted.
 
   python3 tests/start.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import argparse
+import csv
+import datetime
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -28,7 +31,7 @@ def main():
         env = client_env(path(host), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"))
         return run_client(a.currents, env, *args, timeout=150)
 
-    def fresh(host):  # the options that keep two hosts apart on one machine
+    def fresh(host):  # the options that keep two hosts apart on one machine, and all of them off the usual port
         api, udp = ports[host]
         return "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp
 
@@ -61,10 +64,10 @@ def main():
             check("start refuses the name %r and says why" % name, rc in (1, 2) and "name" in out.lower(), out[-200:])
         rc, out = cl("a", "start", "alice", "--relay", "relay.example.org", *fresh("a"))
         check("start refuses a relay without https://", rc == 1 and "https://relay.example.org" in out, out)
-        rc, out = cl("a", "start", "alice", "--no-relay", "--bin", a.bin)
+        rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a")[:4])
         check("start refuses --no-relay alone: nobody could join", rc == 1 and "--listen IP:PORT" in out, out)
         for addr in ("example.org:4433", "0.0.0.0:4433", "192.0.2.7", "::1:4433"):
-            rc, out = cl("a", "start", "alice", "--no-relay", "--bin", a.bin, "--listen", addr)
+            rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a")[:4], "--listen", addr)
             check("start refuses --listen %s, which no invite could carry" % addr, rc == 1 and "IP:PORT" in out, out)
         check("and none of these set anything up", not os.path.exists(path("a", "node")))
 
@@ -78,7 +81,7 @@ def main():
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         said = out.splitlines()  # its stdout, then its stderr
         check("start makes the first node, says how to invite and ends as join.sh does", rc == 0 and len(said) > 1
-              and "currents invite --name bob " in said[0] and said[1] == "done: you are alice", out)
+              and "currents invite --name biscuit " in said[0] and said[1] == "done: you are alice", out)
         check("--no-relay: no relay in the config or the trust file", load("a", "node", "config.json")["relay"] == []
               and load("a", "node", "members.json")["relays"] == [])
 
@@ -96,6 +99,39 @@ def main():
 
         rc, out = cl("a", "invite", "--name", "zoe")
         spare = next((line for line in out.splitlines() if line.startswith("im1")), "")
+
+        # Many at once: a table with a row for each name, for this user alone.
+        names, table = path("a", "names.txt"), path("a", "invites.csv")
+        with open(names, "w", encoding="utf-8") as f:
+            f.write("\ufeffjuniper\n\n# the night shift\npickle  # brings the telescope\nbob\nzoe\n")
+        rc, out = cl("a", "invite", "--each", names, "--to", table, "--ttl", "7d")
+        check("invite --each leaves out a name that is taken or has an open invite, says why, and goes on", rc == 1
+              and "2 invites in " in out and "left out bob: " in out and "already held" in out
+              and "left out zoe: has an invite that nobody has used yet" in out and "2 of 4 names left out" in out, out)
+        with open(table, encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+        inside = [[json.loads(run(a.bin, "invite-info", re.search("im1[A-Za-z0-9]+", line)[0])) for line in row[2:]] for row in rows[1:]]
+        days = [(datetime.datetime.fromisoformat(row[1].replace("Z", "+00:00")) - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 86400
+                for row in rows[1:]]
+        check("each row has a name, its time and a line for each system, with an invite for that name", len(rows) == 3
+              and [r[0] for r in rows[1:]] == ["juniper", "pickle"] and all(6.9 < d <= 7.01 for d in days)
+              and all(i["names"] == [r[0]] for r, two in zip(rows[1:], inside) for i in two)
+              and all("join.sh | bash -s -- 'im1" in r[2] and "install.ps1 | iex; currents join im1" in r[3] for r in rows[1:]),
+              [r[:2] for r in rows])
+        check("nobody else can read the table", os.name == "nt" or os.stat(table).st_mode & 0o777 == 0o600)
+        with open(table, "rb") as f:
+            was = f.read()
+        rc, out = cl("a", "invite", "--each", names, "--to", table)
+        with open(table, "rb") as f:
+            check("a table that is there is not written over", rc == 1 and "is there already" in out and f.read() == was, out)
+        with open(names, "w") as f:
+            f.write("fern\nFern\n")
+        rc, out = cl("a", "invite", "--each", names, "--to", path("a", "other.csv"))
+        rc2, out2 = cl("a", "invite", "--name", "fern", "--ttl", "8d")
+        listed = cl("a", "invite", "list")[1]
+        check("a name that is there twice, or more than 7 days: refused, and nobody is invited", rc == 1 and "twice in it: Fern, fern" in out
+              and rc2 == 2 and "7d at most" in out2 and "fern" not in listed and "juniper" in listed
+              and not os.path.exists(path("a", "other.csv")), out + out2)
 
         before = state()
         for name in ("alice", "carol"):

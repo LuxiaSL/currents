@@ -4,7 +4,9 @@
 #
 # Saved as a file: install.ps1 [-Tag TAG] [-From DIR]
 #   -Tag TAG   install that release (default: the latest one; a prerelease only this way)
-#   -From DIR  install from a directory holding the release files (CI's own build); no GitHub lookups
+#   -From DIR  install from a directory holding the release files (CI's own build); no GitHub lookups. Its signature is
+#              checked if it has one (release.sigstore.json); with -Tag it must be that release's
+# Before anything is installed, the files' signature is checked: built by this repository's build.yml from that release's tag.
 # Re-running upgrades in place, also what was installed when Currents was called islandmail: that name's commands go on
 # working, and its folder is used where it is. macOS and Linux: install.sh.
 param([string]$Tag = "", [string]$From = "")
@@ -20,11 +22,12 @@ if (-not (Test-Path (Join-Path $HOME ".local\share\currents")) -and (Test-Path (
 $Share = Join-Path $HOME ".local\share\$ShareName"
 
 function Die([string]$msg) { Write-Host "currents install: $msg" -ForegroundColor Red; throw "currents install: $msg" }
-# A native command's exit code, its output dropped. Windows PowerShell turns native stderr into errors, which
+# A native command's exit code; the last line it wrote is kept in $LastLine. Windows PowerShell turns native stderr into errors, which
 # "Stop" would throw on, so this runs with "Continue".
 function Quiet([string]$exe, [string[]]$rest) {
     $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    try { & $exe @rest *> $null } finally { $ErrorActionPreference = $eap }
+    try { $out = @(& $exe @rest 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) } finally { $ErrorActionPreference = $eap }
+    $script:LastLine = $(if ($out.Count) { $out[-1] } else { "it doesn't say why" })
     $LASTEXITCODE
 }
 
@@ -37,6 +40,490 @@ function Get-ReleaseFile([string]$f) {
         Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 "https://github.com/$Repo/releases/download/$Tag/$f" -OutFile (Join-Path $tmp $f)
     }
 }
+
+$WhatFor = ""  # added to what is said when there's no Python or package for it
+function No-Package {
+    Die "could not get the Python package 'cryptography' from pypi.org: $LastLine. ${WhatFor}Behind a company proxy: set `$env:HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (`$env:PIP_INDEX_URL, for uv `$env:UV_INDEX_URL)"
+}
+# A Python environment in $venv with what pip is told in $what (uv when present: much faster than venv + pip). Never a
+# cryptography that would have to be compiled: an older version with a ready-made package instead.
+function New-Venv([string]$venv, [string[]]$what) {
+    $vpy = Join-Path $venv "Scripts\python.exe"
+    if (Get-Command uv -ErrorAction SilentlyContinue) {
+        if (-not (Test-Path $vpy) -and (Quiet uv @("venv", "-q", $venv)) -ne 0) { Die "uv venv $venv failed: $LastLine. $WhatFor" }
+        if ((Quiet uv (@("pip", "install", "-q", "--python", $vpy, "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
+    } else {
+        if (-not (Test-Path $vpy)) {
+            # python.exe may be the Microsoft Store stub, which runs nothing: try each candidate.
+            $made = $false
+            foreach ($cand in @(@("py", "-3"), @("python"), @("python3"))) {
+                if (-not (Get-Command $cand[0] -ErrorAction SilentlyContinue)) { continue }
+                $pargs = @($cand | Select-Object -Skip 1)
+                if ((Quiet $cand[0] ($pargs + @("-c", "import sys; sys.exit(sys.version_info < (3, 9))"))) -ne 0) { continue }
+                if ((Quiet $cand[0] ($pargs + @("-m", "venv", $venv))) -eq 0) { $made = $true; break }
+            }
+            if (-not $made) { Die "Currents needs Python 3.9 or newer, and there is none here. ${WhatFor}This installs it without admin rights: winget install --scope user Python.Python.3.12   (or take it from https://www.python.org). Then open a new PowerShell and run the same line again" }
+        }
+        if ((Quiet $vpy (@("-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip"), "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
+    }
+}
+
+# What the check needs: exactly these files of the Python package index, by their SHA-256.
+$Requirements = @'
+# Written by .github/pin_requirements.py. Intel Macs: 48.0.1 is the last version with a ready-made package for them; a newer one would have to be compiled there.
+cffi==2.0.0 ; python_full_version < '3.10' and platform_python_implementation != 'PyPy' \
+    --hash=sha256:00bdf7acc5f795150faa6957054fbbca2439db2f775ce831222b66f192f03beb \
+    --hash=sha256:0cf2d91ecc3fcc0625c2c530fe004f82c110405f101548512cce44322fa8ac44 \
+    --hash=sha256:19f705ada2530c1167abacb171925dd886168931e0a7b78f5bffcae5c6b5be75 \
+    --hash=sha256:203a48d1fb583fc7d78a4c6655692963b860a417c0528492a6bc21f1aaefab25 \
+    --hash=sha256:24b6f81f1983e6df8db3adc38562c83f7d4a0c36162885ec7f7b77c7dcbec97b \
+    --hash=sha256:256f80b80ca3853f90c21b23ee78cd008713787b1b1e93eae9f3d6a7134abd91 \
+    --hash=sha256:2de9a304e27f7596cd03d16f1b7c72219bd944e99cc52b84d0145aefb07cbd3c \
+    --hash=sha256:3e17ed538242334bf70832644a32a7aae3d83b57567f9fd60a26257e992b79ba \
+    --hash=sha256:3e837e369566884707ddaf85fc1744b47575005c0a229de3327f8f9a20f4efeb \
+    --hash=sha256:3f4d46d8b35698056ec29bca21546e1551a205058ae1a181d871e278b0b28165 \
+    --hash=sha256:44d1b5909021139fe36001ae048dbdde8214afa20200eda0f64c068cac5d5529 \
+    --hash=sha256:45d5e886156860dc35862657e1494b9bae8dfa63bf56796f2fb56e1679fc0bca \
+    --hash=sha256:4671d9dd5ec934cb9a73e7ee9676f9362aba54f7f34910956b84d727b0d73fb6 \
+    --hash=sha256:61d028e90346df14fedc3d1e5441df818d095f3b87d286825dfcbd6459b7ef63 \
+    --hash=sha256:66f011380d0e49ed280c789fbd08ff0d40968ee7b665575489afa95c98196ab5 \
+    --hash=sha256:6d02d6655b0e54f54c4ef0b94eb6be0607b70853c45ce98bd278dc7de718be5d \
+    --hash=sha256:730cacb21e1bdff3ce90babf007d0a0917cc3e6492f336c2f0134101e0944f93 \
+    --hash=sha256:8941aaadaf67246224cee8c3803777eed332a19d909b47e29c9842ef1e79ac26 \
+    --hash=sha256:8eca2a813c1cb7ad4fb74d368c2ffbbb4789d377ee5bb8df98373c2cc0dee76c \
+    --hash=sha256:afb8db5439b81cf9c9d0c80404b60c3cc9c3add93e114dcae767f1477cb53775 \
+    --hash=sha256:b18a3ed7d5b3bd8d9ef7a8cb226502c6bf8308df1525e1cc676c3680e7176739 \
+    --hash=sha256:b21e08af67b8a103c71a250401c78d5e0893beff75e28c53c98f4de42f774062 \
+    --hash=sha256:b4c854ef3adc177950a8dfc81a86f5115d2abd545751a304c5bcf2c2c7283cfe \
+    --hash=sha256:b882b3df248017dba09d6b16defe9b5c407fe32fc7c65a9c69798e6175601be9 \
+    --hash=sha256:c654de545946e0db659b3400168c9ad31b5d29593291482c43e3564effbcee13 \
+    --hash=sha256:c6638687455baf640e37344fe26d37c404db8b80d037c3d29f58fe8d1c3b194d \
+    --hash=sha256:c8d3b5532fc71b7a77c09192b4a5a200ea992702734a2e9279a37f2478236f26 \
+    --hash=sha256:d48a880098c96020b02d5a1f7d9251308510ce8858940e6fa99ece33f610838b \
+    --hash=sha256:da68248800ad6320861f129cd9c1bf96ca849a2771a59e0344e88681905916f5 \
+    --hash=sha256:dbd5c7a25a7cb98f5ca55d258b103a2054f859a46ae11aaf23134f9cc0d356ad \
+    --hash=sha256:de8dad4425a6ca6e4e5e297b27b5c824ecc7581910bf9aee86cb6835e6812aa7 \
+    --hash=sha256:f73b96c41e3b2adedc34a7356e64c8eb96e03a3782b535e043a986276ce12a49 \
+    --hash=sha256:fc33c5141b55ed366cfaad382df24fe7dcbc686de5be719b207bb248e3053dc5 \
+    --hash=sha256:fc7de24befaeae77ba923797c7c87834c73648a05a4bde34b3b7e5588973a453 \
+    --hash=sha256:fe562eb1a64e67dd297ccc4f5addea2501664954f2692b69a76449ec7913ecbf
+cffi==2.1.1 ; python_full_version >= '3.10' and platform_python_implementation != 'PyPy' \
+    --hash=sha256:194cffa889098ced9976c3fc6340305e43f6303657d298da55366907c05c22d6 \
+    --hash=sha256:19ee6127ee34de7d83ce3d371ebc5ed91addbdcc39f9ab15ce4eb35a4e534971 \
+    --hash=sha256:1aa5645c30469b09530c4ebca77ebf8f17618293c58f8549cb1a543a50236e7d \
+    --hash=sha256:27350daa11d4f10c540e6e89dada4c54feb7256ad03e9a4dc075ebad7ba360d1 \
+    --hash=sha256:2ae64be792b8966f2c69538199728b290e34726562896df1e5dc8ffd8d8188e8 \
+    --hash=sha256:3222ba5d678f80a030e6afbcc33dc1ae5cb45facabb61cee2c7016b8432fde48 \
+    --hash=sha256:3311ed60d36f83378794e1009ac6258bafbf81f7888b4caa7b35a521e3f95813 \
+    --hash=sha256:34e261f78cb6ceaaa36f42f2613f4380d94d9c759a9c73c769ee6e0247364632 \
+    --hash=sha256:398aff33cee2767e3e781d2554c54bd0dff386bb437581e0d8011fde1a942ec1 \
+    --hash=sha256:42f6930c31dc7f50732c9ae793c2786c7b6b044195967bbdde40bb9be81c4cc0 \
+    --hash=sha256:507a24c282e0f42f8ed737cf048572cbf580468da5555764a8331735e9c736b6 \
+    --hash=sha256:58acb8ab8e295e6c5ea12f888cbb13cf21511ef2a3303a23f4325c29d17fe5c1 \
+    --hash=sha256:5a59cc1c4442bc3d5c703bf720b51138d0bfc173618807c9ee2490a7541dd3d9 \
+    --hash=sha256:63bbfd5ded17c4840ac07cd8f1c21ba9d9708141f840b324f422f41b207e3973 \
+    --hash=sha256:661c298b4821edebead0c91edd2b00374d67ad7c5a1f7a91d4442633b79d6a72 \
+    --hash=sha256:68e62fe11f30d5ca8289242866f0a5291402d8529ca2178ab8afc5c9694ae890 \
+    --hash=sha256:7bde5e4cc5c10140859842b9d383af292b22639a4dffb725314baf45968cef80 \
+    --hash=sha256:9d2055050ea716bd38b7f7f1579c275386646b4894c155a3e2f3cd62ed41b7c6 \
+    --hash=sha256:a48d62ab9d6f4f98c983223a547af44be6ca3691074c31cecced6facd3ba2dc1 \
+    --hash=sha256:a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2 \
+    --hash=sha256:ab36d55f9ed2d067327667c2fea18dda018eb628dd6347aa01dda6cf1f5d3836 \
+    --hash=sha256:aeae0e330c9f6acd681f647d46cefd30c29f93e3392882e792e82080c9691399 \
+    --hash=sha256:b0431303acaea1089ad4b3e9ce4e6518193def1118d4073ca848635ee4ea2e96 \
+    --hash=sha256:baed1e86cc735622097354b9d1281406caf42ff42a886d29faa8e8d1630333be \
+    --hash=sha256:c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf \
+    --hash=sha256:c7659f22557c5a0bc4855cd635f55edec690cc008a40768527762cb9fb263455 \
+    --hash=sha256:c8c69575568085ba0b1b10c0249d779a214aea6f6522e949a0fc9fb0fcb449d0 \
+    --hash=sha256:c8d2c9fd1f2d16f780d15127abb050d13d1a76c03a4bd87d7e4980e45e511e12 \
+    --hash=sha256:ca82be1a1d406ecfe1d25dc16cb33488e5a16bf4438c9fb590484ea29d92478b \
+    --hash=sha256:d28630f5854ab07ab1fd4aba756de52326c82e6be15d414b12793f1975048b54 \
+    --hash=sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be \
+    --hash=sha256:e6e8cff14d6fb0be70a09c0bdc58096f501952d04624ebf867e0e56da2df8960 \
+    --hash=sha256:f16c709686a78c727bbbf059f92b0bf41c6fc60deec706d2dc19f529175a6125 \
+    --hash=sha256:f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a \
+    --hash=sha256:f81b3b8f3d4e343550fa4baa0e479bba9f2d29ce9c2e9b51d1ce1718d7442fcf \
+    --hash=sha256:fb92203a88b3d3053034db775110081c49d28be6551923805e039924093761e4
+cryptography==48.0.1 ; platform_machine == 'x86_64' and sys_platform == 'darwin' \
+    --hash=sha256:0ee6ea481db1ab889cba043ec1eda17bb9c1ea79db6722f779c3667f9f70322f \
+    --hash=sha256:266f4ee051abb2f725b74ef8072b521ce1feacf685a3364fa6a6b45548db791a \
+    --hash=sha256:32143b24adb918f078134e1e230f1eb8cc04886b92c28b5f0041aaf3e5699225 \
+    --hash=sha256:3752f2dbc8f07a30aad2932c986cea495b03bb554887828225da104f732852b6 \
+    --hash=sha256:39489bfca54c7a1f6b297efcd8bc608ab92d16c4ca631b0cad4da46724588b24 \
+    --hash=sha256:3e4a1a3232eef2e6c732827d5722db29a0cc8b27af2a4d865b094cf954be9ca1 \
+    --hash=sha256:48fe40804d4caa2288f24e70ca8c64c42dd826da0ad7e4f1b41b2128d679e6c8 \
+    --hash=sha256:4ab0a343c807bbcd90c971cd1ecf072937cd01847a9e002bef88fb47ac6be577 \
+    --hash=sha256:4fdc69f8e4316bcf0c8c8ec1f26f285d12e8142d88d96c876a59a03be3f6ae67 \
+    --hash=sha256:66fd0771e7b9c6dcd44cf1120690d2338d16d72795cf40cae2786a39eba65429 \
+    --hash=sha256:86be3b1b0b6bf09482fb50a979c508d2950ed95f5621ec77f4e385962006b83a \
+    --hash=sha256:88c852a0ae366e262e5a1744b685e6a433dc8788dd2a277e418bf4904203609d \
+    --hash=sha256:9a49ca6c81417f6a5edb50375a60cccdd70fa0a91a5211829dbea74eba94d2ac \
+    --hash=sha256:b74ca3b8e5ecdd833bf6a002ca41b4793bb27fb8f1c06ffaf2643c9e9140e31b \
+    --hash=sha256:eb86ce1af36fe65041b6db9a8bb064ee621a7e5fded0f80d475ec243477cd242 \
+    --hash=sha256:f0d27a5696721ef7a672b8c810f6aded391058e0b9486e63e6d93baf765da691 \
+    --hash=sha256:fe0180af5bf9236518a087e35bf2d9a347d5f5f51e63c579d683ddff424e3d46
+cryptography==51.0.1 ; platform_machine != 'x86_64' or sys_platform != 'darwin' \
+    --hash=sha256:0555f595f0c11827b2560d7f426cb8e7f149647fea4c51c459145864aca46d4c \
+    --hash=sha256:17805e0fa1d90997b0841d4091e7f96b333af9ad5807f6dfee3ea2e630f5ed54 \
+    --hash=sha256:1910e35b139d9521455c7883e17b07d11a47ecbf45c75abf31324e27b0987eae \
+    --hash=sha256:1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483 \
+    --hash=sha256:2dee44de9454b6530a36f2eb8cc4945c4240b9c5684f6196b19500c5ab647fff \
+    --hash=sha256:4cff43c6fde29acf0466adca952a9be5832e08fc4486d2e2bc500578b15c4854 \
+    --hash=sha256:4f5bfcf5736c4ab02a0fe25ae0fd1f9fc4153632e52bbe4a6f61a2cdd89d8ebe \
+    --hash=sha256:51cc4746ce08b4c6eb6d923e2951e020f4caf4f42a9859a9e24a6fa9ca448536 \
+    --hash=sha256:5aab91224c3816f77309554a2ffa0d00df12c335fee028e17d448678a2bd71c3 \
+    --hash=sha256:a9ce87e3b7c2c61e1372b350b2456e8944704f816fb1d9c16e884e783bf013e3 \
+    --hash=sha256:ac0637b46738379d47752aba8beeb081fb5872e185616037a9879d5c3bf9d1cd \
+    --hash=sha256:aed7bd2c5880af4e8dca50e56433c2f796a024fd6320f6eec904e228fccecae9 \
+    --hash=sha256:b5490f60ed5d4f30ac82248c09ed32fbf9c6db71d1bf71037063e4bbd7fce94f \
+    --hash=sha256:bd30acaa76c9f3a0037cb2a9250558bf207b98b9fc97dc1322654986f8a789c2 \
+    --hash=sha256:da039a0be9bf0d9f45d9993dc73335791f254049fb0acedf83b8af86d6dd99d4 \
+    --hash=sha256:e144bf3a24ddf7aeec2310e9ffb56d55fc690e8a2e6f6c1b4bb6a565acc152ce \
+    --hash=sha256:ebbced27e4707c8871ba65533b3375a2686592f14a5e928d8006ecce8d548c95 \
+    --hash=sha256:f2fba05f966c2b3e7f04b7978ffaf79c6c857d1535b8345968bd81958ff3f89b
+pycparser==2.23 ; python_full_version < '3.10' and implementation_name != 'PyPy' and platform_python_implementation != 'PyPy' \
+    --hash=sha256:78816d4f24add8f10a06d6f05b4d424ad9e96cfebf68a4ddc99c65c0720d00c2 \
+    --hash=sha256:e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934
+pycparser==3.11 ; python_full_version == '3.10.*' and implementation_name != 'PyPy' and platform_python_implementation != 'PyPy' \
+    --hash=sha256:51d5a8ba2be0bbe440b99d2112604c95bbbc3c2748a64260186c541e1729cd80 \
+    --hash=sha256:d875f09c3507d00e1aba0eecc6dcadc1352f30fff09dc6bff2f1c2935e97c2bc
+pycparser==3.12 ; python_full_version >= '3.11' and implementation_name != 'PyPy' and platform_python_implementation != 'PyPy' \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e \
+    --hash=sha256:f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6
+typing-extensions==4.16.0 ; python_full_version < '3.11' \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
+    --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
+
+'@
+
+$CheckRelease = @'
+"""Was this release really built by the repository's own build.yml, from the release's tag?
+
+    python check_release.py --repo OWNER/NAME [--tag TAG] DIR FILE...
+
+DIR holds the release's files and release.sigstore.json, the signature that build.yml publishes with them (a Sigstore
+bundle of GitHub's build attestation). Prints one line: who built it, or why not. Exit code 0 only if every FILE is right.
+Without --tag, any release's tag will do, and the line names it.
+
+install.sh and install.ps1 carry a copy of this file, so that there is nothing more to download and trust:
+change it here, then run python3 .github/embed_check.py. It needs Python 3.9 and `cryptography`, as the client does, and no
+network. The steps are those of Sigstore's client specification for a bundle with an entry in the Rekor log
+(https://github.com/sigstore/architecture-docs/blob/main/client-spec.md); tests/release_signature.py changes each part.
+"""
+import argparse
+import base64
+import calendar
+import datetime
+import hashlib
+import json
+import os
+import re
+import struct
+import sys
+
+BUNDLE = "release.sigstore.json"
+WORKFLOW = ".github/workflows/build.yml"
+# GitHub's fixed numbers of a repository and its owner: they stay when a name changes, and nobody else gets them.
+IDS = {"SauersML/currents": ("1427634154", "123714540")}
+
+# Sigstore's public instance, from https://github.com/sigstore/root-signing/blob/main/targets/trusted_root.json: its two
+# certificates, the key of the log of certificates and the key of the log of signatures (Rekor).
+# When Sigstore changes one, releases signed with the new one are refused here ("not from Sigstore", "another log") until
+# it's added. Two things notice that before anybody who installs: .github/workflows/audit.yml compares these with
+# Sigstore's list once a day, and build.yml lets this check decide before it drafts a release. New installs then get the
+# new roots with the new install.sh. An updater that uses the check already installed needs a release in between: signed
+# with the old roots, bringing the new ones. Who misses that release runs install.sh from the web again.
+ROOTS = {
+    "root": (
+        "MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO/4wCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2"
+        "MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMTEwMDcxMzU2NTlaFw0zMTEwMDUxMzU2NThaMCoxFTATBgNVBAoTDHNpZ3N0b3Jl"
+        "LmRldjERMA8GA1UEAxMIc2lnc3RvcmUwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7XeFT4rb3PQGwS4IajtLk3/OlnpgangaB"
+        "clYpsYBr5i+4ynB07ceb3LP0OIOZdxexX69c5iVuyJRQ+Hz05yi+UF3uBWAlHpiS5sh0+H2GHE7SXrk1EC5m1Tr19L9gg92j"
+        "YzBhMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRYwB5fkUWlZql6zJChkyLQKsXF+jAfBgNV"
+        "HSMEGDAWgBRYwB5fkUWlZql6zJChkyLQKsXF+jAKBggqhkjOPQQDAwNpADBmAjEAj1nHeXZp+13NWBNa+EDsDP8G1WWg1tCM"
+        "WP/WHPqpaVo0jhsweNFZgSs0eE7wYI4qAjEA2WB9ot98sIkoF3vZYdd3/VtWB5b9TNMea7Ix/stJ5TfcLLeABLE4BNJOsQ4v"
+        "nBHJ"),
+    "issuer": (
+        "MIICGjCCAaGgAwIBAgIUALnViVfnU0brJasmRkHrn/UnfaQwCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2"
+        "MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMjA0MTMyMDA2MTVaFw0zMTEwMDUxMzU2NThaMDcxFTATBgNVBAoTDHNpZ3N0b3Jl"
+        "LmRldjEeMBwGA1UEAxMVc2lnc3RvcmUtaW50ZXJtZWRpYXRlMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8RVS/ysH+NOvuDZy"
+        "PIZtilgUF9NlarYpAd9HP1vBBH1U5CV77LSS7s0ZiH4nE7Hv7ptS6LvvR/STk798LVgMzLlJ4HeIfF3tHSaexLcYpSASr1kS"
+        "0N/RgBJz/9jWCiXno3sweTAOBgNVHQ8BAf8EBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwMwEgYDVR0TAQH/BAgwBgEB/wIB"
+        "ADAdBgNVHQ4EFgQU39Ppz1YkEZb5qNjpKFWixi4YZD8wHwYDVR0jBBgwFoAUWMAeX5FFpWapesyQoZMi0CrFxfowCgYIKoZI"
+        "zj0EAwMDZwAwZAIwPCsQK4DYiZYDPIaDi5HFKnfxXx6ASSVmERfsynYBiX2X6SJRnZU84/9DZdnFvvxmAjBOt6QpBlc4J/0D"
+        "xvkTCqpclvziL6BCCPnjdlIB3Pu3BxsPmygUY7Ii2zbdCdliiow="),
+    "certificate_log": (
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiPSlFi0CmFTfEjCUqF9HuCEcYXNKAaYalIJmBZ8yyezPjTqhxrKBpMnaocVt"
+        "LJBI1eM3uXnQzQGAJdJ4gs9Fyw=="),
+    "log": (
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2G2Y+2tabdTV5BcGiBIx0a9fAFwrkBbmLSGtks4L3qX6yYY0zufBnhC8Ur/i"
+        "y55GhWP/9A/bY2LhC30M9+RYtw=="),
+    "log_name": "rekor.sigstore.dev",
+}
+
+# The releases from before release.sigstore.json was published: the SHA-256 of each one's SHA256SUMS. Each was checked on
+# 2026-12-25 with gh attestation verify: built by build.yml from its tag (up to v0.4.4 as SauersML/islandmail).
+OLD = {
+    "v0.5.2": "8251cb8e231d0d9be0a5d3902310a823b31fc7e83f524377aba3956a23da0d96",
+    "v0.5.1": "0a5e846084666026f5e722407b659ed5a152bfdaf7b3768e968d0f51555601df",
+    "v0.5.0": "56c5b7cb8c6592abcb69e18539420298d9da7c4b57fb689a631d003b439b0162",
+    "v0.4.4": "45cfaa7ec107af5b50602f6f371dd134927fa9936c6d89bcb39ecf8defb47de9",
+    "v0.4.3": "2a1351be9de7712c8961feff309549872872b036cc89cc9f5a754cd6d7c30440",
+    "v0.4.2": "d42ce97fa854b915f6a68995507c2934cd9ab38b5cd4c91cbe10973c15d58428",
+    "v0.4.1": "4a64166d95dc904d9f005de00e3bc4079156605549d0a4d379362867771eb76a",
+    "v0.4.0": "fc570b32674247b5cd049046e2c56fe9a54bacd773723602fe69ddf4b29c3818",
+    "v0.3.0": "e88d521dd1615e05087b6b0e8972b6a60f2d3cff843b1822a6915dad6d87855a",
+    "v0.2.5": "709fd3a346cc75e4cb66cf4f755d36814265c1a933a3657064cde76819f78373",
+    "v0.2.4": "17449c0501bbd7ea5aec53da02659373c41a7c04fa7588f2ca2fe6575841a479",
+    "v0.2.3": "8a9fdb15d5f936eefc4b8a02779601b7d4771e6a537b661e5461ad7f38df8433",
+    "v0.2.2": "42f7cea5438f3e15aec0913f4c6ecbce340053899f120589e3c069aef1e5acce",
+    "v0.2.1": "21f7761fd0b066f0c69cb29677429568f98bd2a2cd304a9172291e0a632f49ff",
+    "v0.2.0": "f8c80046a998d134488df4d7948b5d2911fe43cc8f7e5ca373666ec94da9cacb",
+    "v0.1.1": "a067dd4ec60f698b876714cd8128b08258ceb3ef80b49a2ae3f74bc4bbde1951",
+    "v0.1.0": "7b56169ad514e89ff1a24626608d26b561b5d1651c1d342d955de5d9487fce8a",
+}
+
+
+class Refused(Exception):
+    pass
+
+
+def need(ok, why):
+    if not ok:
+        raise Refused(why)
+
+
+def b64(text):
+    return base64.b64decode(text, validate=True)
+
+
+def sha256(data):
+    return hashlib.sha256(data).digest()
+
+
+def signed(key, signature, data, why):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    need(isinstance(key, ec.EllipticCurvePublicKey) and isinstance(key.curve, ec.SECP256R1), why + " (another kind of key)")
+    try:
+        key.verify(signature, data, ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        raise Refused(why) from None
+
+
+def log_time(entry, body, key, key_id):
+    """When the log took the entry: the log's signature over the entry with its time (the inclusion promise)."""
+    at = int(entry["integratedTime"])
+    promise = {"body": base64.b64encode(body).decode(), "integratedTime": at, "logID": key_id.hex(), "logIndex": int(entry["logIndex"])}
+    signed(key, b64(entry["inclusionPromise"]["signedEntryTimestamp"]),
+           json.dumps(promise, sort_keys=True, separators=(",", ":")).encode(), "the log did not sign its entry's time")
+    return datetime.datetime.fromtimestamp(at, datetime.timezone.utc)
+
+
+def in_log(entry, body, key, key_id, name):
+    """The entry is in the log: the path from it to the root of the log's tree (RFC 6962), and the log's signature on that root."""
+    proof = entry["inclusionProof"]
+    index, size, path = int(proof["logIndex"]), int(proof["treeSize"]), [b64(h) for h in proof["hashes"]]
+    need(0 <= index < size and all(len(h) == 32 for h in path), "its place in the log is impossible")
+    inner = (index ^ (size - 1)).bit_length()
+    need(len(path) == inner + bin(index >> inner).count("1"), "its path in the log has the wrong length")
+    node = sha256(b"\0" + body)
+    for i, other in enumerate(path):
+        node = sha256(b"\1" + (node + other if i < inner and not index >> i & 1 else other + node))
+    need(node == b64(proof["rootHash"]), "it is not in the log")
+    # The signed state of the log: name, size and root, an empty line, then signatures "- NAME BASE64" (with a long dash).
+    note = proof["checkpoint"]["envelope"]
+    need(note.count("\n\n") == 1, "the log's state can't be read")
+    text, signatures = note.split("\n\n")
+    lines = text.split("\n")
+    need(len(lines) >= 3 and lines[0].startswith(name + " - "), "the log's state is another log's")
+    need(lines[1] == str(size) and b64(lines[2]) == node, "the log's state is not the one of this entry")
+    mine = [s for n, s in re.findall("^\u2014 (\\S+) (\\S+)$", signatures, re.M) if n == name and b64(s)[:4] == key_id[:4]]
+    need(len(mine) == 1, "the log did not sign its state")
+    signed(key, b64(mine[0])[4:], (text + "\n").encode(), "the log did not sign its state")
+
+
+def certificate_logged(cert, issuer, key, key_id):
+    """The certificate is in the public log of certificates: that log's signed promise inside it (RFC 6962, 3.2)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.x509.certificate_transparency import LogEntryType, Version
+    why = "its certificate is not in the log of certificates"
+    try:
+        promises = list(cert.extensions.get_extension_for_class(x509.PrecertificateSignedCertificateTimestamps).value)
+    except x509.ExtensionNotFound:
+        raise Refused(why) from None
+    need(len(promises) == 1, why)
+    p = promises[0]
+    need(p.log_id == key_id and p.version == Version.v1 and p.entry_type == LogEntryType.PRE_CERTIFICATE
+         and isinstance(p.signature_hash_algorithm, hashes.SHA256), why)
+    ms = calendar.timegm(p.timestamp.timetuple()) * 1000 + p.timestamp.microsecond // 1000
+    of = sha256(issuer.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
+    tbs = cert.tbs_precertificate_bytes
+    signed(key, p.signature, struct.pack("!BBQH", 0, 0, ms, 1) + of + struct.pack("!I", len(tbs))[1:] + tbs
+           + struct.pack("!H", len(p.extension_bytes)) + p.extension_bytes, why)
+
+
+def certificate_right(cert, issuer, root, at):
+    """The certificate comes from Sigstore, was valid when the log took the entry, and is one for signing programs."""
+    from cryptography import x509
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID
+    for c, by in ((root, root), (issuer, root), (cert, issuer)):
+        try:
+            c.verify_directly_issued_by(by)
+        except (InvalidSignature, ValueError, TypeError):
+            raise Refused("its certificate is not from Sigstore") from None
+        need(c.not_valid_before_utc <= at <= c.not_valid_after_utc, "its certificate was not valid when it was signed")
+    known = (ExtensionOID.KEY_USAGE, ExtensionOID.EXTENDED_KEY_USAGE, ExtensionOID.SUBJECT_ALTERNATIVE_NAME, ExtensionOID.BASIC_CONSTRAINTS)
+    need(all(e.oid in known for e in cert.extensions if e.critical), "its certificate asks for something unknown")
+    try:
+        use = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+        purpose = list(cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
+    except x509.ExtensionNotFound:
+        raise Refused("its certificate is not one for signing programs") from None
+    ca = [e.value.ca for e in cert.extensions if e.oid == ExtensionOID.BASIC_CONSTRAINTS]
+    need(use.digital_signature and not use.key_cert_sign and purpose == [ExtendedKeyUsageOID.CODE_SIGNING] and not any(ca),
+         "its certificate is not one for signing programs")
+
+
+def built_by(cert, repo, tag):
+    """The build that got the certificate, as GitHub told Sigstore (https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md)."""
+    from cryptography import x509
+
+    def said(number):
+        oid = x509.ObjectIdentifier("1.3.6.1.4.1.57264.1.%d" % number)
+        try:
+            der = cert.extensions.get_extension_for_oid(oid).value.value
+        except x509.ExtensionNotFound:
+            raise Refused("its certificate doesn't say who built it") from None
+        n, start = der[1], 2   # a DER UTF8String
+        if n == 0x81:
+            n, start = der[2], 3
+        need(der[0] == 0x0c and (n < 0x80 or start == 3) and len(der) == start + n, "its certificate doesn't say who built it")
+        return der[start:].decode()
+
+    home = "https://github.com/" + repo
+    need(said(8) == "https://token.actions.githubusercontent.com", "it was not signed by a build on GitHub")
+    need(said(12) == home, "it was built by %s, not by %s" % (said(12), home))
+    if repo in IDS:
+        need((said(15), said(17)) == IDS[repo], "it was built by another repository with the name " + repo)
+    ref = said(14)
+    m = re.fullmatch("refs/tags/(v[0-9][0-9A-Za-z.+-]*)", ref)
+    need(m, "it was built from %s, which is not a release's tag" % ref)
+    need(tag in (None, m.group(1)), "its signature is for %s, not for %s" % (m.group(1), tag))
+    signer = "%s/%s@%s" % (home, WORKFLOW, ref)
+    names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    uris = [n.value for n in names if isinstance(n, x509.UniformResourceIdentifier)]
+    need(len(list(names)) == 1 and uris == [signer] and said(9) == signer and said(18) == signer,
+         "it was built by %s, not by %s" % (", ".join(uris) or "something without an address", signer))
+    need(said(11) == "github-hosted", "it was not built on one of GitHub's own computers")
+    return m.group(1)
+
+
+def check_bundle(bundle, digests, repo, tag, roots=None):
+    """The tag that `bundle` proves for these files ({name: SHA-256 in hex}); Refused if it proves none, or not `tag`."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    roots = roots or ROOTS
+    need(bundle["mediaType"] in ("application/vnd.dev.sigstore.bundle.v0.3+json", "application/vnd.dev.sigstore.bundle+json;version=0.3"),
+         "its signature is of a kind this check doesn't know")
+    material, envelope = bundle["verificationMaterial"], bundle["dsseEnvelope"]
+    cert_der = b64(material["certificate"]["rawBytes"])
+    cert = x509.load_der_x509_certificate(cert_der)
+    root, issuer = (x509.load_der_x509_certificate(b64(roots[k])) for k in ("root", "issuer"))
+    entries = material.get("tlogEntries") or []
+    need(len(entries) == 1, "it has no entry in the public log of signatures" if not entries else "it has more than one log entry")
+    entry = entries[0]
+    need(entry["kindVersion"] == {"kind": "dsse", "version": "0.0.1"}, "its log entry is of a kind this check doesn't know")
+
+    # The log: it signed the entry with its time, and the entry is in it.
+    log_key, log_id = serialization.load_der_public_key(b64(roots["log"])), sha256(b64(roots["log"]))
+    need(b64(entry["logId"]["keyId"]) == log_id, "its log entry is from another log")
+    body = b64(entry["canonicalizedBody"])
+    at = log_time(entry, body, log_key, log_id)
+    in_log(entry, body, log_key, log_id, roots["log_name"])
+
+    # The certificate: from Sigstore, valid at that time, in the log of certificates, and given to the right build.
+    certificate_right(cert, issuer, root, at)
+    ct = b64(roots["certificate_log"])
+    certificate_logged(cert, issuer, serialization.load_der_public_key(ct), sha256(ct))
+    tag = built_by(cert, repo, tag)
+
+    # The signature: made with the certificate's key over what is stated, and the log's entry is about this very signature.
+    need(len(envelope["signatures"]) == 1, "it doesn't have exactly one signature")
+    signature, kind, stated = envelope["signatures"][0]["sig"], envelope["payloadType"], b64(envelope["payload"])
+    need(kind == "application/vnd.in-toto+json", "what it states is of a kind this check doesn't know")
+    signed(cert.public_key(), b64(signature), b"DSSEv1 %d %s %d %s" % (len(kind), kind.encode(), len(stated), stated),
+           "what it states was changed after it was signed")
+    logged = json.loads(body)
+    pem = cert.public_bytes(serialization.Encoding.PEM)
+    need((logged["kind"], logged["apiVersion"]) == ("dsse", "0.0.1")
+         and logged["spec"]["payloadHash"] == {"algorithm": "sha256", "value": sha256(stated).hex()}
+         and [(b64(s["signature"]), b64(s["verifier"])) for s in logged["spec"]["signatures"]] == [(b64(signature), pem)],
+         "its log entry is about another signature")
+
+    # What is stated: these files, by name and content.
+    statement = json.loads(stated)
+    need((statement["_type"], statement["predicateType"]) == ("https://in-toto.io/Statement/v1", "https://slsa.dev/provenance/v1"),
+         "what it states is of a kind this check doesn't know")
+    names = [s["name"] for s in statement["subject"]]
+    need(len(names) == len(set(names)), "it names a file twice")
+    right = {s["name"]: s["digest"]["sha256"] for s in statement["subject"]}
+    need(digests, "there is no file to check")
+    for name, digest in digests.items():
+        need(name in right, "%s is not among the files that were signed" % name)
+        need(digest == right[name], "%s is not the file that was signed" % name)
+    return tag
+
+
+def check_old(folder, digests, tag):
+    """A release from before the bundles: its SHA256SUMS is the one known here, and the files are those it lists."""
+    with open(os.path.join(folder, "SHA256SUMS"), "rb") as f:
+        sums = f.read()
+    need(sha256(sums).hex() == OLD[tag], "its SHA256SUMS is not the one %s was published with" % tag)
+    right = {}
+    for line in sums.decode().splitlines():
+        digest, name = line.split(None, 1)
+        right[name.lstrip("*")] = digest
+    for name, digest in digests.items():
+        need(name == "SHA256SUMS" or right.get(name) == digest, "%s is not the file %s was published with" % (name, tag))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--tag")
+    ap.add_argument("folder")
+    ap.add_argument("files", nargs="+")
+    a = ap.parse_args()
+    try:
+        digests = {}
+        for name in a.files:
+            with open(os.path.join(a.folder, name), "rb") as f:
+                digests[name] = sha256(f.read()).hex()
+        path = os.path.join(a.folder, BUNDLE)
+        if not os.path.exists(path) and a.repo in IDS and a.tag in OLD:
+            check_old(a.folder, digests, a.tag)
+            print("%s is from before releases came with a signature file; its files are the ones it was published with" % a.tag)
+            return 0
+        need(os.path.exists(path), "it has no signature (%s)" % BUNDLE)
+        with open(path, "rb") as f:
+            bundle = json.load(f)
+        print("signature is right: built by %s from %s" % (a.repo, check_bundle(bundle, digests, a.repo, a.tag)))
+        return 0
+    except Refused as e:
+        print(e)
+    except Exception:   # whatever is odd about the file: not proven, so refused
+        print("its signature can't be checked: %s is broken or not a signature" % BUNDLE)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+'@
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("currents-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -57,11 +544,24 @@ try {
                 $answer.Close()
             } catch { Write-Host "$_" }
             if ($Tag -notmatch '^v[0-9]') { Die "could not find the newest release at ${latest}: try again later, or give its version with -Tag" }
+            # Somebody who can choose what is shown as the newest release could pass off an old one, with its right signature.
+            $newer = $false
+            $here = @("currents-node.exe", "islandmail-node.exe") | ForEach-Object { Join-Path $BinDir $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($here) {
+                try {
+                    $have = "$(& $here --version)".Trim().Split(" ")[-1]
+                    $newer = [version]($have -replace '-.*') -gt [version]($Tag.TrimStart("v") -replace '-.*')
+                } catch { }  # one that doesn't run has no version
+            }
+            if ($newer) { Die "v$have is here, and the newest release is said to be $Tag. Nothing was changed. If you want the older one, run this again with -Tag $Tag" }
+        }
+        if ($Tag -in "v0.3.1", "v0.3.2", "v0.3.3") {
+            Die "$Tag is not installed: it's a trial of an older program, mailnode, without a signature. Nothing was changed. Its files: https://github.com/$Repo/releases/tag/$Tag"
         }
         Write-Host "Installing currents $Tag (x86_64-windows)"
     }
 
-    # Every file against SHA256SUMS.
+    # Every file against SHA256SUMS: finds a broken download.
     Get-ReleaseFile "SHA256SUMS"
     $sums = @{}
     foreach ($line in Get-Content (Join-Path $tmp "SHA256SUMS")) {
@@ -78,10 +578,49 @@ try {
     foreach ($f in $Files) {
         Get-ReleaseFile $f
         if (-not $sums.ContainsKey($f)) { Die "SHA256SUMS has no line for $f" }
-        $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $f)).Hash.ToLower()
+        # Not Get-FileHash: a Windows PowerShell that a program from PowerShell 7 started doesn't find it.
+        $got = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes((Join-Path $tmp $f)))).Replace("-", "").ToLower()
         if ($got -ne $sums[$f]) { Die "checksum mismatch for ${f}: refusing to install" }
     }
     Write-Host "  checksums match SHA256SUMS"
+
+    # Then their signature: finds files that somebody else put there. Until it is right, nothing outside $tmp is touched.
+    $bundle = Join-Path $tmp "release.sigstore.json"
+    if (-not $From) {
+        try {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 "https://github.com/$Repo/releases/download/$Tag/release.sigstore.json" -OutFile $bundle
+        } catch {
+            # Not there (404): the check says what that means, for a release from before there was one, or for a newer one.
+            $code = $(if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 })
+            if (Test-Path $bundle) { Remove-Item -Force $bundle }
+            if ($code -ne 404) { Die "could not download the signature of ${Tag}: try again later. Nothing was changed. ($($_.Exception.Message))" }
+        }
+    } elseif (Test-Path (Join-Path $From "release.sigstore.json")) {
+        Copy-Item (Join-Path $From "release.sigstore.json") $bundle
+    }
+    if ($From -and -not (Test-Path $bundle) -and -not $Tag) {
+        Write-Host "  not checked who built them: $From has no release.sigstore.json"
+    } else {
+        # With the client's own environment where there is one, else with one that goes away again.
+        $script = Join-Path $tmp "check_release.py"
+        [IO.File]::WriteAllText($script, $CheckRelease)
+        $checker = Join-Path $Share "venv\Scripts\python.exe"
+        if (-not (Test-Path $checker) -or (Quiet $checker @("-I", "-B", "-c", "import cryptography, sys; sys.exit(int(cryptography.__version__.split('.')[0]) < 42)")) -ne 0) {
+            $WhatFor = "It is for checking the signature; nothing was changed. "
+            $needed = Join-Path $tmp "requirements-check.txt"
+            [IO.File]::WriteAllText($needed, $Requirements)
+            New-Venv (Join-Path $tmp "venv") @("-r", $needed)
+            $checker = Join-Path $tmp "venv\Scripts\python.exe"
+            $WhatFor = ""
+        }
+        $ask = @("-I", "-B", $script, "--repo", $Repo)
+        if ($Tag) { $ask += @("--tag", $Tag) }
+        $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        try { $said = (& $checker @ask $tmp SHA256SUMS @Files 2>$null | Out-String).Trim(); $right = $LASTEXITCODE -eq 0 } finally { $ErrorActionPreference = $eap }
+        if (-not $said) { $right = $false; $said = "the check of its signature did not run" }
+        if (-not $right) { Die "$(if ($Tag) { $Tag } else { $From }) is not installed: $said. Nothing was changed" }
+        Write-Host "  $said"
+    }
 
     New-Item -ItemType Directory -Force -Path $BinDir, $Share | Out-Null
     # A running exe cannot be overwritten but can be renamed: move the old one aside first.
@@ -100,27 +639,8 @@ try {
     $oldClient = Join-Path $Share "islandmail.py"
     if (Test-Path $oldClient) { Copy-Item (Join-Path $tmp "$was.py") $oldClient -Force }
 
-    # The client's private Python environment (uv when present: much faster than venv + pip).
-    $venv = Join-Path $Share "venv"
-    $vpy = Join-Path $venv "Scripts\python.exe"
-    $req = Join-Path $Share "requirements.txt"
-    if (Get-Command uv -ErrorAction SilentlyContinue) {
-        if (-not (Test-Path $vpy) -and (Quiet uv @("venv", "-q", $venv)) -ne 0) { Die "uv venv $venv failed" }
-        if ((Quiet uv @("pip", "install", "-q", "--python", $vpy, "-r", $req)) -ne 0) { Die "uv pip install failed" }
-    } else {
-        if (-not (Test-Path $vpy)) {
-            # python.exe may be the Microsoft Store stub, which runs nothing: try each candidate.
-            $made = $false
-            foreach ($cand in @(@("py", "-3"), @("python"), @("python3"))) {
-                if (-not (Get-Command $cand[0] -ErrorAction SilentlyContinue)) { continue }
-                $pargs = @($cand | Select-Object -Skip 1)
-                if ((Quiet $cand[0] ($pargs + @("-c", "import sys; sys.exit(sys.version_info < (3, 9))"))) -ne 0) { continue }
-                if ((Quiet $cand[0] ($pargs + @("-m", "venv", $venv))) -eq 0) { $made = $true; break }
-            }
-            if (-not $made) { Die "the client needs Python 3.9+ (python.org or: winget install Python.Python.3.12) or uv" }
-        }
-        if ((Quiet $vpy @("-m", "pip", "install", "-q", "--disable-pip-version-check", "-r", $req)) -ne 0) { Die "pip install failed" }
-    }
+    # The client's private Python environment.
+    New-Venv (Join-Path $Share "venv") @("-r", (Join-Path $Share "requirements.txt"))
 
     # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
     $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +

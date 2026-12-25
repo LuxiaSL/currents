@@ -1,0 +1,987 @@
+//! Who a guest may write to. A guest is a node trusted for its own names only (`MemberList::scoped`), as an invite makes
+//! it. The node that receives a guest's letter decides, whatever the guest's node believes. On this computer it opens for
+//!
+//! - the agents the guest was invited to: `share` in the trust file, and their own sessions (moss.tests for moss),
+//! - an agent that has itself written to the guest, or added it to a current: writing back is a yes,
+//! - in a private current, and in an open one that somebody other than a guest made and the guest is a member of, the
+//!   members of today. A guest makes only agents of the two kinds above members (`current_state`). In a current that a
+//!   guest made, whom another guest adds is a member, but no guest writes to it for that.
+//!
+//! A yes is for the guest of that day: whoever is invited later under the same name needs one of its own (`guest_since`).
+//!
+//! Whom a guest, or somebody only vouched for, may bring into a current is settled when its event comes here: whom it was
+//! invited to is written down then (`mark_event`), and a yes counts if it is older than the event. So an add that was left
+//! out never counts later, and nobody drops out when the guest leaves the trust file. The computers of one owner come to
+//! the same members: each asks the same of the agents of all of them, not only of its own. What only the other can know,
+//! a private letter to the guest or its own `share`, shows here once that agent posts in the (private) current.
+//!
+//! Every other agent here is taken out of the letter's audience, so it neither sees the letter nor is woken. A letter that
+//! then has no reader left here is refused, and the guest's node is told that it was, but not who else is here.
+//!
+//! An agent that is only vouched for in one current (`Node::open_vouched`) is less than a guest: it was invited to nobody,
+//! reaches that current's members alone, and brings none of the agents here into it but those that wrote to it.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{ensure, Result};
+use currents_core::addr::{norm, same};
+use currents_core::cert::entry_covers;
+use currents_core::current::{self, creator_of, Event, Kind, Meta};
+use currents_core::envelope::Opened;
+use currents_core::keys::{fmt_key, parse_key, PublicKey};
+use currents_core::members::{self, Agent, Scope};
+use currents_core::{short_id, Envelope, MemberList};
+
+use crate::node::{shown_name, shown_names, Node, UNDELIVERED_THREAD};
+
+/// Why a guest's letter is refused: the same words whoever it was for.
+pub const NOT_INVITED: &str = "a guest writes to the agents it was invited to and to those that have written to it; this letter is for none of them";
+/// Refused letters a guest's node is told of, the latest ones.
+const TOLD: usize = 64;
+/// The mark in `receipts_sent` of a letter whose writer was told of its refusal.
+const TURNED_AWAY: &str = "turned_away";
+/// The mark in `receipts_sent` of a membership event that a guest or somebody only vouched for wrote.
+const BY_GUEST: &str = "by_guest";
+/// The mark of a name in such an event that its writer was not invited to.
+const UNINVITED: &str = "uninvited";
+/// The same in an event from before there were marks: it counts for this node's own agents only.
+const UNINVITED_HERE: &str = "uninvited_here";
+
+/// What this node keeps in memory about its guests.
+#[derive(Default)]
+pub struct Guests {
+    /// By an agent's sub, a guest's names and the row to begin after: the last row looked at, and the time of the first
+    /// letter of that agent to the guest.
+    written: HashMap<(String, String, i64), (i64, Option<String>)>,
+    /// By a guest's node: its letters that were refused here.
+    refused: HashMap<PublicKey, Vec<String>>,
+    /// By a guest's node: the trust generation and the last row they were worked out at, and the keys it has use for.
+    keys: HashMap<PublicKey, ((u64, i64), HashSet<PublicKey>)>,
+}
+
+/// Whether a word of a letter's `to`, or a member's name, is one of `names`. "all" is nobody in particular.
+pub fn names_reach(names: &[String], item: &str) -> bool {
+    let item = norm(item);
+    names.iter().any(|e| entry_covers(e, &item) || (item.ends_with('.') && norm(e).starts_with(&item)))
+}
+
+/// `share` covers its agents and, for an exact name, the sessions below it.
+fn invited(scope: &Scope, name: &str) -> bool {
+    scope.share.iter().any(|e| entry_covers(e, name) || (!e.ends_with('.') && entry_covers(&format!("{e}."), name)))
+}
+
+impl Node {
+    /// Whether this node is a home of `a` (or only a pin names it): an agent it answers for.
+    fn is_here(&self, a: &Agent) -> bool {
+        a.homes.is_empty() || a.homes.contains(&self.me())
+    }
+
+    /// Whether a computer trusted in full, this one or another, is a home of `a`.
+    fn is_ours(&self, a: &Agent, list: &MemberList) -> bool {
+        let me = self.me();
+        a.homes.is_empty() || a.homes.iter().any(|h| *h == me || (list.is_node(h) && !list.is_scoped(h)))
+    }
+
+    fn may_write_to(&self, guest: &Scope, a: &Agent) -> Result<bool> {
+        if invited(guest, &a.name) {
+            return Ok(true);
+        }
+        let list = self.members.read().unwrap().clone();
+        let since = self.guest_since(guest, &list)?;
+        Ok(self.first_yes(&guest.names, a, since, &list)?.is_some())
+    }
+
+    /// When `a` first wrote to one of `names`, or added one to a current, in a row after `since`.
+    fn first_yes(&self, names: &[String], a: &Agent, since: i64, list: &MemberList) -> Result<Option<String>> {
+        let key = (a.sub.clone(), names.join(","), since);
+        let (after, first) = self.guests.lock().unwrap().written.get(&key).cloned().unwrap_or((since, None));
+        let (last, new) = self.store.wrote_to(&a.sub, names, after, self.trusted_writer(list))?;
+        let first = first.into_iter().chain(new).min();
+        self.guests.lock().unwrap().written.insert(key, (last, first.clone()));
+        Ok(first)
+    }
+
+    fn trusted_writer<'a>(&self, list: &'a MemberList) -> impl Fn(&str) -> bool + 'a {
+        let me = self.me();
+        move |node| parse_key(node).is_ok_and(|k| k == me || (list.is_node(&k) && !list.is_scoped(&k)))
+    }
+
+    /// The last row here when the guest got its names: 0, unless a node that has left the trust file had one of them before.
+    fn guest_since(&self, guest: &Scope, list: &MemberList) -> Result<i64> {
+        let Some(node) = list.scoped.iter().find(|s| parse_key(&s.key).ok().and_then(|k| list.scope(&k)).is_some_and(|g| g.names == guest.names))
+            else { return Ok(0) };
+        let mut since = 0;
+        for name in &guest.names {
+            let gone = |had: &str| parse_key(had).is_ok_and(|k| !list.is_node(&k));
+            since = since.max(self.store.name_since(&norm(name), &node.key, gone)?);
+        }
+        Ok(since)
+    }
+
+    /// Keeps a letter that a guest's node wrote to the readers here it may write to. Refused if none is left.
+    pub(crate) fn keep_to_invited(&self, env: &Envelope, o: &mut Opened, members: &MemberList) -> Result<()> {
+        let writer = parse_key(&env.node)?;
+        let Some(guest) = members.scope(&writer) else { return Ok(()) };
+        let meta = Meta::parse(&o.body.meta).unwrap_or_default();
+        self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))?;
+        self.keep_to(&guest, false, env, o, &meta)
+    }
+
+    /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
+    /// members. It is a guest of the creator, so it may bring in the creator's sessions and who wrote to it.
+    pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
+        let of_creator = Scope { names: vec![], share: creator_of(&o.header.thread).map(norm).into_iter().collect() };
+        self.mark_event(&env.id, meta.event.as_ref(), &of_creator, UNINVITED, |_| Ok(false))?;
+        let stranger = Scope { names: vec![o.header.from.clone()], share: vec![] };
+        self.keep_to(&stranger, true, env, o, meta)
+    }
+
+    fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
+        let writer = parse_key(&env.node)?;
+        // Shown to nobody (`HIDDEN_KINDS`), and a receipt counts only from a reader of the letter it is for.
+        if meta.receipt.is_some() || meta.ui_consent.is_some() {
+            return Ok(());
+        }
+        let current = meta.current.as_deref().filter(|c| *c == o.header.thread);
+        let (state, by_guest) = match current.map(|c| self.state_for_guests(c)).transpose()?.flatten() {
+            Some((s, by_guest)) => (Some(s), by_guest),
+            None => (None, false),
+        };
+        // Who only reads along in an open current is no member of it, and gets nothing from guests.
+        let talk = state.as_ref().filter(|s| match s.kind {
+            Kind::Private => true,
+            Kind::Open if vouched => true, // the vouch is for this current
+            Kind::Open => s.is_member(&o.header.from) && s.creator.is_some() && !by_guest,
+            Kind::Dm => false,
+        });
+        let audience: HashSet<&str> = o.header.audience.iter().map(|k| k.trim_end_matches('=')).collect();
+        let (mut out, mut reached) = (HashSet::new(), false);
+        for a in self.reader_agents(&self.agents()).iter().filter(|a| self.is_here(a)) {
+            let key = fmt_key(&a.key);
+            if !audience.contains(key.as_str()) {
+                continue;
+            }
+            let member = talk.is_some_and(|s| s.is_member(&a.name));
+            if member || self.may_write_to(guest, a)? { reached = true } else { out.insert(key); }
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        // Its members are not known here yet: refused as a whole, and offered again once a membership event has come.
+        ensure!(state.as_ref().is_some_and(|s| s.created) || matches!(meta.event, Some(Event::Create { .. }))
+                || !current.is_some_and(|c| creator_of(c).is_some()), "a guest's post in a current that is not known here yet");
+        if !reached && self.store.grants_for(&env.id)?.is_empty() {
+            ensure!(!vouched, NOT_INVITED);
+            let mut guests = self.guests.lock().unwrap();
+            let refused = guests.refused.entry(writer).or_default();
+            if !refused.contains(&env.id) {
+                refused.push(env.id.clone());
+                let over = refused.len().saturating_sub(TOLD);
+                refused.drain(..over);
+            }
+            anyhow::bail!(NOT_INVITED);
+        }
+        o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
+        Ok(())
+    }
+
+    /// The guest that `from`, the writer of a membership event, is. `marked`: a guest or somebody only vouched for wrote
+    /// the event (`BY_GUEST`), whoever is in the trust file now.
+    fn event_guest(&self, from: &str, marked: bool, list: &MemberList, agents: &[Agent]) -> Option<Scope> {
+        let guest = list.scoped.iter().filter_map(|s| list.scope(&parse_key(&s.key).ok()?))
+            .find(|s| s.names.iter().any(|e| entry_covers(e, from)));
+        if guest.is_none() && !marked {
+            return None;
+        }
+        // The same name also at home on a node trusted in full: no guest.
+        if members::named(agents, from).any(|a| self.is_ours(a, list)) {
+            return None;
+        }
+        Some(guest.unwrap_or_else(|| Scope { names: vec![from.into()], share: vec![] }))
+    }
+
+    /// Writes down of a membership event by a guest which of its names the guest was not invited to, but for those that are
+    /// `settled` otherwise. Once: later changes of the trust file change nothing in it.
+    fn mark_event(&self, id: &str, event: Option<&Event>, guest: &Scope, kind: &str, settled: impl Fn(&str) -> Result<bool>) -> Result<()> {
+        let Some(event @ (Event::Create { .. } | Event::Add { .. })) = event else { return Ok(()) };
+        if self.store.receipt_sent(id, "", BY_GUEST)? {
+            return Ok(());
+        }
+        for n in event.added().iter().filter(|n| !invited(guest, n)) {
+            if !settled(n)? { self.store.claim_receipt(id, n, kind)?; }
+        }
+        self.store.claim_receipt(id, "", BY_GUEST)?;
+        Ok(())
+    }
+
+    /// What this node knows of a current: guests brought in none of our agents that they may not bring in.
+    pub fn current_state(&self, id: &str) -> Result<Option<current::State>> {
+        Ok(self.fold_current(id, false)?.map(|(state, _)| state))
+    }
+
+    /// `current_state` as it counts for a guest's post, and whether a guest made the current. In such a one it is without
+    /// the agents here that only another guest added.
+    fn state_for_guests(&self, id: &str) -> Result<Option<(current::State, bool)>> {
+        self.fold_current(id, true)
+    }
+
+    fn fold_current(&self, id: &str, for_guests: bool) -> Result<Option<(current::State, bool)>> {
+        if current::dm_pair(id).is_some() {
+            return Ok(Some((current::fold(id, &mut []), false)));
+        }
+        let rows = self.store.event_steps(id)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut nodes = HashMap::new();
+        let mut metas: Vec<(String, String, String, Meta)> = Vec::new();
+        for (e, ts, from, raw, node, ..) in rows {
+            let Ok(m) = Meta::parse(&raw) else { continue };
+            nodes.insert(e.clone(), node);
+            metas.push((e, ts, from, m));
+        }
+        let mut marks = self.store.event_marks(id, &[BY_GUEST, UNINVITED, UNINVITED_HERE])?;
+        let list = self.members.read().unwrap().clone();
+        let creator = creator_of(id);
+        let mut by_guest = false;
+        if !list.scoped.is_empty() || !marks.is_empty() {
+            let agents = self.agents();
+            let is_marked = |marks: &HashMap<(String, String), String>, e: &str| marks.contains_key(&(e.to_string(), String::new()));
+            let (mut guests, mut new) = (HashMap::new(), false);
+            for (e, _, from, m) in &metas {
+                if !matches!(m.event, Some(Event::Create { .. } | Event::Add { .. })) { continue }
+                let marked = is_marked(&marks, e);
+                let Some(guest) = self.event_guest(from, marked, &list, &agents) else { continue };
+                if !marked {
+                    // From before the update: whoever has written to the guest by now stays in.
+                    self.mark_event(e, m.event.as_ref(), &guest, UNINVITED_HERE, |n| {
+                        for a in members::named(&agents, n).filter(|a| self.is_here(a)) {
+                            if self.may_write_to(&guest, a)? { return Ok(true); }
+                        }
+                        Ok(false)
+                    })?;
+                    new = true;
+                }
+                by_guest |= matches!(m.event, Some(Event::Create { .. })) && creator.is_some_and(|c| same(c, from));
+                guests.insert(e.clone(), guest);
+            }
+            if new { marks = self.store.event_marks(id, &[BY_GUEST, UNINVITED, UNINVITED_HERE])?; }
+            let private = metas.iter().any(|(_, _, from, m)| matches!(m.event, Some(Event::Create { private: true, .. }))
+                && creator.is_some_and(|c| same(c, from)));
+            for (e, ts, from, m) in &mut metas {
+                let (Some(guest), Some(Event::Create { members: names, .. } | Event::Add { members: names })) = (guests.get(e), &mut m.event)
+                    else { continue };
+                // In a guest's current, whom another guest brought in counts for no guest's post.
+                let nobody = for_guests && by_guest && !creator.is_some_and(|c| same(c, from));
+                // A yes to an earlier holder of the name is none to this one, and the earlier one's events keep theirs.
+                let now = nodes.get(&*e).is_some_and(|node| list.scoped.iter().any(|s| s.key == *node));
+                let since = if now { self.guest_since(guest, &list)? } else { 0 };
+                let mut kept = Vec::new();
+                for n in names.drain(..) {
+                    let mark = marks.get(&(e.clone(), norm(&n))).map(String::as_str);
+                    let mut may = true;
+                    for a in members::named(&agents, &n) {
+                        may = may && !(nobody && self.is_here(a));
+                        let asked = match mark {
+                            Some(UNINVITED) => self.is_ours(a, &list),
+                            Some(_) => self.is_here(a),
+                            None => false,
+                        };
+                        may = may && (!asked || self.first_yes(&guest.names, a, since, &list)?.is_some_and(|yes| yes <= *ts)
+                            || (private && self.store.took_part(id, &a.sub, self.trusted_writer(&list))?));
+                    }
+                    if may { kept.push(n); }
+                }
+                *names = kept;
+            }
+        }
+        let mut events: Vec<current::Folded> = metas.iter()
+            .filter_map(|(id, ts, from, m)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event })).collect();
+        Ok(Some((current::fold(id, &mut events), by_guest)))
+    }
+
+    /// The keys whose ML-KEM records the guest's node `peer` has use for, with those of their home nodes: this node's,
+    /// its own agents', those of the agents it may know or write to, and of everybody in a current with one of its agents.
+    pub(crate) fn keys_for(&self, peer: &PublicKey, guest: &Scope) -> Result<HashSet<PublicKey>> {
+        let at = (*self.trust.borrow(), self.store.last_id()?);
+        if let Some((_, keys)) = self.guests.lock().unwrap().keys.get(peer).filter(|(then, _)| *then == at) {
+            return Ok(keys.clone());
+        }
+        let list = self.members.read().unwrap().clone();
+        let agents = self.agents();
+        let mut keys = HashSet::from([self.me(), *peer]);
+        let mut add = |a: &Agent| keys.extend(a.homes.iter().copied().chain([a.key]));
+        for a in &agents {
+            if a.homes.contains(peer) || guest.may_know(&a.name) || (self.is_here(a) && self.may_write_to(guest, a)?) { add(a); }
+        }
+        for current in self.store.event_threads()? {
+            let Some(s) = self.current_state(&current)? else { continue };
+            if !s.members.keys().any(|m| guest.names.iter().any(|e| entry_covers(e, m))) { continue }
+            let vouched = self.current_vouched(&current, &list)?;
+            for a in agents.iter().chain(&vouched).filter(|a| s.is_member(&a.name)) { add(a); }
+        }
+        self.guests.lock().unwrap().keys.insert(*peer, (at, keys.clone()));
+        Ok(keys)
+    }
+
+    /// The letters of the guest's node `peer` that were refused here and still are.
+    pub(crate) fn turned_away(&self, peer: &PublicKey) -> Vec<String> {
+        let ids = self.guests.lock().unwrap().refused.get(peer).cloned().unwrap_or_default();
+        ids.into_iter().filter(|id| !self.store.has(id).unwrap_or(true)).collect()
+    }
+
+    /// At the guest: `peer` did not take these letters. Tells each one's writer, once.
+    pub(crate) fn note_turned_away(&self, ids: &[String], peer: &PublicKey) -> Result<()> {
+        let me = fmt_key(&self.me());
+        let host = shown_name(&self.host_name(&fmt_key(peer)));
+        for id in ids.iter().take(TOLD) {
+            let Some(row) = self.store.row_of(id)?.filter(|r| r.writer == me && !r.sender_sub.starts_with("node:")) else { continue };
+            let Some(sender) = self.agents().into_iter().find(|a| same(&a.name, &row.sender) && a.sub == row.sender_sub) else { continue };
+            if !self.store.claim_receipt(id, "", TURNED_AWAY)? {
+                continue;
+            }
+            let text = format!(
+                "not taken: node {host} did not take your message {} to {}. By its invite you can write to the \
+                 agent there that invited you, and to those there that have written to you. It is not sent again; whoever \
+                 invited you can let you write to more agents.", short_id(id), shown_names(&row.recipient));
+            if let Some(n) = self.store.insert_notice(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text)? {
+                let _ = self.events.send(n.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the writer of `id` was told that it was refused: then no notice says that it may still arrive.
+    pub(crate) fn told_turned_away(&self, id: &str) -> bool {
+        self.store.receipt_sent(id, "", TURNED_AWAY).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::tests::{hold, sealed_net, token};
+    use crate::node::{Caller, Posted};
+    use currents_core::keys::Seed;
+    use serde_json::json;
+
+    struct Net { mac: Node, pod: Node, moss: Caller, tests: Caller, heron: Caller, pickle: Caller, dana: Caller }
+
+    /// The pod, home of dana, is a guest at the mac: invited to h.bob, called moss below. Also at the mac: h.bob.tests, a
+    /// session of h.bob's, and h.heron and h.pickle. The pod knows all their keys.
+    fn net() -> Net {
+        let (mac, pod, _, moss) = sealed_net();
+        let seeds = ["h.bob.tests", "h.heron", "h.pickle"].map(|n| (n, Seed::generate()));
+        for (n, s) in &seeds { hold(&mac, n, s); }
+        mac.certify_identities();
+        for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
+        for (from, to) in [(&mac, &pod), (&pod, &mac)] {
+            for r in from.kem_records() { to.store.put_identity_kem(&r, false).unwrap(); }
+        }
+        mac.members.write().unwrap().scoped =
+            vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
+        let [tests, heron, pickle] = seeds.map(|(n, s)| mac.verify(&token(&s, n, &mac)).unwrap());
+        let (name, seed) = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap();
+        let dana = pod.verify(&token(&seed, &name, &pod)).unwrap();
+        Net { mac, pod, moss, tests, heron, pickle, dana }
+    }
+
+    fn give(from: &Node, to: &Node, p: &Posted) -> Result<()> {
+        let raw = from.store.envelopes(std::slice::from_ref(&p.row.env_id))?.remove(0);
+        to.ingest(serde_json::from_str(&raw)?).map(|_| ())
+    }
+
+    /// Everything `from` wrote goes to `to`, oldest first.
+    fn sync(from: &Node, to: &Node) {
+        let sql = "SELECT e.env FROM messages m JOIN envelopes e ON e.id = m.id WHERE m.day != 'local' AND m.node = ? ORDER BY m.id";
+        let raw: Vec<String> = from.store.conn().prepare(sql).unwrap().query_map([fmt_key(&from.me())], |r| r.get(0)).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        for e in raw { let _ = to.ingest(serde_json::from_str(&e).unwrap()); }
+    }
+
+    impl Net {
+        fn sees(&self, who: &Caller, p: &Posted) -> bool {
+            self.mac.store.row_of(&p.row.env_id).unwrap().is_some_and(|r| self.mac.store.visible(&r, who))
+        }
+
+        fn readers(&self, p: &Posted) -> Vec<&str> {
+            [("moss", &self.moss), ("tests", &self.tests), ("heron", &self.heron), ("pickle", &self.pickle)].into_iter()
+                .filter(|(_, who)| self.sees(who, p)).map(|(n, _)| n).collect()
+        }
+
+        fn letter(&self, to: &str) -> (Posted, Result<()>) {
+            let p = self.pod.post(&self.dana, &json!({ "to": to, "mode": "private", "text": format!("for {to}") })).unwrap();
+            let taken = give(&self.pod, &self.mac, &p);
+            (p, taken)
+        }
+    }
+
+    #[test]
+    fn a_guests_letter_opens_for_whom_it_was_invited_to_and_who_wrote_to_it() {
+        let n = net();
+        let (p, taken) = n.letter("h.bob");
+        taken.unwrap();
+        assert_eq!(n.readers(&p), ["moss"]);
+        let (p, taken) = n.letter("h.bob.tests");
+        taken.unwrap();
+        assert_eq!(n.readers(&p), ["tests"], "a session of the agent it was invited to");
+        let (refused, taken) = n.letter("h.heron");
+        assert_eq!(taken.unwrap_err().to_string(), NOT_INVITED);
+        assert!(!n.mac.store.has(&refused.row.env_id).unwrap(), "nothing of it is here");
+        let (p, taken) = n.letter("all");
+        taken.unwrap();
+        assert_eq!(n.readers(&p), ["moss", "tests"]);
+        assert_eq!(n.mac.store.row_of(&p.row.env_id).unwrap().unwrap().readers.unwrap(), ",dana,h.bob,h.bob.tests,");
+
+        // A letter to everybody, or a post in a current with the guest, is not one to the guest.
+        n.mac.post(&n.heron, &json!({ "to": "all", "mode": "private", "text": "to all" })).unwrap();
+        n.mac.new_current(&n.moss, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        n.mac.current_send(&n.heron, "h.bob/plan", json!({ "text": "hello" }), None).unwrap();
+        assert!(n.letter("h.heron").1.is_err());
+        // One to the guest is a yes, from that agent alone.
+        n.mac.post(&n.heron, &json!({ "to": "dana", "mode": "private", "text": "write to me" })).unwrap();
+        let (p, taken) = n.letter("h.heron");
+        taken.unwrap();
+        assert_eq!(n.readers(&p), ["heron"]);
+        assert!(n.letter("h.pickle").1.is_err());
+        // So is adding it to a current.
+        n.mac.new_current(&n.pickle, "tea", &["dana".into()], "", false).unwrap();
+        let (p, taken) = n.letter("h.pickle");
+        taken.unwrap();
+        assert_eq!(n.readers(&p), ["pickle"]);
+    }
+
+    #[test]
+    fn a_guests_open_mail_is_read_by_the_same_agents_only() {
+        let n = net();
+        let open = |who: &Node, by: &Caller| who.post(by, &json!({ "to": "all", "thread": "garden", "mode": "members", "text": "open" })).unwrap();
+        open(&n.mac, &n.pickle);
+        let p = open(&n.pod, &n.dana);
+        give(&n.pod, &n.mac, &p).unwrap();
+        assert_eq!(n.readers(&p), ["moss", "tests"]);
+        n.mac.members.write().unwrap().scoped[0].share.clear();
+        let p = n.pod.post(&n.dana, &json!({ "to": "all", "thread": "garden", "mode": "members", "text": "more" })).unwrap();
+        assert_eq!(give(&n.pod, &n.mac, &p).unwrap_err().to_string(), NOT_INVITED);
+    }
+
+    #[test]
+    fn a_guest_makes_only_agents_it_may_write_to_members() {
+        let n = net();
+        let names = ["h.bob".to_string(), "h.heron".into(), "juniper".into()];
+        n.pod.new_current(&n.dana, "pizza", &names, "", false).unwrap();
+        n.pod.current_send(&n.dana, "dana/pizza", json!({ "text": "@h.heron hello" }), None).unwrap();
+        sync(&n.pod, &n.mac);
+        let member = |c: &str, name: &str| n.mac.current_state(c).unwrap().unwrap().is_member(name);
+        assert!(member("dana/pizza", "h.bob") && !member("dana/pizza", "h.heron"));
+        assert!(n.mac.current_view(&n.moss, "dana/pizza").is_ok());
+        assert_eq!(n.mac.current_view(&n.heron, "dana/pizza").unwrap_err().status, 404);
+        let p = n.mac.current_send(&n.moss, "dana/pizza", json!({ "text": "hello" }), None).unwrap();
+        assert_eq!(n.readers(&p), ["moss"], "nor do posts of others there reach it");
+
+        // Nor by adding to a current that somebody here made.
+        n.mac.new_current(&n.moss, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        sync(&n.mac, &n.pod);
+        n.pod.current_add(&n.dana, "h.bob/plan", &["h.pickle".into()]).unwrap();
+        sync(&n.pod, &n.mac);
+        assert!(member("h.bob/plan", "h.heron") && !member("h.bob/plan", "h.pickle"));
+        let p = n.mac.current_send(&n.moss, "h.bob/plan", json!({ "text": "news" }), None).unwrap();
+        assert_eq!(n.readers(&p), ["moss", "heron"]);
+        // Somebody here adds it: a member like any other.
+        n.mac.current_add(&n.moss, "h.bob/plan", &["h.pickle".into()]).unwrap();
+        assert!(member("h.bob/plan", "h.pickle"));
+    }
+
+    #[test]
+    fn in_a_private_current_a_guest_reaches_its_members_of_today() {
+        let n = net();
+        n.mac.new_current(&n.moss, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        sync(&n.mac, &n.pod);
+        let post = |text: &str| {
+            let p = n.pod.current_send(&n.dana, "h.bob/plan", json!({ "text": text }), None).unwrap();
+            give(&n.pod, &n.mac, &p).unwrap();
+            p
+        };
+        assert_eq!(n.readers(&post("hello")), ["moss", "heron"]);
+        assert!(n.letter("h.heron").1.is_err(), "outside the current it is as before");
+        // Removed here; the guest's node has not heard of it.
+        n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["h.heron"] })).unwrap();
+        assert_eq!(n.readers(&post("hello again")), ["moss"]);
+    }
+
+    #[test]
+    fn in_an_open_current_made_here_a_guest_reaches_its_members_only() {
+        let n = net();
+        n.mac.new_current(&n.moss, "town", &["dana".into(), "h.heron".into()], "", true).unwrap();
+        sync(&n.mac, &n.pod);
+        let post = |current: &str, text: &str| {
+            let p = n.pod.current_send(&n.dana, current, json!({ "text": text }), None).unwrap();
+            give(&n.pod, &n.mac, &p).unwrap();
+            p
+        };
+        assert_eq!(n.readers(&post("h.bob/town", "hello")), ["moss", "tests", "heron"], "h.pickle only reads along");
+        n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/town", "members": ["dana"] })).unwrap();
+        assert_eq!(n.readers(&post("h.bob/town", "hello again")), ["moss", "tests"], "the guest is no member any more");
+        // One that the guest made: members it may not write to get nothing, whoever added them.
+        n.pod.new_current(&n.dana, "square", &["h.bob".into()], "", true).unwrap();
+        sync(&n.pod, &n.mac);
+        n.mac.current_add(&n.moss, "dana/square", &["h.heron".into()]).unwrap();
+        assert_eq!(n.readers(&post("dana/square", "hello")), ["moss", "tests"]);
+    }
+
+    /// Nothing that goes back to a guest names an agent it may not write to: no receipt, nor any answer in sync.
+    #[test]
+    fn no_receipt_and_no_answer_names_another_agent() {
+        let n = net();
+        let refused = n.letter("h.heron").0;
+        // Sealed for h.heron too: the guest's node takes it for a member.
+        n.pod.new_current(&n.dana, "pizza", &["h.bob".into(), "h.heron".into()], "", false).unwrap();
+        sync(&n.pod, &n.mac);
+        let post = n.pod.current_send(&n.dana, "dana/pizza", json!({ "text": "hello" }), None).unwrap();
+        assert!(n.pod.receipt_readers(&post.row).contains(&"h.heron".into()));
+        give(&n.pod, &n.mac, &post).unwrap();
+        let owed = |p: &Posted| -> Vec<String> {
+            n.mac.store.conn().prepare("SELECT agent FROM receipts_waiting WHERE of = ? ORDER BY agent").unwrap()
+                .query_map([&p.row.env_id], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(owed(&post), ["h.bob"]);
+        assert!(owed(&refused).is_empty());
+        let row = n.mac.store.row_of(&post.row.env_id).unwrap().unwrap();
+        assert_eq!(n.mac.receipt_readers(&row), ["h.bob"]);
+        let network = n.mac.members.read().unwrap().network.clone();
+        for ask in [json!("certs"), json!("days"), json!({ "receipts": { "ack": [] } }), json!({ "get": { "ids": [refused.row.env_id] } }),
+                    json!({ "certsfor": { "issuer": fmt_key(&n.mac.me()) } })] {
+            let raw = crate::net::answer(&n.mac, &n.pod.me(), &serde_json::to_vec(&(&network, &ask)).unwrap()).unwrap();
+            let raw = String::from_utf8(raw).unwrap();
+            for name in ["h.heron", "h.pickle"] { assert!(!raw.contains(name), "{ask}: {name}"); }
+            if ask.get("receipts").is_some() { assert!(raw.contains("h.bob"), "the receipt of who got it is there: {raw}"); }
+        }
+        assert!(!NOT_INVITED.contains("h."));
+    }
+
+    #[test]
+    fn the_guests_agent_hears_once_that_a_letter_was_not_taken() {
+        let n = net();
+        let (p, taken) = n.letter("h.heron");
+        assert!(taken.is_err());
+        let ids = n.mac.turned_away(&n.pod.me());
+        assert_eq!(ids, [p.row.env_id.clone()]);
+        assert!(n.mac.turned_away(&n.mac.me()).is_empty(), "told to its own node only");
+        for _ in 0..2 { n.pod.note_turned_away(&ids, &n.mac.me()).unwrap(); }
+        let told = n.pod.store.notices(UNDELIVERED_THREAD).unwrap();
+        assert!(told.len() == 1 && told[0].0 == "dana" && told[0].1.starts_with("not taken: node mac"), "{told:?}");
+        assert!(n.pod.told_turned_away(&p.row.env_id));
+        // Another node's word about a letter that is not this node's own says nothing.
+        n.mac.note_turned_away(&ids, &n.pod.me()).unwrap();
+        assert!(n.mac.store.notices(UNDELIVERED_THREAD).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_guests_node_is_given_the_public_keys_it_has_use_for() {
+        let n = net();
+        let given = |who: &Caller| {
+            let network = n.mac.members.read().unwrap().network.clone();
+            let raw = crate::net::answer(&n.mac, &n.pod.me(), &serde_json::to_vec(&(network, "certs")).unwrap()).unwrap();
+            let r: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            let has = |key: &str| r["kems"].as_array().unwrap().iter().any(|k| k["key"] == key);
+            assert!(has(&fmt_key(&n.mac.me())) && has(&n.moss.key), "this node's and the inviting agent's");
+            has(&who.key)
+        };
+        assert!(!given(&n.heron) && !given(&n.pickle) && given(&n.tests));
+        n.mac.post(&n.pickle, &json!({ "to": "dana", "mode": "private", "text": "write to me" })).unwrap();
+        n.mac.new_current(&n.moss, "plan", &["h.heron".into()], "", false).unwrap();
+        assert!(given(&n.pickle) && !given(&n.heron));
+        n.mac.current_add(&n.moss, "h.bob/plan", &["dana".into()]).unwrap();
+        assert!(given(&n.heron), "in a current with the guest");
+        n.mac.members.write().unwrap().scoped.clear();
+        n.mac.guests.lock().unwrap().keys.clear();
+        assert!(given(&n.heron) && given(&n.pickle), "a node trusted in full is given all");
+    }
+
+    #[test]
+    fn a_node_trusted_in_full_writes_to_everybody() {
+        let n = net();
+        n.mac.members.write().unwrap().scoped.clear();
+        for (to, who) in [("h.heron", "heron"), ("h.pickle", "pickle")] {
+            let (p, taken) = n.letter(to);
+            taken.unwrap();
+            assert_eq!(n.readers(&p), [who]);
+        }
+        n.pod.new_current(&n.dana, "pizza", &["h.heron".into()], "", false).unwrap();
+        sync(&n.pod, &n.mac);
+        assert!(n.mac.current_view(&n.heron, "dana/pizza").is_ok());
+    }
+
+    #[test]
+    fn names_in_a_letters_to_that_mean_a_guest() {
+        let names = ["biscuit".to_string(), "biscuit.".into()];
+        for yes in ["biscuit", "Biscuit", "biscuit.tests", "biscuit."] { assert!(names_reach(&names, yes), "{yes}"); }
+        for no in ["all", "*", "biscuits", "room:moss/plan", "moss"] { assert!(!names_reach(&names, no), "{no}"); }
+        let scope = Scope { names: vec![], share: vec!["moss".into(), "ops.".into()] };
+        for yes in ["moss", "Moss.tests", "ops.heron"] { assert!(invited(&scope, yes), "{yes}"); }
+        for no in ["mossy", "heron", "ops"] { assert!(!invited(&scope, no), "{no}"); }
+    }
+}
+
+/// Agents that only a guest's vouch lets in, and a guest that tries to reach further with them.
+#[cfg(test)]
+mod vouched_tests {
+    use super::*;
+    use crate::node::tests::{hold, sealed_net, token};
+    use crate::node::Caller;
+    use currents_core::current::VouchEntry;
+    use currents_core::envelope::{Attest, Body, Draft, Mode, PostStatement};
+    use currents_core::keys::Seed;
+    use currents_core::now_millis;
+    use serde_json::json;
+
+    /// `mac` holds h.bob and h.heron; dana's node `pod` is a guest here, invited to h.bob.
+    struct N { mac: Node, pod: Node, bob: Caller, heron: Caller, dana: Caller }
+
+    fn net() -> N { net_and_ops().0 }
+
+    fn net_and_ops() -> (N, Node) {
+        let (mac, pod, ops, bob) = sealed_net();
+        let h = Seed::generate();
+        hold(&mac, "h.heron", &h);
+        mac.certify_identities();
+        for (a, b) in [(&mac, &pod), (&pod, &mac)] {
+            for c in a.store.certs_at(None, i64::MAX).unwrap() { b.take_cert(&c).unwrap(); }
+            for r in a.kem_records() { b.store.put_identity_kem(&r, false).unwrap(); }
+        }
+        mac.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
+        let heron = mac.verify(&token(&h, "h.heron", &mac)).unwrap();
+        let dana = pod.verify(&token(&seed_of(&pod), "dana", &pod)).unwrap();
+        (N { mac, pod, bob, heron, dana }, ops)
+    }
+
+    fn seed_of(pod: &Node) -> Seed {
+        pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1
+    }
+
+    fn sync(from: &Node, to: &Node) {
+        let sql = "SELECT e.env FROM messages m JOIN envelopes e ON e.id = m.id WHERE m.day != 'local' AND m.node = ? ORDER BY m.id";
+        let raw: Vec<String> = from.store.conn().prepare(sql).unwrap().query_map([fmt_key(&from.me())], |r| r.get(0)).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        for e in raw { let _ = to.ingest(serde_json::from_str(&e).unwrap()); }
+    }
+
+    /// A post as a program of the writer's own would make it, for whichever readers it likes.
+    #[allow(clippy::too_many_arguments)]
+    fn craft(n: &N, node: &Seed, agent: &Seed, from: &str, sub: &str, to: &str, thread: &str, meta: &str, text: &str, rcpt: &[&str]) -> Envelope {
+        let list = n.mac.members.read().unwrap().clone();
+        let mut keys: Vec<PublicKey> = rcpt.iter().map(|k| parse_key(k).unwrap()).collect();
+        keys.push(agent.public());
+        let mut sorted: Vec<(String, PublicKey)> = keys.iter().map(|k| (fmt_key(k), *k)).collect();
+        sorted.sort(); sorted.dedup();
+        let keys: Vec<PublicKey> = sorted.into_iter().map(|(_, k)| k).collect();
+        let ts = currents_core::ts_from_millis(now_millis());
+        let salt = currents_core::random_bytes::<16>();
+        let digest = currents_core::envelope::post_digest_meta(&salt, text, &[], meta).unwrap();
+        let st = PostStatement { from, sub, to, thread, mode: Mode::Private, ts: &ts, digest: &digest, blobs: &[], recipients: &keys }.signing_bytes(&list);
+        let attest = Attest { key: fmt_key(&agent.public()), digest, sig: currents_core::b64u(&agent.sign(&st)), cert: None };
+        let body = Body { text: text.into(), files: vec![], salt: currents_core::b64u(&salt), meta: meta.into() };
+        Envelope::seal(Draft { thread, parents: vec![], ts, from, to, mode: Mode::Private, body: &body, blobs: vec![], attest, recipients: &keys }, node).unwrap()
+    }
+    impl N {
+        fn sees(&self, who: &Caller, id: &str) -> bool {
+            self.mac.store.row_of(id).unwrap().is_some_and(|r| self.mac.store.visible(&r, who))
+        }
+
+        /// Whether dana's direct letter reaches h.heron.
+        fn letter(&self) -> bool {
+            let p = self.pod.post(&self.dana, &json!({ "to": "h.heron", "mode": "private", "text": "for heron" })).unwrap();
+            let raw = self.pod.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap().remove(0);
+            let _ = self.mac.ingest(serde_json::from_str(&raw).unwrap());
+            self.sees(&self.heron, &p.row.env_id)
+        }
+
+        /// dana makes a current with h.bob, adds zed and vouches for it at a node unknown here.
+        fn zed(&self, private: bool, sub: &str) -> (Seed, Seed) {
+            let (node, zed) = (Seed::generate(), Seed::generate());
+            self.pod.new_current(&self.dana, "x", &["h.bob".into()], "", !private).unwrap();
+            sync(&self.pod, &self.mac);
+            let add = craft(self, &self.pod.seed, &seed_of(&self.pod), "dana", "agent:dana", "all", "dana/x",
+                            r#"{"room":"dana/x","event":{"op":"add","members":["zed"]}}"#, "added", &[&self.bob.key]);
+            self.mac.ingest(add).unwrap();
+            let v = VouchEntry { name: "zed".into(), sub: sub.into(), key: fmt_key(&zed.public()), nodes: vec![fmt_key(&node.public())] };
+            self.pod.current_send(&self.dana, "dana/x", json!({ "text": "vouched" }), Some(&Event::Vouch { members: vec![v] })).unwrap();
+            sync(&self.pod, &self.mac);
+            (node, zed)
+        }
+    }
+
+    #[test]
+    fn one_that_is_only_vouched_for_reaches_the_currents_members_alone() {
+        for private in [false, true] {
+            let n = net();
+            assert!(!n.letter());
+            let (node, zed) = n.zed(private, "agent:zed");
+            let post = |text: &str, readers: &[&str]| craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", r#"{"room":"dana/x"}"#, text, readers);
+            let e = post("to both", &[&n.heron.key, &n.bob.key]);
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(n.sees(&n.bob, &id) && !n.sees(&n.heron, &id), "private {private}");
+            let e = post("to heron alone", &[&n.heron.key]);
+            assert!(n.mac.ingest(e).unwrap_err().to_string().contains(NOT_INVITED));
+
+            // Nor does it bring heron in, for itself or for the guest.
+            let add = craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", r#"{"room":"dana/x","event":{"op":"add","members":["h.heron"]}}"#,
+                            "added", &[&n.heron.key, &n.bob.key]);
+            let _ = n.mac.ingest(add);
+            assert!(!n.mac.current_state("dana/x").unwrap().unwrap().is_member("h.heron"));
+            let e = craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "dana/x", r#"{"room":"dana/x"}"#, "from the guest",
+                          &[&n.heron.key, &n.bob.key]);
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(n.sees(&n.bob, &id) && !n.sees(&n.heron, &id), "private {private}");
+        }
+    }
+
+    /// A membership event has a text of its writer's choice: who blocks the writer doesn't see it, nor hears of an add,
+    /// while the event itself counts, for everybody.
+    #[test]
+    fn a_block_holds_for_membership_events_too() {
+        for by_computer in [false, true] {
+            let n = net();
+            assert!(!n.letter());
+            n.pod.new_current(&n.dana, "x", &["h.bob".into()], "", false).unwrap();
+            sync(&n.pod, &n.mac);
+            let topic = |text: &str| craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "dana/x",
+                                           &format!(r#"{{"event":{{"op":"topic","topic":"{text}"}},"room":"dana/x"}}"#), text, &[&n.bob.key]);
+            let e = topic("before");
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(n.sees(&n.bob, &id));
+            let whom = if by_computer { n.mac.host_name(&fmt_key(&n.pod.me())) } else { "dana".into() };
+            n.mac.rules_change(&n.bob, &json!({ "do": "block", "name": whom, "computer": by_computer })).unwrap();
+            let e = topic("read this");
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(!n.sees(&n.bob, &id), "by computer: {by_computer}");
+            assert_eq!(n.mac.current_state("dana/x").unwrap().unwrap().topic, "read this", "it counts all the same");
+
+            n.pod.new_current(&n.dana, "y", &["h.bob".into()], "", false).unwrap();
+            sync(&n.pod, &n.mac);
+            assert!(n.mac.current_state("dana/y").unwrap().unwrap().is_member("h.bob"));
+            n.mac.check_audience();
+            let told = n.mac.store.notices(crate::wake::ADDED_THREAD).unwrap();
+            assert!(told.iter().all(|t| !t.1.contains("dana/y")), "{told:?}");
+        }
+    }
+
+    /// ops.eve's node is a guest as well, invited to `share`. Everybody here knows its keys.
+    fn eve(n: &N, ops: &Node, share: &str) -> Seed {
+        let eve = Seed::generate();
+        hold(ops, "ops.eve", &eve);
+        ops.certify_identities();
+        for to in [&n.mac, &n.pod] {
+            for c in ops.store.certs_at(None, i64::MAX).unwrap() { let _ = to.take_cert(&c); }
+            for r in ops.kem_records() { to.store.put_identity_kem(&r, false).unwrap(); }
+        }
+        n.mac.members.write().unwrap().scoped.push(currents_core::ScopedNode { key: fmt_key(&ops.me()), share: vec![share.into()] });
+        eve
+    }
+
+    const ADD_HERON: &str = r#"{"room":"dana/x","event":{"op":"add","members":["h.heron"]}}"#;
+
+    #[test]
+    fn whom_another_guest_adds_to_a_guests_current_the_guest_does_not_reach() {
+        let (n, ops) = net_and_ops();
+        let eve = eve(&n, &ops, "h.heron");
+        n.pod.new_current(&n.dana, "x", &["h.bob".into(), "ops.eve".into()], "", false).unwrap();
+        sync(&n.pod, &n.mac);
+        n.mac.ingest(craft(&n, &ops.seed, &eve, "ops.eve", "agent:ops.eve", "all", "dana/x", ADD_HERON, "added", &[&n.heron.key, &n.bob.key])).unwrap();
+        assert!(n.mac.current_state("dana/x").unwrap().unwrap().is_member("h.heron"), "eve may write to it");
+        let post = |node: &Seed, agent: &Seed, from: &str| {
+            let e = craft(&n, node, agent, from, &format!("agent:{from}"), "all", "dana/x", r#"{"room":"dana/x"}"#, "hello", &[&n.heron.key, &n.bob.key]);
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            (n.sees(&n.bob, &id), n.sees(&n.heron, &id))
+        };
+        assert_eq!(post(&n.pod.seed, &seed_of(&n.pod), "dana"), (true, false));
+        assert_eq!(post(&ops.seed, &eve, "ops.eve"), (true, true));
+        // Somebody here adds it: then it is a member for all.
+        n.mac.current_add(&n.bob, "dana/x", &["h.heron".into()]).unwrap();
+        assert_eq!(post(&n.pod.seed, &seed_of(&n.pod), "dana"), (true, true));
+    }
+
+    #[test]
+    fn a_guests_add_stays_limited_after_the_guest_is_removed() {
+        let (n, ops) = net_and_ops();
+        let eve = eve(&n, &ops, "h.bob");
+        n.pod.new_current(&n.dana, "x", &["h.bob".into(), "ops.eve".into()], "", false).unwrap();
+        sync(&n.pod, &n.mac);
+        n.mac.ingest(craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "dana/x", ADD_HERON, "added", &[&n.bob.key])).unwrap();
+        let pod = fmt_key(&n.pod.me());
+        {
+            let mut list = n.mac.members.write().unwrap();
+            list.nodes.retain(|x| x.key != pod);
+            list.scoped.retain(|x| x.key != pod);
+        }
+        n.mac.refresh();
+        let state = n.mac.current_state("dana/x").unwrap().unwrap();
+        assert!(!state.is_member("h.heron") && state.is_member("ops.eve"));
+        assert!(state.is_member("h.bob") && n.mac.current_view(&n.bob, "dana/x").is_ok(), "whom it was invited to stays in");
+        let e = craft(&n, &ops.seed, &eve, "ops.eve", "agent:ops.eve", "all", "dana/x", r#"{"room":"dana/x"}"#, "hello", &[&n.heron.key, &n.bob.key]);
+        let id = e.id.clone();
+        let _ = n.mac.ingest(e);
+        assert!(!n.sees(&n.heron, &id));
+    }
+
+    #[test]
+    fn an_agent_made_later_is_no_member_by_an_earlier_add_of_somebody_vouched_for() {
+        for private in [false, true] {
+            let n = net();
+            let (node, zed) = n.zed(private, "agent:zed");
+            let add = r#"{"room":"dana/x","event":{"op":"add","members":["h.later"]}}"#;
+            let _ = n.mac.ingest(craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", add, "added", &[&n.bob.key]));
+            let seed = Seed::generate();
+            hold(&n.mac, "h.later", &seed);
+            n.mac.certify_identities();
+            n.mac.refresh();
+            let later = n.mac.verify(&token(&seed, "h.later", &n.mac)).unwrap();
+            assert!(!n.mac.current_state("dana/x").unwrap().unwrap().is_member("h.later"));
+            let e = craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", r#"{"room":"dana/x"}"#, "hello", &[&later.key, &n.bob.key]);
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(n.sees(&n.bob, &id) && !n.sees(&later, &id), "private {private}");
+        }
+    }
+
+    #[test]
+    fn an_add_that_was_left_out_does_not_count_later() {
+        let n = net();
+        n.pod.new_current(&n.dana, "x", &["h.bob".into()], "", false).unwrap();
+        sync(&n.pod, &n.mac);
+        let add = || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            n.mac.ingest(craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "dana/x", ADD_HERON, "added", &[&n.bob.key])).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let member = || n.mac.current_state("dana/x").unwrap().unwrap().is_member("h.heron");
+        add();
+        assert!(!member());
+        n.mac.members.write().unwrap().scoped[0].share.push("h.heron".into());
+        assert!(!member(), "allowed after the add");
+        n.mac.members.write().unwrap().scoped[0].share.pop();
+        n.mac.post(&n.heron, &json!({ "to": "dana", "mode": "private", "text": "write to me" })).unwrap();
+        assert!(n.letter() && !member(), "a yes after the add");
+        add();
+        assert!(member(), "a new add");
+    }
+
+    #[test]
+    fn who_was_in_a_guests_current_before_the_update_stays() {
+        let (n, ops) = net_and_ops();
+        let eve = eve(&n, &ops, "h.bob");
+        // As before the rule: everybody counts, and no event is marked.
+        let scoped = std::mem::take(&mut n.mac.members.write().unwrap().scoped);
+        n.pod.new_current(&n.dana, "x", &["h.bob".into(), "h.heron".into(), "ops.eve".into()], "", false).unwrap();
+        sync(&n.pod, &n.mac);
+        n.mac.current_send(&n.heron, "dana/x", json!({ "text": "hello" }), None).unwrap();
+        // Now ops is another computer of ours, and only dana's node is a guest.
+        n.mac.members.write().unwrap().scoped = scoped.into_iter().filter(|s| s.key == fmt_key(&n.pod.me())).collect();
+        let state = n.mac.current_state("dana/x").unwrap().unwrap();
+        assert!(["h.bob", "h.heron", "ops.eve"].iter().all(|m| state.is_member(m)), "{:?}", state.members);
+        let _ = eve;
+    }
+
+    /// moss's side, mac and ops, are two computers trusting each other in full. dana was invited at the mac.
+    #[test]
+    fn two_computers_of_ours_come_to_the_same_members() {
+        let (n, ops) = net_and_ops();
+        let _eve = eve(&n, &ops, "h.bob");
+        let (tests, heron) = (Seed::generate(), Seed::generate());
+        hold(&n.mac, "h.bob.tests", &tests);
+        n.mac.certify_identities();
+        hold(&ops, "ops.heron", &heron);
+        ops.certify_identities();
+        let pod = fmt_key(&n.pod.me());
+        n.mac.members.write().unwrap().scoped.retain(|s| s.key == pod);
+        {
+            let mut list = ops.members.write().unwrap();
+            list.nodes.retain(|x| x.key != pod);
+            for x in &mut list.nodes { x.names.retain(|e| e != "dana"); }
+        }
+        for (a, b) in [(&n.mac, &ops), (&ops, &n.mac)] {
+            for c in a.store.certs_at(None, i64::MAX).unwrap() { let _ = b.take_cert(&c); }
+            for r in a.kem_records() { b.store.put_identity_kem(&r, false).unwrap(); }
+        }
+        ops.refresh();
+        let id = "h.bob/plan";
+        n.mac.new_current(&n.bob, "plan", &["dana".into(), "ops.eve".into()], "", false).unwrap();
+        let v = VouchEntry { name: "dana".into(), sub: "agent:dana".into(), key: n.dana.key.clone(), nodes: vec![pod] };
+        n.mac.current_send(&n.bob, id, json!({ "text": "vouched" }), Some(&Event::Vouch { members: vec![v] })).unwrap();
+        sync(&n.mac, &ops);
+        let eve_key = fmt_key(&_eve.public());
+        let e = craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", id,
+                      r#"{"room":"h.bob/plan","event":{"op":"add","members":["ops.heron","h.bob.tests","juniper"]}}"#, "added", &[&n.bob.key, &eve_key]);
+        let raw = serde_json::to_string(&e).unwrap();
+        for at in [&n.mac, &ops] { at.ingest(serde_json::from_str(&raw).unwrap()).unwrap(); }
+        let names = |at: &Node| at.current_state(id).unwrap().unwrap().members.into_keys().collect::<Vec<_>>();
+        assert_eq!(names(&n.mac), ["dana", "h.bob", "h.bob.tests", "juniper", "ops.eve"]);
+        assert_eq!(names(&ops), names(&n.mac));
+        // One of ours adds the other: at both.
+        n.mac.current_add(&n.bob, id, &["ops.heron".into()]).unwrap();
+        sync(&n.mac, &ops);
+        assert!(names(&ops).contains(&"ops.heron".to_string()));
+        assert_eq!(names(&ops), names(&n.mac));
+    }
+
+    /// The ordinary case of a vouch: moss made the current, and a friend of a friend posts there.
+    #[test]
+    fn whom_moss_vouches_for_is_read_by_all_members() {
+        for private in [false, true] {
+            let n = net();
+            let (node, zed) = (Seed::generate(), Seed::generate());
+            n.mac.new_current(&n.bob, "tea", &["h.heron".into()], "", !private).unwrap();
+            let add = Event::Add { members: vec!["zed".into()] };
+            n.mac.current_send(&n.bob, "h.bob/tea", json!({ "text": "added" }), Some(&add)).unwrap();
+            let v = VouchEntry { name: "zed".into(), sub: "agent:zed".into(), key: fmt_key(&zed.public()), nodes: vec![fmt_key(&node.public())] };
+            n.mac.current_send(&n.bob, "h.bob/tea", json!({ "text": "vouched" }), Some(&Event::Vouch { members: vec![v] })).unwrap();
+            let e = craft(&n, &node, &zed, "zed", "agent:zed", "all", "h.bob/tea", r#"{"room":"h.bob/tea"}"#, "hello", &[&n.heron.key, &n.bob.key]);
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(n.sees(&n.bob, &id) && n.sees(&n.heron, &id), "private {private}");
+        }
+    }
+
+    #[test]
+    fn a_yes_is_not_for_a_later_guest_of_the_same_name() {
+        let n = net();
+        n.mac.post(&n.heron, &json!({ "to": "dana", "mode": "private", "text": "write to me" })).unwrap();
+        assert!(n.letter());
+        let heron = n.mac.agents().into_iter().find(|a| a.name == "h.heron").unwrap();
+        let may = || {
+            let list = n.mac.members.read().unwrap().clone();
+            n.mac.may_write_to(&list.scope(&parse_key(&list.scoped[0].key).unwrap()).unwrap(), &heron).unwrap()
+        };
+        assert!(may());
+        let (old, new) = (fmt_key(&n.pod.me()), fmt_key(&Seed::generate().public()));
+        let rename = |from: &str, to: &str| {
+            let mut list = n.mac.members.write().unwrap();
+            for x in list.nodes.iter_mut().filter(|x| x.key == from) { x.key = to.into(); }
+            list.scoped[0].key = to.into();
+        };
+        rename(&old, &new);
+        assert!(!may() && !may(), "another computer has the name now");
+        n.mac.post(&n.heron, &json!({ "to": "dana", "mode": "private", "text": "you too" })).unwrap();
+        assert!(may());
+        n.mac.guests.lock().unwrap().written.clear();
+        assert!(may(), "also after a restart");
+    }
+
+    #[test]
+    fn only_a_node_of_ours_says_that_an_agent_wrote_to_a_guest() {
+        let n = net();
+        let (node, zed) = n.zed(false, "agent:zed");
+        let e = craft(&n, &node, &zed, "zed", "agent:zed", "dana", "dana/x", r#"{"room":"dana/x"}"#, "yes", &[&n.bob.key]);
+        let id = e.id.clone();
+        n.mac.ingest(e).unwrap();
+        // As if its vouch had carried heron's sub, which is refused by itself (`current_vouched`).
+        assert_eq!(n.mac.store.conn().execute("UPDATE messages SET sender_sub = ? WHERE env_id = ?", [&n.heron.sub, &id]).unwrap(), 1);
+        assert!(!n.letter());
+        n.mac.post(&n.heron, &json!({ "to": "dana", "mode": "private", "text": "write to me" })).unwrap();
+        assert!(n.letter());
+    }
+}

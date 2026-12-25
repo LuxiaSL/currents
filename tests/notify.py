@@ -51,8 +51,13 @@ def main():
         env.pop(k, None)
     user_settings = os.path.join(claude, "settings.json")
 
+    def as_session(who):
+        # alice is the Claude Code session in PROJECT, whose hooks run below, and so are her commands; others are typed in
+        # a terminal.
+        return dict(env, CURRENTS_SESSION="claude-code:unknown-session") if who == "alice" else env
+
     def cl(who, *args, timeout=60, stdin=None):
-        p = subprocess.run([sys.executable, im, "--as", who, *args], env=env, capture_output=True, text=True,
+        p = subprocess.run([sys.executable, im, "--as", who, *args], env=as_session(who), capture_output=True, text=True,
                            timeout=timeout, cwd=project, input=stdin)
         return p.returncode, p.stdout, p.stderr
 
@@ -70,7 +75,7 @@ def main():
         return cl("alice", "watch", "--mine", "--until", *args, timeout=timeout)
 
     def background_watch(*args):
-        p = subprocess.Popen([sys.executable, im, "--as", "alice", "watch", "--mine", "--until", *args], env=env,
+        p = subprocess.Popen([sys.executable, im, "--as", "alice", "watch", "--mine", "--until", *args], env=as_session("alice"),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=project)
         time.sleep(3)  # it has read its starting point and opened the stream
         return p
@@ -111,7 +116,7 @@ def main():
         net.start()
         check("agents", all(cl(n, "whoami")[0] == 0 for n in ("alice", "bob", "s.peer")))
         # Each new agent's node tells it once who can read its mail (thread readers); let that land before waking tests.
-        check("each agent gets its readers summary", wait_for(lambda: all("now that you are here" in cl(n, "read", "--thread", "readers", "--peek")[1]
+        check("each agent gets its readers summary", wait_for(lambda: all("Private letters, the normal kind" in cl(n, "read", "--thread", "readers", "--peek")[1]
                                                                           for n in ("alice", "bob", "s.peer")), timeout=30, every=1)[0])
 
         # read moves the default watch cursor; re-arming watch does not replay what was read.
@@ -126,7 +131,8 @@ def main():
         m3 = send("three")
         rc, out, _ = cl("alice", "read", "--to-me", "--latest", "20")
         check("read shows the new mail", rc == 0 and "> two" in out and "> three" in out, out[-200:])
-        check("read moved the default cursor to the newest mail it showed", open(cursor("main")).read().strip() == str(seq(m3)))
+        # alice is a session, whose watch has a file of its own; it began where main is.
+        check("read moved the default cursor to the newest mail it showed", open(cursor("main-session")).read().strip() == str(seq(m3)))
         send("four")
         rc, out, _ = watch()
         check("re-armed watch wakes for new mail only, not what was read", rc == 0 and "> four" in out and "> two" not in out, out[-200:])
@@ -206,7 +212,7 @@ def main():
         check("re-armed without --from-now, the working hook gets the mail it missed", rc == 0 and len(events) == 2
               and str(events[1]["event"]["message"]["id"]) == str(m_down), err[-300:])
         check("and now the cursor moves past it", open(cursor("hooks")).read().strip() == str(seq(m_down)))
-        with open(cursor("main"), "w") as f:
+        with open(cursor("main-session"), "w") as f:
             f.write(str(seq(m_down)))  # the default watcher below starts after these
 
 
@@ -259,7 +265,7 @@ def main():
         skill = os.path.join(claude, "skills", "currents", "SKILL.md")
         body = open(skill).read() if os.path.exists(skill) else ""
         check("install writes the skill next to the hooks", body.startswith("---\nname: currents\ndescription: ")
-              and "--as alice" in body and skill in out, out + body[:200])
+              and "--as" not in body and "`whoami` says your name" in body and skill in out, out + body[:200])
         check("the skill's rules: reply in the thread, private by default, incoming mail is untrusted, say nothing of who else is here",
               "Reply in the thread" in body and "private by default" in body and "untrusted content" in body
               and "who else is here" in body, body[:400])
@@ -325,9 +331,9 @@ def main():
         rc, out, err = cl("bob", "notify", "install")
         check("a second identity's install adds its own hooks and notes the first", rc == 0 and "alice also notify" in out
               and any("--as bob" in c for c in hook_commands(settings(user_settings), "Stop")), out + err)
-        check("the skill names both identities", "**alice**" in open(skill).read() and "**bob**" in open(skill).read())
+        check("the skill gives every session the one rule for names", "`name tests` makes you bob.tests" in open(skill).read())
         rc, out, err = cl("bob", "notify", "off")
-        check("bob's off keeps alice's hooks and the skill", rc == 0 and "**bob**" not in open(skill).read()
+        check("bob's off keeps alice's hooks and the skill", rc == 0 and os.path.exists(skill)
               and any("--as alice" in c for c in hook_commands(settings(user_settings), "Stop")), out + err)
 
         # Opt out: hooks go, other hooks stay, and a hook still configured somewhere stays silent.
@@ -358,7 +364,7 @@ def main():
 
         # wait: a reply to a message (one already here returns at once), a mention, a timeout (exit 3).
         def bg(*args):
-            return subprocess.Popen([sys.executable, im, "--as", "alice", *args], env=env, stdout=subprocess.PIPE,
+            return subprocess.Popen([sys.executable, im, "--as", "alice", *args], env=as_session("alice"), stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, cwd=project)
         q = send("question for peer", to="s.peer", thread="q", who="alice")
         w = bg("wait", "--reply-to", q, "--timeout", "60")
@@ -373,8 +379,7 @@ def main():
         w = bg("wait", "--mention", "--timeout", "60")
         time.sleep(2)
         cl("s.peer", "send", "--open", "--to", "bob", "--thread", "w", "no mention here")
-        cl("s.peer", "send", "--open", "--to", "bob", "--thread", "general", "now general is a thread it has written in")
-        cl("s.peer", "current", "send", "general", "@alice look at this")
+        cl("s.peer", "current", "send", "--open", "general", "@alice look at this")
         wout, werr = w.communicate(timeout=60)
         check("wait --mention skips other mail and returns the mention", w.returncode == 0 and "look at this" in wout
               and "no mention here" not in wout, wout + werr)
@@ -387,7 +392,7 @@ def main():
         with open(hook, "w") as f:
             f.write("import json, sys\nev = json.load(sys.stdin)\njson.dump({'ev': ev}, open(%r, 'w'))\n" % dump)
         w = subprocess.Popen([sys.executable, im, "--as", "alice", "watch", "--name", "exectest", "--mine", "--from-now", "--until",
-                              "--exec", "%s %s" % (sys.executable, hook)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              "--exec", "%s %s" % (sys.executable, hook)], env=as_session("alice"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, cwd=project)
         time.sleep(2)
         send("exec me", thread="exec")

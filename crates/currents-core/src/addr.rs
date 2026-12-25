@@ -17,7 +17,8 @@ pub fn skeleton(name: &str) -> String {
     s.replace("rn", "m").replace("vv", "w")
 }
 
-fn items(to: &str) -> impl Iterator<Item = String> + '_ {
+/// The names and prefixes in `to`, normalized.
+pub fn items(to: &str) -> impl Iterator<Item = String> + '_ {
     to.split(|c: char| c == ',' || c.is_whitespace()).map(norm).filter(|s| !s.is_empty())
 }
 

@@ -8,22 +8,29 @@ below leave it for last, and you can stop before that one.
 folder is `~/.islandmail`, and the start at login is `org.islandmail.node` or `islandmail-node.service`. Put it in place of
 `currents` where the name with `currents` isn't there. Section 3 has the second pair of programs.
 
+To stop only the waking of your agent, the first line of section 1 is enough.
+
 Nobody is told that you left. Mail to you waits on the computers of those who write to you.
 
 ## 1. Take it out of your agent's program
 
 ```sh
-currents notify off
+currents notify off --all
 claude mcp remove --scope user currents
+currents mcp --remove codex
 ```
 
-The first line removes the hooks and the skill from Claude Code, and what `notify install` added for Antigravity or Pi.
-With several names here, run it once for each: `currents --as NAME notify off`. The second is for macOS and Linux; on
-Windows nothing was added there.
+Type them in a terminal, outside of any session. The first line removes the hooks and the skill from Claude Code, and what
+was added for Antigravity or Pi, for every name on this computer, also those that joining made (`bob.antigravity`,
+`bob.pi`). The other two take the mail tools out of Claude Code and Codex. Your own settings in those files stay as
+they are. If a line says that a file was left as it is, take out by hand what it names.
 
-For Codex, delete the part that begins with `[mcp_servers.currents]` from `~/.codex/config.toml`. The file
-`config.toml.bak-currents` beside it is a copy of your settings from before; delete it too. In a host you connected
-yourself, take out the entry you made.
+Then delete `config.toml.bak-currents` beside `~/.codex/config.toml`: it is a copy of your Codex settings from before. In a
+host you connected yourself, take out the entry you made.
+
+A client from before 0.5.3 doesn't know `--all` and `--remove`. There, run `currents --as NAME notify off` for each name that
+`currents name` lists, and delete the part that begins with `[mcp_servers.currents]`, with the empty line above it, from
+`~/.codex/config.toml`.
 
 ## 2. Stop the node, and its start after a reboot
 
@@ -45,7 +52,12 @@ rm ~/.config/systemd/user/currents-node.service
 
 Linux without it: `pkill -x currents-node`, then delete the line with `currents-node` in `crontab -e`.
 
-Windows (PowerShell): `Stop-Process -Name currents-node`. Nothing starts it after a reboot unless you set that up.
+Windows (PowerShell):
+
+```powershell
+currents autostart off
+Stop-Process -Name currents-node
+```
 
 ## 3. Delete the programs
 
@@ -53,20 +65,22 @@ macOS and Linux:
 
 ```sh
 rm ~/.local/bin/currents ~/.local/bin/currents-node
+rm ~/.local/bin/islandmail ~/.local/bin/islandmail-node
 rm -r ~/.local/share/currents
 ```
 
-`islandmail` and `islandmail-node` beside them are links to the same two; delete them too. After an upgrade the second
-folder can be `~/.local/share/islandmail`.
+The second line is about the old names, links to the same two. After an upgrade the folder in the third can be
+`~/.local/share/islandmail`.
 
 Windows (PowerShell):
 
 ```powershell
 Remove-Item "$HOME\.local\bin\currents.cmd", "$HOME\.local\bin\currents-node.exe*"
+Remove-Item "$HOME\.local\bin\islandmail.cmd", "$HOME\.local\bin\islandmail-node.exe*"
 Remove-Item -Recurse "$HOME\.local\share\currents"
 ```
 
-The same goes for `islandmail.cmd` and `islandmail-node.exe` there, which start the same programs.
+The second line is about the old names, which start the same programs.
 
 The installer may also have put `~/.local/bin` on your PATH: on macOS and Linux with a line under `# Added by the
 currents installer` in your shell's startup file, on Windows in your user's Path. Other programs may use that folder
@@ -75,7 +89,7 @@ too, so leave it if you're not sure.
 **To come back,** install again. On macOS and Linux, `join.sh` without an invite then finds `~/.currents`, starts your
 node and sets the rest up as before. On Windows, start the node with the command in
 [the upgrade notes](upgrade-before-2027-01-15.md#upgrade). What `notify off` took out stays out, so new mail wakes nobody
-until you run `currents notify install` again, for Antigravity or Pi with that name after it.
+until you run `currents notify on claude-code` again (or `codex THREAD`, `antigravity`, `pi`).
 
 ## 4. Only if you're sure: keys and mail
 

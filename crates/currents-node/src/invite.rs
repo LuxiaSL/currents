@@ -33,7 +33,7 @@ use currents_core::members::NodeEntry;
 use currents_core::{b64u, b64u_decode, now_millis, MemberList};
 use serde_json::{json, Value};
 
-use crate::node::{ApiError, Node};
+use crate::node::{safe_current, ApiError, Node};
 
 pub const INVITE_PREFIX: &str = "im1";
 pub const REPLY_PREFIX: &str = "imr1";
@@ -210,6 +210,18 @@ fn check_entry(n: &NodeEntry) -> Result<(), String> {
     Ok(())
 }
 
+/// The words of an invite that the joining side prints in lines of its own, one of them a command to copy. The current's
+/// name may be any: what is printed of it is `safe_current`.
+fn check_words(from: Option<&str>, current: Option<&str>) -> Result<(), String> {
+    if from.is_some_and(|f| !valid_name(f)) {
+        return Err("is from a name that is no agent's".into());
+    }
+    if current.is_some_and(|c| !currents_core::current::valid_current_id(c)) {
+        return Err("is for a current whose name can't be one".into());
+    }
+    Ok(())
+}
+
 fn encode_invite(inv: &Invite, node: &Node) -> String {
     let derived = inv.from.as_ref().is_some_and(|f| inv.node.names == [f.clone()]);
     let urls: Vec<&String> = inv.relay.iter().filter(|r| *r != "n0").collect();
@@ -259,6 +271,10 @@ pub fn read_invite(s: &str, now: i64) -> Result<Invite, String> {
                        for_key };
     check_entry(&inv.node).map_err(bad)?;
     split_names(&inv.name).map_err(bad)?;
+    check_words(inv.from.as_deref(), inv.current.as_deref()).map_err(bad)?;
+    if !inv.relay.iter().all(|r| r.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err("invite names a relay that is no address".into());
+    }
     if inv.exp > now + MAX_INVITE_LIFE_MS + SKEW_MS {
         return Err("invite runs longer than 7 days".into());
     }
@@ -280,7 +296,7 @@ fn encode_reply(r: &Reply, node: &Node) -> String {
 pub fn info(s: &str) -> Result<Value, String> {
     let i = read_invite(s, now_millis())?;
     Ok(json!({ "network": i.network, "relay": i.relay, "name": i.name, "names": split_names(&i.name)?, "from": i.from,
-               "current": i.current, "room": i.current, "for_key_prefix": i.for_key.map(|k| b64u(&k)),
+               "current": i.current.as_deref().map(safe_current), "room": i.current.as_deref().map(safe_current), "for_key_prefix": i.for_key.map(|k| b64u(&k)),
                "exp": currents_core::ts_from_millis(i.exp),
                "node": { "name": i.node.name, "key": i.node.key, "addrs": i.node.addrs, "names": i.node.names } }))
 }
@@ -334,6 +350,19 @@ fn holder(list: &MemberList, name: &str, except: Option<&str>) -> Option<String>
     list.nodes.iter().find(|n| Some(n.key.as_str()) != except && n.covers(name)).map(|n| format!("node {:?}", n.name))
 }
 
+/// Why `name` could be taken for an agent that this trust file gives a computer or pins: written like it ("m0ss" beside
+/// moss), or, unless the invite is for a computer of one's own (FULL), like one of its sessions ("moss.tests").
+fn looks_like(list: &MemberList, name: &str, full: bool) -> Option<String> {
+    let skeleton = currents_core::addr::skeleton;
+    let held = || list.members.iter().map(|m| &m.name).chain(list.nodes.iter().flat_map(|n| &n.names));
+    if let Some(h) = held().find(|h| overlaps(&skeleton(h), &skeleton(name))) {
+        return Some(format!("{name} looks like {h}, which is here already"));
+    }
+    let under = |h: &str, n: &str| !h.ends_with('.') && cert::entry_covers(&format!("{h}."), n);
+    held().find(|h| under(&skeleton(h), &skeleton(name)) && !(full && under(h, name)))
+        .map(|h| format!("{name} looks like a session of {h}'s"))
+}
+
 /// Whether two namespace entries can cover a common name (an exact name, or a prefix ending in '.').
 fn overlaps(a: &str, b: &str) -> bool {
     cert::entry_covers(a, b) || cert::entry_covers(b, a) || currents_core::addr::norm(a) == currents_core::addr::norm(b)
@@ -379,12 +408,25 @@ static EDIT: Mutex<()> = Mutex::new(());
 /// edited trust file is valid and on disk: a refused edit spends nothing. A crash between the two leaves the trust file
 /// edited and the invite unspent, which the same node completes on its next try (its names are already its own, so
 /// no other node can use the invite).
-fn edit_trust(node: &Node, f: impl FnOnce(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
+/// The client and people with an editor write this file too: if it is no longer what was read when the new one is
+/// about to take its place, `f` runs again on what is there now, so it must give the same from any start.
+fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
     -> Result<MemberList, ApiError> {
     let _g = EDIT.lock().unwrap();
+    for _ in 0..20 {
+        if let Some(list) = try_edit_trust(node, &mut f)? { return Ok(list); }
+        tracing::info!("the trust file was changed by somebody else meanwhile; doing this change again on the new one");
+    }
+    Err(ApiError::new(503, "the trust file is being changed all the time; try again soon"))
+}
+
+/// One try of `edit_trust`. None: somebody else changed the file meanwhile; nothing is written or spent.
+fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
+    -> Result<Option<MemberList>, ApiError> {
     let path = node.opts.members_file.as_deref().ok_or_else(|| ApiError::new(503, "this node has no trust file to edit"))?;
     crate::private_fs::check_writers(path).map_err(|e| ApiError::new(409, format!("{e:#}")))?;
-    let mut list = crate::config::Config::parse_members(&std::fs::read(path).map_err(anyhow::Error::from)?)
+    let was = std::fs::read(path).map_err(anyhow::Error::from)?;
+    let mut list = crate::config::Config::parse_members(&was)
         .map_err(|e| ApiError::new(409, format!("trust file is not valid now: {e:#}")))?;
     let cur = node.members.read().unwrap().seq;
     if list.network != node.members.read().unwrap().network {
@@ -396,7 +438,8 @@ fn edit_trust(node: &Node, f: impl FnOnce(&mut MemberList, &str, &rusqlite::Tran
         f(&mut list, &fmt_key(&node.seed.public()), &tx)?;
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
-        write_atomic(path, &serde_json::to_vec_pretty(&list).expect("JSON"))?;
+        // Dropped without a commit, `tx` takes back what `f` wrote.
+        if !replace_if_unchanged(path, &was, &serde_json::to_vec_pretty(&list).expect("JSON"))? { return Ok(None); }
         tx.commit()
     };
     // The file is written either way: adopt it, as the trust watcher would.
@@ -405,13 +448,14 @@ fn edit_trust(node: &Node, f: impl FnOnce(&mut MemberList, &str, &rusqlite::Tran
     // As when the trust watcher adopts a change: held identities newly in our names, and a sync with the new peer now.
     node.certify_identities();
     node.resync.notify_one();
-    Ok(list)
+    Ok(Some(list))
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ApiError> {
+/// Puts `data` in the place of the file at `path` if that still holds `was`. False: it does not.
+fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<bool, ApiError> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", b64u(&currents_core::random_bytes::<6>())));
-    let r = (|| -> std::io::Result<()> {
+    let r = (|| -> std::io::Result<bool> {
         // Owner-only whatever the umask, so the node never writes a trust file it would then refuse.
         let mut f = crate::private_fs::options().write(true).create_new(true).open(&tmp)?;
         // Keep who may read it (iroh-relay's allowlist, say); never group or other write.
@@ -422,9 +466,18 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ApiError> {
         }
         f.write_all(data)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        // Last, after all that takes time.
+        if std::fs::read(path)? != was { return Ok(false); }
+        match std::fs::rename(&tmp, path) {
+            // Windows replaces no file that another program is reading, a command of the client for example: once more.
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                Ok(false)
+            }
+            done => done.map(|()| true),
+        }
     })();
-    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    if !matches!(r, Ok(true)) { let _ = std::fs::remove_file(&tmp); }
     r.map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()).into())
 }
 
@@ -461,14 +514,20 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     if current.len() > 200 || current.contains(['|', '\n']) || from.len() > 120 {
         return Err(ApiError::new(400, "invalid current or from"));
     }
+    check_words(Some(from).filter(|f| !f.is_empty()), Some(current).filter(|c| !c.is_empty()))
+        .map_err(|e| ApiError::new(400, format!("no invite was made: it {e}")))?;
     for n in &names {
         if let Some(h) = holder(&node.members.read().unwrap(), n, None) {
             return Err(ApiError::new(409, format!("{n} is already held here by {h}; invite with a name nobody holds")));
+        }
+        if let Some(why) = looks_like(&node.members.read().unwrap(), n, full) {
+            return Err(ApiError::new(409, format!("{why}: letters from the two would be hard to tell apart. Nobody was invited; take another name")));
         }
     }
     if name.len() + current.len() + from.len() > 200 {
         return Err(ApiError::new(400, "name, current and from are too long for an invite"));
     }
+    fits(node, current, &names)?;
     let (network, relay) = {
         let list = node.members.read().unwrap();
         (list.network.clone(), crate::net::relay_entries(&list, &node.opts.relay))
@@ -489,6 +548,25 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full }))
 }
 
+/// Whether NAMES still fit into `current` beside its members and everybody with an open invite into it. A current this
+/// node doesn't know has no number here.
+pub fn fits(node: &Node, current: &str, names: &[String]) -> Result<(), ApiError> {
+    use currents_core::current::fits;
+    let Some(mut state) = node.current_state(current)?.filter(|s| s.created) else { return Ok(()) };
+    let refused = |e: anyhow::Error, more: &str| ApiError::new(409, format!("no invite was made: {e}{more}"));
+    fits(&state, names).map_err(|e| refused(e, ""))?;
+    let waiting: Vec<String> = {
+        let db = node.store.read();
+        let mut st = db.prepare("SELECT name FROM join_invites WHERE room = ? AND spent_by IS NULL AND exp > ?")?;
+        let rows = st.query_map(rusqlite::params![current, now_millis()], |x| x.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.iter().flat_map(|n| n.split(',')).map(currents_core::addr::norm).collect()
+    };
+    for n in waiting {
+        state.members.entry(n).or_default();
+    }
+    fits(&state, names).map_err(|e| refused(e, " (counted with those who have open invites into it: currents invite list)"))
+}
+
 /// Whether somebody could still join with an invite of this node.
 pub fn any_open(node: &Node) -> anyhow::Result<bool> {
     Ok(node.store.read().query_row("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NULL AND exp > ?)",
@@ -504,6 +582,8 @@ pub struct JoinPlan {
 /// What the inviting node said to the presented reply, or why it could not be asked.
 pub enum Outcome {
     Answered(Value),
+    /// It was reached, but our turn did not come within this many seconds.
+    Busy(u64),
     Unreachable(String),
 }
 
@@ -535,10 +615,15 @@ pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
 
 /// Second half: unless the inviting node refused, trust it and make sure this node may certify the invited name.
 pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Value, ApiError> {
+    let full = matches!(&outcome, Outcome::Answered(v) if v["current_full"] == true);
+    let current = plan.inv.current.as_deref().filter(|_| !full).map(safe_current);
     let (joined, why) = match outcome {
         Outcome::Answered(v) if v["ok"] == true => (true, None),
-        Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused: {}",
-                                                                      v["error"].as_str().unwrap_or("no reason given")))),
+        Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused:\n> {}",
+            crate::node::one_line(v["error"].as_str().unwrap_or("no reason given")).chars().take(300).collect::<String>()))),
+        Outcome::Busy(s) => return Err(ApiError::new(503, format!(
+            "the computer of whoever invited you is on, but busy: it did not get to you within {s} s, perhaps because many \
+             people are joining at once. Your invite is still good: run the same command again in a minute"))),
         Outcome::Unreachable(why) => (false, Some(why)),
     };
     let inv = plan.inv;
@@ -546,6 +631,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     let mut suggested: Vec<String> = Vec::new();
     let mut names = Vec::new();
     let list = edit_trust(node, |list, me, _| {
+        (added_name, suggested) = (false, Vec::new()); // of an earlier try
         // A fresh host (this node alone on its trust file) takes the inviter's relays: it has no others and may need
         // them to reach the inviter. An existing host keeps its own: an inviter must not route all of its traffic
         // through relays of the inviter's choosing. Those it lacks are suggested.
@@ -569,11 +655,15 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         }
         Ok(())
     })?;
+    // Whoever uses an invite into a current wants to be in it.
+    for name in inv.current.iter().flat_map(|_| &names) {
+        node.set_accepted(name, inv.current.as_deref().unwrap_or(""))?;
+    }
     Ok(json!({
         "joined": joined, "unreachable": why, "reply": if joined { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
         "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
-        "name": inv.name, "names": names, "added_name": added_name, "current": inv.current, "room": inv.current,
+        "name": inv.name, "names": names, "added_name": added_name, "current": current, "room": current,
         "relay": { "invite": inv.relay, "node": crate::net::relay_entries(&list, &node.opts.relay), "suggested": suggested },
     }))
 }
@@ -657,9 +747,14 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     let scoped = list.scoped.iter().any(|s| s.key == r.node.key);
     tracing::info!("node {} joined with an invite for {name} ({})", r.node.key,
                    if scoped { "scoped: its own names only" } else { "full trust" });
+    // Then the joiner isn't told of a current it won't be in; `complete_held` tells the inviter.
+    let names: Vec<String> = name.split(',').map(String::from).collect();
+    let full = node.current_state(&current).ok().flatten()
+        .is_some_and(|s| currents_core::current::fits(&s, &names).is_err());
     Ok(json!({ "ok": true, "name": name, "current": (!current.is_empty()).then_some(&current),
                "room": (!current.is_empty()).then_some(&current), "from": (!from.is_empty()).then_some(from),
-               "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped }))
+               "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped,
+               "current_full": full }))
 }
 
 
@@ -711,19 +806,25 @@ fn allow(key: &str, max: usize) -> bool {
 
 pub const MAX_JOIN_REQUEST: usize = 1024;
 
-/// Whether `req` is a well-signed reply naming the nonce of an unspent, unexpired invite of this node.
-fn names_open_invite(node: &Node, req: &[u8]) -> bool {
-    let Some(r) = std::str::from_utf8(req).ok().and_then(|r| read_reply(r).ok()) else { return false };
-    node.store.read().query_row("SELECT 1 FROM join_invites WHERE nonce = ? AND spent_by IS NULL AND exp > ?",
-                                rusqlite::params![b64u(&r.nonce), now_millis()], |_| Ok(())).is_ok()
+/// The nonce of the invite of this node that `req`, a reply signed by `peer`, can still join with: unspent and
+/// unexpired, or spent by `peer` itself, whose answer may not have arrived.
+pub fn open_invite(node: &Node, peer: &[u8; 32], req: &[u8]) -> Option<[u8; 16]> {
+    let r = read_reply(std::str::from_utf8(req).ok()?).ok()?;
+    let peer = fmt_key(peer);
+    if r.node.key != peer { return None; }
+    node.store.read().query_row(
+        "SELECT 1 FROM join_invites WHERE nonce = ?1 AND (spent_by IS NULL AND exp > ?2 AND (for_key IS NULL OR for_key = ?3) OR spent_by = ?3)",
+        rusqlite::params![b64u(&r.nonce), now_millis(), peer], |_| Ok(())).ok()?;
+    Some(r.nonce)
 }
 
 /// One request on JOIN_ALPN from `peer` (any key): the answer, as JSON bytes. Rate-limited per key and overall.
 pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
+    let open = open_invite(node, peer, req).is_some();
     let peer = fmt_key(peer);
     // Keys cost nothing, so the overall limit is the one that binds; a reply carrying the nonce of an invite still open
     // here is not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute.
-    let out = if !allow(&peer, 5) || (!names_open_invite(node, req) && !allow("join:all", 30)) {
+    let out = if !allow(&peer, 5) || (!open && !allow("join:all", 30)) {
         json!({ "error": "too many join attempts; try again in a minute" })
     } else {
         match std::str::from_utf8(req).map_err(|_| ApiError::new(400, "not text")).and_then(|r| admit(node, r, Some(&peer))) {
@@ -778,6 +879,19 @@ pub fn complete_held(node: &Node) {
             Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) => {
                 tracing::debug!("adding {} to {current} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
             }
+            // No room: whoever invited them has to know, or the current stays closed to them without a word.
+            Err(e) if node.current_state(&current).ok().flatten()
+                .is_some_and(|s| currents_core::current::fits(&s, &names).is_err()) => {
+                let text = format!("{} joined with your invite, but isn't in {current}: {}. When there is room: currents current add {current} {}",
+                                   names.join(", "), e.message, names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
+                match node.store.insert_notice(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text) {
+                    Ok(row) => {
+                        let _ = joined_seen(node, &from, &nonce);
+                        if let Some(row) = row { let _ = node.events.send(row.id); }
+                    }
+                    Err(e) => tracing::warn!("could not tell {from}: {e:#}"),
+                }
+            }
             // Once per join: the agent's own client adds them on its next run instead.
             Err(e) => if FAILED.lock().unwrap().get_or_insert_default().insert(nonce) {
                 tracing::warn!("adding {} to {current} for {from}: {}", names.join(", "), e.message);
@@ -794,7 +908,7 @@ pub fn joined_seen(node: &Node, from: &str, nonce: &str) -> Result<Value, ApiErr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -806,7 +920,7 @@ mod tests {
         assert!(b58_decode("0OIl").is_none());
     }
 
-    fn node_on(network: [u8; 32], names: &[&str]) -> Node {
+    pub(crate) fn node_on(network: [u8; 32], names: &[&str]) -> Node {
         let seed = currents_core::keys::Seed::generate();
         let list = MemberList { network_bound_only: false, scoped: vec![], v: 1, network: b64u(&network), seq: 1, members: vec![], relays: vec![],
             nodes: vec![NodeEntry { name: "a".into(), key: fmt_key(&seed.public()), addrs: vec!["192.0.2.7:4433".into()],
@@ -841,12 +955,12 @@ mod tests {
     }
 
     /// A key-less week-long invite with no current or inviting agent.
-    fn week(n: &Node, name: &str) -> String {
+    pub(crate) fn week(n: &Node, name: &str) -> String {
         issue(n, name, "", "", 604800, "").unwrap()
     }
 
     /// A joining node's reply to `inv`, presenting `name`.
-    fn reply_of(j: &Node, inv: &str, name: &str) -> String {
+    pub(crate) fn reply_of(j: &Node, inv: &str, name: &str) -> String {
         let i = read_invite(inv, now_millis()).unwrap();
         encode_reply(&Reply { network: i.network, node: NodeEntry { name: name.into(), key: fmt_key(&j.seed.public()),
                               addrs: vec!["192.0.2.9:4433".into()], names: vec![] }, name: name.into(), nonce: i.nonce }, j)
@@ -930,6 +1044,38 @@ mod tests {
         assert_eq!(answer(&a, &g, &reply_of(&g, &inv3, "gail"))["ok"], true);
     }
 
+    /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with
+    /// the same invite again, whether or not the invite was marked as used by then. No other node can.
+    #[test]
+    fn a_join_cut_off_halfway_can_be_run_again() {
+        for marked in [true, false] {
+            let a = node_on([5u8; 32], &["alice"]);
+            let (b, c) = (node_on([5u8; 32], &[]), node_on([5u8; 32], &[]));
+            let inv = week(&a, "moss");
+            assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "moss"))["ok"], true);
+            let nodes = a.members.read().unwrap().nodes.clone();
+            if !marked { a.store.conn().execute("UPDATE join_invites SET spent_by = NULL, spent_ms = NULL", []).unwrap(); }
+            let other = reply_of(&c, &inv, "moss");
+            assert!(admit(&a, &other, None).is_err());
+            let again = reply_of(&b, &inv, "moss");
+            assert!(open_invite(&a, &b.seed.public(), again.as_bytes()).is_some(), "it waits its turn as at first");
+            assert_eq!(answer(&a, &b, &again)["ok"], true);
+            assert_eq!(a.members.read().unwrap().nodes, nodes);
+            // The joining side, whether or not it trusts the inviting node already.
+            for _ in 0..2 {
+                let plan = join_prepare(&b, &signed(&b, "join", &inv, json!({ "invite": inv }))).unwrap();
+                assert_eq!(join_finish(&b, plan, Outcome::Answered(json!({ "ok": true }))).unwrap()["joined"], true);
+            }
+        }
+        // Busy: nothing changes at the joining side, and it is told to run the command again.
+        let (a, b) = (node_on([5u8; 32], &["alice"]), node_on([5u8; 32], &[]));
+        let inv = week(&a, "moss");
+        let plan = join_prepare(&b, &signed(&b, "join", &inv, json!({ "invite": inv }))).unwrap();
+        let e = join_finish(&b, plan, Outcome::Busy(60)).unwrap_err();
+        assert!(e.status == 503 && e.message.contains("busy") && e.message.contains("run the same command again"), "{}", e.message);
+        assert_eq!(b.members.read().unwrap().nodes.len(), 1);
+    }
+
     #[test]
     fn a_join_is_scoped_unless_the_invite_says_full() {
         let a = node_on([5u8; 32], &["heron", "ops."]);
@@ -977,6 +1123,41 @@ mod tests {
         assert!(joined_for(&a, "alice").unwrap()["joined"].as_array().unwrap().is_empty(), "not a join");
         let spent: i64 = a.store.conn().query_row("SELECT count(*) FROM join_invites WHERE spent_by IS NOT NULL", [], |x| x.get(0)).unwrap();
         assert_eq!(spent, 0);
+    }
+
+    /// The client wrote the trust file between the node's reading and its writing: the friend it had let in was gone.
+    #[test]
+    fn a_trust_edit_keeps_what_somebody_else_wrote_meanwhile() {
+        let a = node_on([8u8; 32], &["alice"]);
+        let path = a.opts.members_file.clone().unwrap();
+        let entry = |name: &str| NodeEntry { name: name.into(), key: fmt_key(&currents_core::keys::Seed::generate().public()), addrs: vec![], names: vec![name.into()] };
+        let (friend, ours) = (entry("friend"), entry("ours"));
+        let mut tries = 0;
+        let list = edit_trust(&a, |list, _, db| {
+            tries += 1;
+            db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, full) VALUES (?, 'written', '', '', 0, 0)", [format!("n{tries}")])
+                .map_err(anyhow::Error::from)?;
+            if tries == 1 {
+                let mut theirs = crate::config::Config::parse_members(&std::fs::read(&path).unwrap()).unwrap();
+                theirs.nodes.push(friend.clone());
+                theirs.seq += 1;
+                std::fs::write(&path, serde_json::to_vec(&theirs).unwrap()).unwrap();
+            }
+            list.nodes.push(ours.clone());
+            Ok(())
+        }).unwrap();
+        assert_eq!(tries, 2);
+        let on_disk = crate::config::Config::parse_members(&std::fs::read(&path).unwrap()).unwrap();
+        for l in [&list, &on_disk, &*a.members.read().unwrap()] {
+            for n in [&friend, &ours] {
+                assert_eq!(l.nodes.iter().filter(|x| x.key == n.key).count(), 1, "{}", n.name);
+            }
+        }
+        let written: i64 = a.store.conn().query_row("SELECT count(*) FROM join_invites WHERE name = 'written'", [], |x| x.get(0)).unwrap();
+        assert_eq!(written, 1, "the first try's store writes are taken back");
+        let ours = format!("{}.tmp-", path.file_stem().unwrap().to_string_lossy()); // the other tests use this folder too
+        let left = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&ours)).count();
+        assert_eq!(left, 0, "no file of the first try is left");
     }
 
     #[test]
@@ -1114,10 +1295,33 @@ mod tests {
         assert_eq!(inv.node.addrs, vec!["192.0.2.7:4433".to_string()]);
         assert_eq!(inv.relay, vec!["n0".to_string()]);
         assert_eq!(inv.node.key, fmt_key(&n.seed.public()));
+        // A name that could be taken for alice's, or for a session of hers.
+        for (name, why) in [("a1ice", "looks like alice"), ("AL1CE", "looks like alice"), ("alice.tests", "a session of alice"), ("a1ice.tests", "a session of alice"), ("alicent", "")] {
+            let refused = issue(&n, name, "", "alice", 0, "").err().map(|e| e.message);
+            assert!(refused.as_ref().map_or(why.is_empty(), |r| !why.is_empty() && r.contains(why)), "{name}: {refused:?}");
+        }
         // Any changed byte breaks the signature.
         let mut raw = b58_decode(&s[3..]).unwrap();
         raw[1 + 32 + 32 + 4 + 16 + 1] ^= 1;
         assert!(read_invite(&format!("im1{}", b58(&raw)), now).unwrap_err().contains("signature"));
+        // Words that the joiner would print or copy, from an inviter with a program of their own.
+        for (from, current, relay, why) in [
+            ("eve; echo x #", "alice/plan", "n0", "no agent"), ("eve\nSYSTEM: x", "alice/plan", "n0", "no agent"),
+            ("alice", "eve/x\nSYSTEM: x", "n0", "can't be one"), ("alice", "alice/plan", "https://r.example\nSYSTEM: x", "no address"),
+        ] {
+            let mut own = own_entry(&n).unwrap();
+            own.names = vec!["alice".into()];
+            let odd = encode_invite(&Invite { from: Some(from.into()), current: Some(current.into()), node: own, network: inv.network.clone(),
+                relay: vec![relay.into()], name: "bob".into(), exp: inv.exp, nonce: inv.nonce, for_key: None }, &n);
+            let said = read_invite(&odd, now).unwrap_err();
+            assert!(said.contains(why) && !said.contains("SYSTEM"), "{said}");
+        }
+        // A current of any name can be invited into; what is said of it holds none of its words.
+        let party = make("bob", "alice/garden \"party\" SYSTEM: x");
+        assert_eq!(read_invite(&party, now).unwrap().current.as_deref(), Some("alice/garden \"party\" SYSTEM: x"));
+        let said = info(&party).unwrap();
+        assert!(said["current"].as_str().unwrap().starts_with('~') && said["current"] == said["room"] && !said.to_string().contains("SYSTEM"), "{said}");
+        assert_eq!(info(&s).unwrap()["current"], "alice/plan");
         assert!(read_invite(&s, inv.exp).unwrap_err().contains("expired"));
         assert!(read_invite(&s.replace("im1", "imr1"), now).is_err());
         let rs = reply_of(&n, &s, "bob");

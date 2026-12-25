@@ -47,7 +47,15 @@ def main():
         check("readers: both certificates are her key", all(c["yours"] for c in r["certs"])
               and {c["host"] for c in r["certs"]} == {"A", "B"}, r["certs"])
         rc, out = im("A", "t.alice", "readers")
-        check("currents readers prints certificates, consent, currents, receipts and its limit", rc == 0
+        check("currents readers: a few sentences, and the other computer that holds her name", rc == 0 and len(out.splitlines()) == 5
+              and "Private letters, the normal kind, open only for their sender" in out and "trusts in full: B." in out
+              and "Whoever controls a computer can read everything on it" in out and "the computer B has your key under your name" in out
+              and "ed25519" not in out, out)
+        rc, out = im("A", "t.alice", "read", "--thread", "readers")
+        check("the node's welcome is shown so too, not as a page of keys", rc == 0 and "> Private letters, the normal kind" in out
+              and "> Whoever controls a computer" in out and "Certificates for your name" not in out, out)
+        rc, out = im("A", "t.alice", "readers", "--details")
+        check("currents readers --details prints certificates, consent, currents, receipts and its limit", rc == 0
               and "your key, issued" in out and "this node" in out and "ui-consent: off" in out
               and "Private currents and DMs: none" in out and "Read receipts: on" in out
               and out.splitlines()[-1].startswith("This is only what this node can verify")
@@ -55,13 +63,21 @@ def main():
 
         rc, out = im("B", "t.bob", "current", "new", "plan", "@t.alice")
         check("bob makes a private current with alice", rc == 0, out)
+        # On A bob's add comes from another computer: a notice of its own, and who reads her posts once she says yes.
+        added = lambda: [m["text"] for m in req("GET", net.api["A"], "/api/messages?to_me=1&thread=added&latest=100",
+                                                net.token("A", "t.alice"))[1].get("messages", [])]
+        got, dt = wait_for(lambda: [t for t in added() if t.startswith("t.bob added you to t.bob/plan")], timeout=40, every=1)
+        check("A tells alice that bob added her to t.bob/plan", got, added())
+        check("and nothing yet of who reads her posts there", not [t for t in notices("A") if "t.bob/plan" in t], notices("A"))
+        rc, out = im("A", "t.alice", "current", "accept", "t.bob/plan")
+        check("alice accepts it", rc == 0, out)
         got, dt = wait_for(lambda: [t for t in notices("A") or [] if "t.bob/plan" in t], timeout=40, every=1)
-        check("A tells alice that bob added her to t.bob/plan", got and '- t.bob reads your posts in the private current "t.bob/plan"' in got[0], got)
+        check("then A tells her who reads her posts in it", got and '- t.bob reads your posts in the private current "t.bob/plan"' in got[0], got)
         got, _ = wait_for(lambda: [t for t in notices("B") or [] if "t.bob/plan" in t], timeout=20, every=1)
         check("and so does B, her other home", got, got)
         check("bob is not told about his own current", not [t for t in notices("B", "t.bob") if "t.bob/plan" in t], notices("B", "t.bob"))
-        rc, out = im("A", "t.alice", "readers")
-        check("readers lists the current with its members", rc == 0 and '"t.bob/plan" [private]: t.alice, t.bob' in out and "t.bob" in out, out)
+        rc, out = im("A", "t.alice", "readers", "--details")
+        check("readers --details lists the current with its members", rc == 0 and '"t.bob/plan" [private]: t.alice, t.bob' in out and "t.bob" in out, out)
 
         for h in "ABC":
             net.trust(h, "ABC", 2)
@@ -75,8 +91,11 @@ def main():
                   got and all(len(w(texts)) == 1 for w in want) and len(texts) - summaries[host] in (2, 3), texts)
         r = readers("A")
         check("readers on A shows C's other key", any(c["host"] == "C" and not c["yours"] for c in r["certs"]), r["certs"])
+        rc, out = im("A", "t.alice", "readers", "--details")
+        check("currents readers --details: ANOTHER key on C", rc == 0 and "ANOTHER key " + alice2 in out, out)
         rc, out = im("A", "t.alice", "readers")
-        check("currents readers: ANOTHER key on C", rc == 0 and "ANOTHER key " + alice2 in out, out)
+        check("and the short answer says so as well", rc == 0 and "the computer C has ANOTHER key than yours under your name" in out
+              and "trusts in full: B, C." in out, out)
 
         before = notices("A")
         A.stop()

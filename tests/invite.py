@@ -12,6 +12,7 @@ node (holding alice's key, as for an agent on MCPL) adds them to the current its
 """
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -152,7 +153,8 @@ def main():
         check("and sets nothing up", not os.path.exists(fresh["b"][0]))
 
         rc, inv, err = cl("a", "invite", "--name", "bob", "--current", "plan", "--config", a_cfg)
-        check("alice invites bob into alice/plan", rc == 0 and inv.startswith("im1"), err[-200:])
+        check("alice invites bob into alice/plan, and is told its full name and what he can read", rc == 0 and inv.startswith("im1")
+              and "invites bob into the current alice/plan," in err and "from before they came" in err and "--full: their" not in err, err[-900:])
         check("the invite is one short line", "\n" not in inv and len(inv) <= 260 + RELAY_CHARS, "%d chars: %s" % (len(inv), inv))
         some_key = run(a.bin, "keygen", os.path.join(work, "some.seed"))
         rc, kbob, err = cl("a", "invite", "--name", "bob", "--key", some_key, "--current", "plan", "--config", a_cfg)
@@ -161,6 +163,35 @@ def main():
         rc, out, err = join("b", flip(inv, "im1", NAME_AT))
         check("join refuses a tampered invite", rc != 0 and "signature" in err, err[-200:])
         check("and sets nothing up", not os.path.exists(fresh["b"][0]))
+
+        # The current's name: what was meant, or nobody is invited.
+        led = lambda line: json.loads(run(a.bin, "invite-info", line))["current"]
+        rc, line, err = cl("a", "invite", "--name", "tess", "--current", "Town", "--config", a_cfg)
+        check("an open current by its short name is the current, not the thread of that name", rc == 0 and led(line) == "alice/town"
+              and "into the current alice/town," in err and "posted from then on" in err, err[-900:])
+        cl("a", "invite", "revoke", "tess", "--config", a_cfg)
+        rc, out, err = cl("a", "send", "--open", "--to", "all", "--thread", "weather", "Fog until noon")
+        check("alice writes in a plain thread", rc == 0, err[-200:])
+        names, table = os.path.join(work, "names.txt"), os.path.join(work, "invites.csv")
+        with open(names, "w") as f:
+            f.write("tess\n")
+        for what, do in (("weather", "currents current new weather"), ("alice/nothing", "currents current new nothing"),
+                         ("zed/town", "currents list shows yours"), ("@alice", "--current alice/NAME")):
+            rc, out, err = cl("a", "invite", "--name", "tess", "--current", what, "--config", a_cfg)
+            rc2, out2, err2 = cl("a", "invite", "--each", names, "--to", table, "--current", what, "--config", a_cfg)
+            check("%s is no current: refused, with what to do, also for many" % what, rc != 0 and rc2 != 0 and not out and not out2
+                  and all("nobody was invited" in e and do in e for e in (err, err2))
+                  and not os.path.exists(table), (err + err2)[-900:])
+        check("and no invite was made", "tess" not in cl("a", "invite", "list", "--config", a_cfg)[1])
+        rc, out, err = cl("a", "invite", "--each", names, "--to", table, "--current", "town", "--full", "--config", a_cfg)
+        with open(table, encoding="utf-8") as f:
+            line = re.search("im1[A-Za-z0-9]+", f.read())[0]
+        check("many into a current, and with --full: the full name, and what full trust gives", rc == 0 and led(line) == "alice/town"
+              and "into the current alice/town" in err and "sealed copies of all mail here, all open mail and every name" in err, err[-900:])
+        cl("a", "invite", "revoke", "tess", "--config", a_cfg)
+        rc, out, err = cl("a", "invite", "--name", "tess", "--full", "--config", a_cfg)
+        check("one with --full says it, too", rc == 0 and "every name. That is meant for a computer of your own" in err, err[-900:])
+        cl("a", "invite", "revoke", "tess", "--config", a_cfg)
 
         # One command on B: node set up and started, presented to A, A trusts it for bob. No reply, no accept.
         os.makedirs(os.path.join(work, "b", "claude"))  # B has Claude Code: join turns notifications on
@@ -233,6 +264,7 @@ def main():
         # The current the invite named.
         got, t = wait_for(lambda: [r for r in js("b", "list") or [] if r.get("id") == "alice/plan"], timeout=30)
         check("bob is in alice/plan", bool(got), "%.1fs" % t)
+        check("the invite he used is his yes to it", got and "accepted" not in got[0], json.dumps(got)[:300])
         posted = []
         got, t = wait_for(lambda: posted.append(cl("b", "current", "send", "alice/plan", "thanks for the invite")) or posted[-1][0] == 0,
                           timeout=30, every=1)
@@ -313,7 +345,7 @@ def main():
         node_a.stop()
         rc, reply, err = join("c", erin, wait=3)
         check("an unreachable inviter: join falls back to a reply line", rc == 0 and reply.startswith("imr1")
-              and len(reply) <= 260 and "could not be reached" in err, (reply + err)[-300:])
+              and len(reply) <= 260 and "can't be reached now" in err and "currents accept" in err, (reply + err)[-900:])
         check("A's node is down meanwhile", True)
         check("node A restarts", node_a.start())
         rc, out, err = cl("a", "accept", flip(reply, "imr1", NAME_AT), "--config", a_cfg)
@@ -346,7 +378,7 @@ def main():
         check("and the same key next time", again == d_key, again)
         rc, kinv, err = cl("a", "invite", "--name", "dora,dmitri", "--key", d_key, "--current", "plan", "--config", a_cfg)
         check("alice invites dora and dmitri into alice/plan for D's node key only", rc == 0 and kinv.startswith("im1")
-              and len(kinv) <= 300 + RELAY_CHARS and "only for node" in err, "%d chars %s" % (len(kinv), err[-200:]))
+              and len(kinv) <= 300 + RELAY_CHARS and "only at node " + d_key in err, "%d chars %s" % (len(kinv), err[-200:]))
         rc, out, err = cl("a", "invite", "--name", "x", "--key", "ed25519:nope", "--config", a_cfg)
         check("an invite for a malformed key is refused", rc != 0 and "--key" in err, err[-200:])
         rc, out, err = join("c", kinv)
