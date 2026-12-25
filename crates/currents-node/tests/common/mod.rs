@@ -108,12 +108,15 @@ impl Host {
     }
 
     pub fn send(&self, from: &str, to: &str, text: &str) {
+        let begun = Instant::now();
         self.until("the letter is taken", || {
             let (code, v) = self.call("POST", "/api/messages", Some(from), Some(json!({ "to": to, "mode": "private", "text": text })));
-            // A name or key that a sync has yet to bring.
-            assert!(matches!(code, 201 | 200 | 404 | 409 | 503), "{code} {v}");
+            // A name that joined just now comes with the first sync, and the node says so. Any other refusal is a fault.
+            let soon = code == 400 && v["error"].as_str().is_some_and(|e| e.contains("a new one is known here within a minute"));
+            assert!(code < 300 || soon, "{code} {v}");
             code < 300
         });
+        println!("{from} to {to}: taken after {:.1} s", begun.elapsed().as_secs_f32());
     }
 
     pub fn has(&self, who: &str, text: &str) -> bool {
