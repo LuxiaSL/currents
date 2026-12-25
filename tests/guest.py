@@ -21,7 +21,7 @@ def main():
     a, work = suite_args("currents")
     old = os.environ.get("GUEST_BIN")
     theirs = {"biscuit": (os.path.abspath(old), os.path.abspath(os.environ["GUEST_CLIENT"]))} if old else {}
-    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "biscuit", "juniper")}
+    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "biscuit", "juniper", "other")}
     here = ("moss", "moss.tests", "heron", "pickle")
 
     def folder(who):
@@ -31,7 +31,7 @@ def main():
         host = "moss" if who in here else who
         env = client_env(folder(who), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"),
                          CODEX_HOME=os.path.join(work, host, "codex"), PYTHONUTF8="1")
-        return run_client(theirs.get(who, (0, a.currents))[1], env, "--as", who, *args, timeout=150)
+        return run_client(theirs.get(who, (0, a.currents))[1], env, "--as", "biscuit" if who == "other" else who, *args, timeout=150)
 
     def setup(who, *words):
         api, udp = ports[who]
@@ -70,7 +70,7 @@ def main():
             return [s.get("share") for s in json.load(f).get("scoped", [])]
 
     def invite(who, *more):
-        rc, out = cl("moss", "invite", "--name", who, *more)
+        rc, out = cl("moss", "invite", "--name", "biscuit" if who == "other" else who, *more)
         word = next((w for line in out.splitlines() for w in line.split() if w.startswith("im1")), "")
         rc, out = setup(who, "join", word)
         check("%s joins" % who, rc == 0, out[-300:])
@@ -210,6 +210,23 @@ def main():
         invite("biscuit")
         sent("biscuit", "invited again", "--to", "moss")
         arrives("moss", "invited again")
+
+        # Somebody else's computer under the same name: heron had written to the first biscuit, not to this one.
+        rc, out = cl("moss", "remove", "biscuit")
+        check("moss removes biscuit once more", rc == 0, out[-300:])
+        invite("other")
+        sent("other", "the other biscuit to moss", "--to", "moss")
+        arrives("moss", "the other biscuit to moss")
+        for _ in range(3):
+            cl("other", "send", "--to", "heron", "the other biscuit to heron")
+            time.sleep(2)
+        sent("other", "and once more to moss", "--to", "moss")
+        arrives("moss", "and once more to moss")
+        check("heron doesn't have the other biscuit's letter", not has("heron", "the other biscuit to heron"))
+        sent("heron", "you may write to me too", "--to", "biscuit")
+        arrives("other", "you may write to me too")
+        sent("other", "thank you, heron", "--to", "heron")
+        arrives("heron", "thank you, heron")
 
         check("moss's node ran through", run(a.bin, "--version") and cl("moss", "whoami")[0] == 0)
     finally:

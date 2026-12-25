@@ -3019,19 +3019,52 @@ impl Store {
         Ok(rows.into_iter().filter(|(_, kind)| kinds.contains(&kind.as_str())).collect())
     }
 
-    /// The last row here when the guest's node `node` got `name`: 0 for the first node that had it. A node takes it over
-    /// from one that is `gone`; until then both have it.
-    pub fn name_since(&self, name: &str, node: &str, gone: impl Fn(&str) -> bool) -> Result<i64> {
-        let k = format!("guest_name:{name}");
-        let had: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [&k], |r| r.get(0)).optional()?;
-        let since = match had.as_deref().and_then(|v| v.split_once(' ')) {
-            Some((n, since)) if n == node || !gone(n) => return Ok(since.parse()?),
-            Some(_) => self.last_id()?,
-            None => 0,
+    /// The last row here when the computer `node` got `name`, kept from then on: 0 for the first one that had it. One for
+    /// which `along` is true has the name along with it: then its row counts.
+    pub fn name_since(&self, name: &str, node: &str, along: impl Fn(&str) -> bool) -> Result<i64> {
+        let old = format!("guest_name:{name}");
+        let k = format!("{old} {node}");
+        let mut others: Vec<(String, i64)> = Vec::new();
+        {
+            let db = self.read();
+            // The key without a node is v0.5.3's, which kept the latest holder alone. No name has a space.
+            let mut st = db.prepare("SELECT k, v FROM settings WHERE k = ?1 OR (k > ?1 || ' ' AND k < ?1 || '!')")?;
+            let rows = st.query_map([&old], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (key, v) in rows {
+                let (holder, since) = match key.split_once(' ') {
+                    Some((_, holder)) => (holder, v.as_str()),
+                    None => v.split_once(' ').unwrap_or_default(),
+                };
+                let Ok(since) = since.parse() else { continue };
+                if holder == node { return Ok(since); }
+                others.push((holder.to_string(), since));
+            }
+            if others.is_empty() {
+                // One that had it before this was written down.
+                let mut st = db.prepare("SELECT sender, node, MAX(id) FROM messages WHERE node != ? AND sender_sub NOT LIKE 'node:%' GROUP BY sender, node")?;
+                let rows = st.query_map([node], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+                let mut last = 0;
+                for r in rows {
+                    let (sender, holder, id) = r?;
+                    if currents_core::keys::parse_key(&holder).is_ok() && !along(&holder) && currents_core::cert::entry_covers(name, &sender) {
+                        last = last.max(id);
+                    }
+                }
+                others.push((String::new(), last));
+            }
+        }
+        let since = match others.iter().filter(|(h, _)| h.is_empty() || along(h)).map(|(_, since)| *since).min() {
+            Some(since) => since,
+            None => self.last_id()?,
         };
-        self.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
-                            params![k, format!("{node} {since}")])?;
+        self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)", params![k, since.to_string()])?;
         Ok(since)
+    }
+
+    /// `name_since` as it was written down: 0 if it was not.
+    pub fn name_kept_since(&self, name: &str, node: &str) -> Result<i64> {
+        let v: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [format!("guest_name:{name} {node}")], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
     }
 
     pub fn receipt_sent(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {

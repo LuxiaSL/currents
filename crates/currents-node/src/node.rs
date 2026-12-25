@@ -445,6 +445,7 @@ impl Node {
             synced: Mutex::new(HashMap::new()),
         };
         node.refresh();
+        node.note_guests();
         node
     }
 
@@ -859,6 +860,7 @@ impl Node {
             self.publish(accepted);
         }
         self.rebind();
+        self.note_guests();
         for m in &list.members {
             let _ = self.store.seen(&m.name, &m.sub, 0);
         }
@@ -3034,7 +3036,7 @@ impl Node {
         use currents_core::current::{creator_of, Event, Meta};
         let Some(creator) = creator_of(current).map(norm) else { return Ok(vec![]) };
         let mut latest: Option<(String, String, Vec<currents_core::current::VouchEntry>)> = None;
-        for (id, ts, from, raw) in self.store.current_events(current)? {
+        for (id, ts, from, raw, ..) in self.counted_events(current, members)?.0 {
             if norm(&from) != creator || latest.as_ref().is_some_and(|(t, i, _)| (t, i) >= (&ts, &id)) {
                 continue;
             }
