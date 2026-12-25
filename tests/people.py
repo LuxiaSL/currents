@@ -336,14 +336,17 @@ def main():
         os.replace(path + ".tmp", path)
         net.nodes["p"].start()
         rc, out = cl("biscuit", "people", "yes", "pickle")
-        check("biscuit says yes", rc == 0, out[-300:])
+        check("biscuit says yes, and is told that it was not taken", rc != 0 and "did not take your yes" in out, out[-300:])
         got, _ = gets("pickle", "biscuit looks like b1scuit")
         said = next((t for t in mail("pickle") if "biscuit looks like b1scuit" in t), "")
         way = re.findall(r"currents (people [^(]*--lookalike)", said)
         check("pickle is told of the look-alike, and one command", got and len(way) == 1, said[-400:])
         if way:
             rc, out = cl("pickle", *[w.replace("...", "a race, all the same?") for w in shlex.split(way[0])])
-            check("that command works", rc == 0, out[-300:])
+            check("that command works, and biscuit decides", rc == 0 and "decides" in out, out[-300:])
+            check("biscuit sees the ask", any(k["words"] == "a race, all the same?" and not k["yours"] for k in js("biscuit", "people")["asks"]))
+            rc, out = cl("biscuit", "people", "yes", "pickle")
+            check("biscuit says yes once more, and now it counts", rc == 0 and "can write to each other now" in out, out[-300:])
             sends("pickle", "biscuit", "on your marks")
 
         if old:

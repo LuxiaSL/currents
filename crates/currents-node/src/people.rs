@@ -746,7 +746,7 @@ fn add_contact(node: &Node, c: &Contact) -> Result<(), ApiError> {
     edit_trust(node, |list, _, db| {
         if let Some(h) = held(list, &agents, &them, c.node).filter(|h| h.same || !c.meant) {
             // After an ask of one's own there may be none of theirs here to say yes to.
-            let how = if c.how == "asked" { format!("ask again: currents people ask {them} \"...\" --lookalike") } else { format!("say so: currents people yes {them} --lookalike") };
+            let how = if c.how == "asked" { format!("ask again, and {them} may have to say yes once more: currents people ask {them} \"...\" --lookalike") } else { format!("say so: currents people yes {them} --lookalike") };
             return Err(bad(409, if h.same { h.why(&them) } else {
                 format!("{}. If you mean this one all the same, {how} (the tool people: lookalike true)", h.why(&them))
             }));
@@ -2000,7 +2000,7 @@ async fn put_ask(node: &Arc<Node>, ask: Ask, wait: Duration) -> Result<(String, 
 }
 
 /// Says yes, no or end to the other node; tried again until it heard.
-/// How it went: "told", "left" with others, or "off".
+/// How it went: "told", "left" with others, "off", or "none": the other side took no yes, and nobody is in contact.
 async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
     let (from, to) = (t.me.clone(), t.them.clone());
     let call = blocking(node, {
@@ -2030,15 +2030,20 @@ async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
         } else {
             n.store.conn().execute("UPDATE people_tell SET tries = tries + 1, next = ? WHERE id = ?", params![if held { now_millis() + 1_800_000 } else { again_at(t.tries) }, t.id])?;
         }
-        // The other side takes no yes any more (it withdrew): then nobody is in contact.
+        // The other side takes no yes (it withdrew, or the name looks like another's there): then nobody is in contact.
         if t.what == "yes" && said.is_ok_and(|r| r.state.as_deref() == Some("none")) && is_contact(&n.store.read(), &t.node, &t.them, &t.me)? {
             drop_contacts(n, &[(t.node.clone(), t.them.clone(), t.me.clone())])?;
-            notice(n, &t.me, &format!("{} no longer wants to write, so nothing came of your yes.", shown_name(&t.them)));
+            notice(n, &t.me, &not_taken(&t.them));
+            return Ok("none");
         }
-        Ok(())
+        Ok(how)
     }).await;
-    if let Err(e) = done { tracing::warn!("people: {}", e.message); }
-    how
+    done.unwrap_or_else(|e| { tracing::warn!("people: {}", e.message); how })
+}
+
+fn not_taken(them: &str) -> String {
+    let them = shown_name(them);
+    format!("{them}'s computer did not take your yes, so you and {them} cannot write to each other. If {them} asks again, you decide again.")
 }
 
 fn queue(db: &Connection, grp: &str, mine: &str, them: &str, node: &str, addrs: &[String], what: &str) -> Result<()> {
@@ -2077,7 +2082,8 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
             }).await?;
             if turned {
                 let t = blocking(node, move |n| answer(n, &who, &name, true, "", meant)).await?;
-                put_tell(node, t, Duration::from_secs(10)).await;
+                let them = t.them.clone();
+                if put_tell(node, t, Duration::from_secs(10)).await == "none" { return Err(bad(409, not_taken(&them))); }
                 return Ok(json!({ "state": "yes" }));
             }
             let a = blocking(node, move |n| new_ask(n, &who, &name, &words, &current, meant)).await?;
@@ -2087,7 +2093,9 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
         }
         "yes" | "no" => {
             let t = blocking(node, move |n| answer(n, &who, &name, what == "yes", &current, meant)).await?;
+            let them = t.them.clone();
             let how = put_tell(node, t, Duration::from_secs(10)).await;
+            if how == "none" { return Err(bad(409, not_taken(&them))); }
             Ok(json!({ "state": "done", "told": how == "told", "left": how == "left" }))
         }
         "end" | "block" | "unblock" => {
