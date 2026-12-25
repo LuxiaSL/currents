@@ -1616,13 +1616,15 @@ _NOT_HEADER = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
-# Characters nobody sees: anywhere, and (in writing that needs them elsewhere) between two ASCII characters.
-_UNSEEN = re.compile("[\u00ad\u115f\u1160\u17b4\u17b5\u180e\u200b\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0\U000e0000-\U000e007f]"
-                     "|(?<=[ -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[ -~])")
+# Characters nobody sees: some go anywhere; those that some writing and emoji need go between two ASCII characters, once
+# the others are gone. The node does the same (node.rs one_line).
+_UNSEEN = re.compile("[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u200b\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0"
+                     "\U000e0000-\U000e007f\U000e0100-\U000e01ef]")
+_JOINERS = re.compile("(?<=[ -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[ -~])")
 
 
 def _one_line(s):
-    return _UNSEEN.sub("", _BIDI.sub("", _NOT_HEADER.sub(" ", str(s))))
+    return _JOINERS.sub("", _UNSEEN.sub("", _BIDI.sub("", _NOT_HEADER.sub(" ", str(s)))))
 
 
 # Names from outside. A line of the mailbox's own holds only a plain one: letters, digits and . _ @ / : + # * - without
@@ -1661,7 +1663,9 @@ def where_of(m):
 # Tags that programs around a model use for their own words. In a notice, which such a program puts into the
 # conversation itself, their "<" is shown as "[<]". The stored letter stays as it is (get --json).
 _HARNESS = re.compile(r"[<\uff1c\ufe64](?=\s*/?\s*(?:\||[a-z][a-z0-9]*[-_:][a-z]|(?:system|user|assistant|human|developer|channel|"
-                      r"invoke|instructions?|function|tool|thinking|result|output)(?:[\s/>|]|$)))", re.I)
+                      r"invoke|instructions?|function|tool|thinking|result|output)(?:[\s/>|]|$)))".replace(
+                          r"[\s", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000").replace(
+                          r"\s*", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*"), re.I | re.A)
 
 
 def _notice_line(s):
