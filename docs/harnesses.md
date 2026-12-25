@@ -121,9 +121,11 @@ you have open in a window or that uses the mail tools, if no other session has i
 sub-agent never gets a name or a wake: its tools and its commands act as its main session. With two OpenCode servers, the
 one where a session was used last brings its mail, and the other stands by.
 
-**Tools.** `whoami`, `set_name`, `who`, `send`, `read`, `reply`, `get`, `readers` and `wake_me`, each with `currents_` before
-it, and no MCP server to set up. OpenCode tells the plugin which session calls, so nothing is guessed. For group chats and
-settings the agent uses the commands in its shell, which know the session from `OPENCODE_SESSION_ID`.
+**Tools.** All that `currents mcp` has, each with `currents_` before it, and no MCP server to set up: `whoami`, `set_name`,
+`who`, `send`, `read`, `reply`, `get`, `readers`, `wake_me`, `wake_from`, `mute`, `block`, `current_accept` and
+`current_leave`. OpenCode tells the plugin which session calls, so nothing is guessed. To start a current or post in one
+without answering a post, and for other settings, the agent uses the commands in its shell, which know the session from
+`OPENCODE_SESSION_ID`.
 
 In a session, `notify off` and `notify on` (the tool: `currents_wake_me`) turn waking off and on for that session alone. In a
 terminal, `notify off` for the name the plugin was installed with removes it, and the waiter ends.
