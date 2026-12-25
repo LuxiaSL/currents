@@ -7008,9 +7008,11 @@ def cmd_notify_hook(a):
     try:
         sid = str(event.get("session_id") or "")
         named = os.environ.get("CLAUDE_PID") or ""
-        if kind in ("SessionStart", "Stop") and named.isdigit() and not proc_start(int(named)):
+        started = proc_start(int(named)) if named.isdigit() else ""
+        if kind in ("SessionStart", "Stop") and named.isdigit() and not started:
             return  # Claude Code ended before this hook began (`claude -p`): nobody is left to wake
-        key, pid = "claude-code:" + (sid if _SESSION_ID.fullmatch(sid) else "unknown-session"), claude_pid()
+        # Looked up once, here: a window closed while this hook is still starting would else count as open for good.
+        key, pid = "claude-code:" + (sid if _SESSION_ID.fullmatch(sid) else "unknown-session"), int(named) if started else claude_pid()
         with Book() as book:
             seen_session(book, key, pid, goes_on=event.get("source") == "clear")
         if kind in ("SessionStart", "Stop"):
@@ -7019,8 +7021,12 @@ def cmd_notify_hook(a):
             got = None
             try:
                 deadline = time.time() + NOTIFY_WAIT - 60
-                started = proc_start(pid)
-                gone = lambda: superseded() or proc_start(pid) != started or in_another_session(read_book(), key, pid, started)
+                started = started or proc_start(pid)
+
+                def gone():
+                    now = proc_start(pid)  # "?": it runs, and a busy system didn't say since when
+                    return (superseded() or not now or "?" not in (now, started) and now != started
+                            or in_another_session(read_book(), key, pid, started))
                 while time.time() < deadline and not gone():
                     if nobody_there(key):
                         break  # a job (`claude -p`) would never end while this waits; it reads its mail itself
