@@ -4255,7 +4255,9 @@ def cmd_notify_on(a):
         raise Fail("no program here starts a turn in a session of %s. In it, wait for mail in the background: "
                    "currents watch --mine --until" % program)
     # One set of hooks serves every session of Claude Code: made for the computer's own name, as join does.
-    name = load_identity(a.as_)["name"]
+    # Set up before that name was written down, with several names here: the one its hooks have.
+    there = names_set_up("claude-code") if not a.as_ and not key and not main_name() else []
+    name = load_identity(there[0] if len(there) == 1 else a.as_)["name"]
     given = main_name(read_book())
     given = given if given and os.path.exists(ident_path(given)) else name
     was_off = notify_is_off(given) and _addr(given) != _addr(name)
