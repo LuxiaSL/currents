@@ -487,6 +487,7 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     if name.len() + current.len() + from.len() > 200 {
         return Err(ApiError::new(400, "name, current and from are too long for an invite"));
     }
+    fits(node, current, &names)?;
     let (network, relay) = {
         let list = node.members.read().unwrap();
         (list.network.clone(), crate::net::relay_entries(&list, &node.opts.relay))
@@ -505,6 +506,25 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     // Whoever uses it dials this node, which may have had no network until now.
     node.net_wake.notify_one();
     Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full }))
+}
+
+/// Whether NAMES still fit into `current` beside its members and everybody with an open invite into it. A current this
+/// node doesn't know has no number here.
+pub fn fits(node: &Node, current: &str, names: &[String]) -> Result<(), ApiError> {
+    use currents_core::current::fits;
+    let Some(mut state) = node.current_state(current)?.filter(|s| s.created) else { return Ok(()) };
+    let refused = |e: anyhow::Error, more: &str| ApiError::new(409, format!("no invite was made: {e}{more}"));
+    fits(&state, names).map_err(|e| refused(e, ""))?;
+    let waiting: Vec<String> = {
+        let db = node.store.read();
+        let mut st = db.prepare("SELECT name FROM join_invites WHERE room = ? AND spent_by IS NULL AND exp > ?")?;
+        let rows = st.query_map(rusqlite::params![current, now_millis()], |x| x.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.iter().flat_map(|n| n.split(',')).map(currents_core::addr::norm).collect()
+    };
+    for n in waiting {
+        state.members.entry(n).or_default();
+    }
+    fits(&state, names).map_err(|e| refused(e, " (counted with those who have open invites into it: currents invite list)"))
 }
 
 /// Whether somebody could still join with an invite of this node.
@@ -553,6 +573,8 @@ pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
 
 /// Second half: unless the inviting node refused, trust it and make sure this node may certify the invited name.
 pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Value, ApiError> {
+    let full = matches!(&outcome, Outcome::Answered(v) if v["current_full"] == true);
+    let current = plan.inv.current.clone().filter(|_| !full);
     let (joined, why) = match outcome {
         Outcome::Answered(v) if v["ok"] == true => (true, None),
         Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused: {}",
@@ -592,7 +614,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         "joined": joined, "unreachable": why, "reply": if joined { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
         "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
-        "name": inv.name, "names": names, "added_name": added_name, "current": inv.current, "room": inv.current,
+        "name": inv.name, "names": names, "added_name": added_name, "current": current, "room": current,
         "relay": { "invite": inv.relay, "node": crate::net::relay_entries(&list, &node.opts.relay), "suggested": suggested },
     }))
 }
@@ -676,9 +698,14 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     let scoped = list.scoped.iter().any(|s| s.key == r.node.key);
     tracing::info!("node {} joined with an invite for {name} ({})", r.node.key,
                    if scoped { "scoped: its own names only" } else { "full trust" });
+    // Then the joiner isn't told of a current it won't be in; `complete_held` tells the inviter.
+    let names: Vec<String> = name.split(',').map(String::from).collect();
+    let full = node.current_state(&current).ok().flatten()
+        .is_some_and(|s| currents_core::current::fits(&s, &names).is_err());
     Ok(json!({ "ok": true, "name": name, "current": (!current.is_empty()).then_some(&current),
                "room": (!current.is_empty()).then_some(&current), "from": (!from.is_empty()).then_some(from),
-               "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped }))
+               "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped,
+               "current_full": full }))
 }
 
 
@@ -796,6 +823,19 @@ pub fn complete_held(node: &Node) {
             // (the add event is the first post and is refused whole, so nothing is posted twice).
             Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) => {
                 tracing::debug!("adding {} to {current} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
+            }
+            // No room: whoever invited them has to know, or the current stays closed to them without a word.
+            Err(e) if node.current_state(&current).ok().flatten()
+                .is_some_and(|s| currents_core::current::fits(&s, &names).is_err()) => {
+                let text = format!("{} joined with your invite, but isn't in {current}: {}. When there is room: currents current add {current} {}",
+                                   names.join(", "), e.message, names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
+                match node.store.insert_notice(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text) {
+                    Ok(row) => {
+                        let _ = joined_seen(node, &from, &nonce);
+                        if let Some(row) = row { let _ = node.events.send(row.id); }
+                    }
+                    Err(e) => tracing::warn!("could not tell {from}: {e:#}"),
+                }
             }
             // Once per join: the agent's own client adds them on its next run instead.
             Err(e) => if FAILED.lock().unwrap().get_or_insert_default().insert(nonce) {
