@@ -4779,6 +4779,12 @@ def whoami_text(key, name):
     return "\n".join(said)
 
 
+def codex_turn(meta):
+    # What Codex says of the turn a tool call comes from: its thread, what began it, whether a sub-agent runs it.
+    turn = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
+    return turn if isinstance(turn, dict) else {}
+
+
 def cmd_mcp(a):
     global _in_tools
     _in_tools = True
@@ -4796,7 +4802,10 @@ def cmd_mcp(a):
         if env_var("SESSION"):
             return this_session()[0], os.getpid()
         meta = meta if isinstance(meta, dict) else {}
-        thread = meta.get("threadId") or (meta.get("x-codex-turn-metadata") or {}).get("thread_id")
+        turn = codex_turn(meta)
+        thread = meta.get("threadId") or turn.get("thread_id")
+        if turn.get("thread_source") == "subagent":  # a helper has the name of the thread it works for
+            thread = turn.get("session_id") or turn.get("parent_thread_id") or thread
         if client.get("name", "").startswith("codex"):
             return ("codex:" + thread if isinstance(thread, str) and _SESSION_ID.fullmatch(thread) else alone), os.getpid()
         if os.environ.get("CLAUDE_CODE_SESSION_ID"):
@@ -4812,9 +4821,13 @@ def cmd_mcp(a):
         return (note + "\n\n" + text if note else text), failed
 
     def tool_answer(tool, args, meta, key, pid):
-        turn = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
+        turn = codex_turn(meta)
         # Codex says in the call what began the turn: "exec" is `codex exec`, with nobody at it.
-        alone = isinstance(turn, dict) and turn.get("turn_trigger") == "exec" if key.startswith("codex:") else None
+        helper = turn.get("thread_source") == "subagent"  # it may also be one of `codex exec`, and doesn't say so
+        alone = (helper or turn.get("turn_trigger") == "exec") if key.startswith("codex:") else None
+        if tool == "set_name" and helper:
+            return "A helper has the name of the session it works for, and doesn't change it: you write as %s." % (
+                session_identity(key, pid, prefer, alone)["name"]), True
         if tool == "set_name":
             ident, said = set_name(str(args["name"]), key, pid, args.get("mine") is True)
             if alone is False:
