@@ -188,6 +188,10 @@ stop_bg_node() {  # the node join started by hand, so the service can take its p
 node_url() {  # wherever this host's node listens
     printf 'http://%s' "$(pyq 'import json,sys; print(json.load(open(sys.argv[1])).get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:"))' "$CONFIG")"
 }
+knows() {  # NAME AGENT: whether NAME's node knows AGENT; an inviting agent's key comes only from a computer that has let this one in
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    CURRENTS_URL=$(node_url) ISLANDMAIL_URL=$(node_url) "$IMC" --as "$1" who 2>>"$LOG" | awk -v who="$2" '$1 == who { hit = 1 } END { exit !hit }'
+}
 lines=$(wc -l <"$LOG")
 if [ -n "$NAME" ] && [ -z "$INVITE" ]; then
     say "there is a node here already, for $NAME"
@@ -221,6 +225,10 @@ else
     [ -n "$NAME" ] || say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
     printf '%s\n' "$jout" >>"$LOG"
+    # Programs from before v0.5.5 stay when they are installed, and don't say whether an earlier try went through.
+    if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$(inviter_of_invite "$INVITE" || true)"; then
+        jout="already joined as $NAME"
+    fi
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as '; then
         case "$(tail -n "+$((lines + 1))" "$LOG")" in *"reaches none of its relays"*)
             die "not joined yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's, blocks them. Whoever invited you may well be on, and your invite is still good. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
