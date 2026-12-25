@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/invites/open", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::open_invites)))
         .route("/api/invites/revoke", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::revoke)))
         .route("/api/accepts", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::accept)))
+        .route("/api/people", get(people).post(people_act))
         .route("/api/messages", get(list).post(post))
         .route("/api/messages/{id}", get(one))
         .route("/api/currents", get(|s: State<AppState>, w: Caller| currents(s, w, "currents")))
@@ -722,6 +723,18 @@ async fn set_storage(State(s): State<AppState>, who: Caller, body: Bytes) -> Res
 async fn readers(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
     let out = blocking(&s.node, move |n| n.readers(&who)).await?;
     Ok(json_resp(out, 200))
+}
+
+/// GET /api/people[?fresh=1&current=NAME]: the currents with a list, who wants to be found there, asks and contacts of the caller.
+async fn people(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    let q = params(&raw);
+    let fresh = q.get("fresh").is_some_and(|v| v == "1");
+    Ok(json_resp(crate::people::overview(&s.node, who, q.get("current").map_or("", |c| c.trim()), fresh).await?, 200))
+}
+
+/// POST /api/people {do, name?, words?, open?, current?}: what the caller decides for itself (people.rs).
+async fn people_act(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+    Ok(json_resp(crate::people::act(&s.node, who, parse_json(&body)?).await?, 200))
 }
 
 /// GET /api/receipts: whether this node sends the caller's receipts.

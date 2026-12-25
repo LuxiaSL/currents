@@ -30,6 +30,8 @@ use crate::node::{Node, OneCopy};
 pub const SYNC_ALPN: &[u8] = currents_core::versions::SYNC;
 /// The one protocol a key that is not on the trust file may use: present a reply to this node's invite (invite.rs).
 pub const JOIN_ALPN: &[u8] = currents_core::wire::JOIN_ALPN;
+/// The other one: finding people of a current this node is in, and asking them (people.rs).
+pub const PEOPLE_ALPN: &[u8] = currents_core::wire::PEOPLE_ALPN;
 const MAX_GOSSIP: usize = 1 << 20;
 /// HyParView neighbour slots. iroh-gossip's default of 5 is below our networks' node counts, and every periodic join
 /// from a node outside a full view evicts a random neighbour, which rejoins and evicts another: neighbours flap. Above
@@ -146,6 +148,9 @@ struct Resp {
     /// For `receipts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held: Vec<crate::store::HeldReceipt>,
+    /// For `certs`: the lists of people this node has that the peer is in too, and their versions (people.rs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    people: BTreeMap<String, u64>,
     /// For `receipts`: filler bringing every answer to RECEIPTS_ANSWER bytes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pad: String,
@@ -276,7 +281,7 @@ impl EndpointHooks for MemberGate {
         if alpn == GOSSIP_ALPN && members.is_scoped(addr.id.as_bytes()) {
             return BeforeConnectOutcome::Reject;
         }
-        if alpn == JOIN_ALPN || members.is_node(addr.id.as_bytes()) {
+        if alpn == JOIN_ALPN || alpn == PEOPLE_ALPN || members.is_node(addr.id.as_bytes()) {
             BeforeConnectOutcome::Accept
         } else {
             BeforeConnectOutcome::Reject
@@ -285,8 +290,8 @@ impl EndpointHooks for MemberGate {
 
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
         let id = conn.remote_id();
-        if conn.alpn() == JOIN_ALPN {
-            // Not kept in `open`: JoinProto answers one request and closes.
+        if conn.alpn() == JOIN_ALPN || conn.alpn() == PEOPLE_ALPN {
+            // Not kept in `open`: JoinProto and PeopleProto answer one request and close.
             return AfterHandshakeOutcome::accept();
         }
         let members = self.node.members.read().unwrap();
@@ -384,29 +389,29 @@ async fn slot(of: &Arc<tokio::sync::Semaphore>, conn: &Connection) -> Result<tok
 }
 
 fn join_busy(conn: &Connection) {
-    conn.close(JOIN_BUSY.into(), b"too many joins at once; try again soon");
+    conn.close(JOIN_BUSY.into(), b"too many at once; try again soon");
+}
+
+/// A place among the strangers, for which the oldest of too many is closed.
+fn among(strangers: &Arc<std::sync::Mutex<Vec<Stranger>>>, conn: &Connection) -> impl Send + use<> {
+    let new = Stranger { conn: conn.clone(), node: *conn.remote_id().as_bytes(), address: address_of(conn) };
+    let mut list = strangers.lock().unwrap();
+    let too_many = |max: usize, of: &dyn Fn(&Stranger) -> bool| {
+        if list.iter().filter(|s| of(s)).count() < max { None } else { list.iter().position(of) }
+    };
+    let gone = too_many(MAX_STRANGERS_PER_NODE, &|s| s.node == new.node)
+        .or_else(|| too_many(MAX_STRANGERS_PER_ADDRESS, &|s| s.address == new.address))
+        .or_else(|| too_many(MAX_STRANGERS, &|_| true));
+    if let Some(i) = gone { join_busy(&list.remove(i).conn); }
+    list.push(new);
+    let id = conn.stable_id();
+    Place(strangers.clone(), move |s: &Stranger| s.conn.stable_id() == id)
 }
 
 impl JoinProto {
     fn new(node: Arc<Node>) -> Self {
         let slots = |n| Arc::new(tokio::sync::Semaphore::new(n));
         JoinProto { node, strangers: Default::default(), waiting: Default::default(), turn: slots(1), looks: slots(4), refusals: slots(1) }
-    }
-
-    /// A place among the strangers, for which the oldest of too many is closed.
-    fn stranger(&self, conn: &Connection) -> impl Send + use<> {
-        let new = Stranger { conn: conn.clone(), node: *conn.remote_id().as_bytes(), address: address_of(conn) };
-        let mut list = self.strangers.lock().unwrap();
-        let too_many = |max: usize, of: &dyn Fn(&Stranger) -> bool| {
-            if list.iter().filter(|s| of(s)).count() < max { None } else { list.iter().position(of) }
-        };
-        let gone = too_many(MAX_STRANGERS_PER_NODE, &|s| s.node == new.node)
-            .or_else(|| too_many(MAX_STRANGERS_PER_ADDRESS, &|s| s.address == new.address))
-            .or_else(|| too_many(MAX_STRANGERS, &|_| true));
-        if let Some(i) = gone { join_busy(&list.remove(i).conn); }
-        list.push(new);
-        let id = conn.stable_id();
-        Place(self.strangers.clone(), move |s: &Stranger| s.conn.stable_id() == id)
     }
 
     /// A place in the queue, unless this invite or all of them have too many.
@@ -418,7 +423,7 @@ impl JoinProto {
     }
 
     async fn answer(&self, conn: &Connection) -> Result<()> {
-        let stranger = self.stranger(conn);
+        let stranger = among(&self.strangers, conn);
         let peer = *conn.remote_id().as_bytes();
         let (mut send, req) = tokio::time::timeout(JOIN_READ, async {
             let (send, mut recv) = conn.accept_bi().await?;
@@ -459,6 +464,146 @@ impl ProtocolHandler for JoinProto {
         if let Err(e) = self.answer(&conn).await { tracing::debug!("join handshake from {}: {e:#}", conn.remote_id().fmt_short()); }
         conn.close(0u32.into(), b"done");
         Ok(())
+    }
+}
+
+/// PEOPLE_ALPN: one request, one answer, then the connection closes. A key costs nothing. So one that is not on the trust
+/// file has a place among the strangers only until its request is here, and a newer one may push it out, as with a join.
+/// Then its pass is checked. Those with one share the long places, and those without have a few of their own, so
+/// that neither keeps the others waiting: a first look at a list, an answer or an end comes without a pass.
+#[derive(Debug, Clone)]
+struct PeopleProto {
+    node: Arc<Node>,
+    strangers: Arc<std::sync::Mutex<Vec<Stranger>>>,
+    /// Keys on the trust file.
+    known: Arc<tokio::sync::Semaphore>,
+    vouched: Arc<tokio::sync::Semaphore>,
+    others: Arc<tokio::sync::Semaphore>,
+    /// Passes looked at at a time.
+    looks: Arc<tokio::sync::Semaphore>,
+    /// The keys that have a place among the vouched.
+    long: Arc<std::sync::Mutex<Vec<[u8; 32]>>>,
+}
+
+const MAX_LONG_PER_NODE: usize = 4;
+
+impl PeopleProto {
+    fn new(node: Arc<Node>) -> Self {
+        let slots = |n| Arc::new(tokio::sync::Semaphore::new(n));
+        PeopleProto { node, strangers: Default::default(), known: slots(32), vouched: slots(32), others: slots(8), looks: slots(4), long: Default::default() }
+    }
+
+    /// Whether `check` finds a pass in what a stranger sent.
+    async fn passes(&self, conn: &Connection, check: impl FnOnce(&Node) -> bool + Send + 'static) -> Result<bool> {
+        let (node, look) = (self.node.clone(), slot(&self.looks, conn).await?);
+        Ok(tokio::task::spawn_blocking(move || { let _look = look; check(&node) }).await?)
+    }
+
+    /// A place among those with a pass.
+    async fn long(&self, conn: &Connection) -> Result<impl Send + use<>> {
+        let peer = *conn.remote_id().as_bytes();
+        let mine = {
+            let mut list = self.long.lock().unwrap();
+            anyhow::ensure!(list.iter().filter(|k| **k == peer).count() < MAX_LONG_PER_NODE, "too many at once from this computer");
+            list.push(peer);
+            Place(self.long.clone(), move |k: &[u8; 32]| *k == peer)
+        };
+        Ok((mine, tokio::time::timeout(Duration::from_secs(5), slot(&self.vouched, conn)).await??))
+    }
+
+    async fn answer(&self, conn: &Connection) -> Result<()> {
+        let peer = *conn.remote_id().as_bytes();
+        let known = self.node.members.read().unwrap().is_node(&peer);
+        let Ok(own) = known.then(|| self.known.clone().try_acquire_owned()).transpose() else { join_busy(conn); return Ok(()) };
+        let mut stranger = (!known).then(|| among(&self.strangers, conn));
+        // Not longer: silent connections would hold the places of others.
+        let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await??;
+        let started = tokio::time::Instant::now();
+        let (mut req, mut part, mut long, mut other) = (Vec::new(), vec![0; 16 << 10], None, None);
+        let mut lines = false;
+        // A letter left here for somebody else is up to half a megabyte and may take longer than a word. Only whoever shows
+        // a pass in the first line gets that time.
+        while let Some(n) = tokio::time::timeout_at(started + Duration::from_secs(if lines { 25 } else { 4 }), recv.read(&mut part)).await?? {
+            req.extend_from_slice(&part[..n]);
+            if let Some(end) = req.iter().position(|b| *b == b'\n').filter(|_| !lines) {
+                let first = req[..end].to_vec();
+                anyhow::ensure!(self.passes(conn, move |n| crate::people::may_leave(n, &peer, &first)).await?, "nothing is kept here for a stranger");
+                lines = true;
+                if !known { long = Some(self.long(conn).await?); }
+                stranger = None;
+            }
+            anyhow::ensure!(req.len() <= if lines || known { crate::people::MAX_REQUEST } else { crate::people::MAX_CALL }, "too long a request");
+        }
+        if !known && !lines {
+            let all = req.clone();
+            if self.passes(conn, move |n| crate::people::has_pass(n, &peer, &all)).await? { long = Some(self.long(conn).await?); }
+            else { other = Some(tokio::time::timeout(Duration::from_secs(5), slot(&self.others, conn)).await??); }
+        }
+        drop(stranger);
+        let node = self.node.clone();
+        let resp = tokio::task::spawn_blocking(move || crate::people::serve(&node, &peer, &req)).await?;
+        // Only somebody with a pass or a contact is given much. A whole list is a few hundred kilobytes, letters up to a
+        // megabyte. After it the other side closes; one that does not is not waited for.
+        let much = resp.len() > 16 << 10;
+        tokio::time::timeout(Duration::from_secs(if much { 40 } else { 5 }), async {
+            send.write_all(&resp).await?;
+            send.finish()?;
+            let _ = tokio::time::timeout(Duration::from_secs(if much { 30 } else { 2 }), conn.closed()).await;
+            anyhow::Ok(())
+        }).await??;
+        drop((own, long, other));
+        Ok(())
+    }
+}
+
+impl ProtocolHandler for PeopleProto {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        if let Err(e) = self.answer(&conn).await { tracing::debug!("people: request from {}: {e:#}", conn.remote_id().fmt_short()); }
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+}
+
+/// Why a node gave no answer on PEOPLE_ALPN.
+#[derive(Debug)]
+pub enum Unreached {
+    /// It is there, but its version does not know the protocol.
+    Older,
+    Failed(String),
+}
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreached::Older => write!(f, "its Currents is older than 0.5.4"),
+            Unreached::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// One request on PEOPLE_ALPN to node `to`, which need not be on the trust file, and its answer.
+pub async fn dial_people(node: &Node, to: &currents_core::NodeEntry, call: &[u8], wait: Duration) -> Result<Vec<u8>, Unreached> {
+    let Some(d) = node.dialer.lock().unwrap().clone() else { return Err(Unreached::Failed("the network is not up".into())) };
+    let attempt = async {
+        let conn = d.connect(to, PEOPLE_ALPN, ConnectOptions::new()).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(call).await?;
+        send.finish()?;
+        let resp = recv.read_to_end(crate::people::MAX_ANSWER).await?;
+        conn.close(0u32.into(), b"done");
+        anyhow::Ok(resp)
+    };
+    match tokio::time::timeout(wait, attempt).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => {
+            let e = format!("{e:#}");
+            // TLS alert 120, no_application_protocol.
+            let older = ["application protocol", "known protocol", "error 120", "code 120"].iter().any(|s| e.contains(s));
+            // Not E itself: the other side can put words of its own into why it closed the connection.
+            tracing::debug!("people: {}: {}", to.key, crate::node::one_line(&e));
+            Err(if older { Unreached::Older } else { Unreached::Failed("it can't be reached, or closed the connection".into()) })
+        }
+        Err(_) => Err(Unreached::Failed(format!("no answer within {} s", wait.as_secs()))),
     }
 }
 
@@ -659,6 +804,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             r.encryption_key = node.encryption_key_in_use();
             r.hybrid_key = node.hybrid_key_in_use();
             let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
+            r.people = crate::people::versions_for(node, peer)?;
             let mut at = Default::default();
             if let Some(scope) = &scope {
                 // Of the public keys, those it has use for.
@@ -1223,9 +1369,19 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             failed = true;
         }
     }
-    // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
+    let kems = take_kems(node, &trust.kems, &peer.fmt_short().to_string());
+    (failed, unknown) = (failed || kems.0, unknown || kems.1);
+    let mark = mark.filter(|_| !failed)?;
+    Some(Had { mark, unknown: before.or_else(|| unknown.then(|| key_records::known(&whom(node.known_identities(), &member_nodes)))) })
+}
+
+/// Only records of identities this node may wrap to: a member node minting identities cannot fill the table. Whether one
+/// failed its check, and whether one is of nobody known here.
+pub(crate) fn take_kems(node: &Node, kems: &[currents_core::kem::IdentityKem], from: &str) -> (bool, bool) {
+    let (mut failed, mut unknown) = (false, false);
+    let members = node.members.read().unwrap().clone();
     let known = node.known_identities();
-    for record in trust.kems.iter().take(MAX_KEMS) {
+    for record in kems.iter().take(MAX_KEMS) {
         let key = parse_key(&record.key).ok();
         if key.is_some_and(|k| !known.contains(&k)) {
             unknown = true;
@@ -1237,12 +1393,11 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             node.store.put_identity_kem(record, bound)
         });
         if let Err(e) = checked {
-            tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
+            tracing::debug!("refused an ML-KEM key record from {from}: {e:#}");
             failed = true;
         }
     }
-    let mark = mark.filter(|_| !failed)?;
-    Some(Had { mark, unknown: before.or_else(|| unknown.then(|| key_records::known(&whom(known, &member_nodes)))) })
+    (failed, unknown)
 }
 
 /// Whose key records this node takes.
@@ -1484,6 +1639,7 @@ impl Ctx {
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
+        block_in_place(|| crate::people::heard(node, peer.as_bytes(), &trust.people));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
         block_in_place(|| {
             kept.keys = take_keys(node, peer, &network, &trust, now, had);
@@ -1973,6 +2129,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     let router = Router::builder(endpoint.clone()).accept(GOSSIP_ALPN, gossip.clone())
         .accept(SYNC_ALPN, SyncProto::new(node.clone()))
         .accept(JOIN_ALPN, JoinProto::new(node.clone()))
+        .accept(PEOPLE_ALPN, PeopleProto::new(node.clone()))
         .accept(crate::live::LIVE_ALPN, crate::live::LiveProto::new(node.clone()));
     #[cfg(test)]
     let router = router.accept(tests::PANICS_ALPN, tests::Panics);
@@ -1987,6 +2144,8 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
 
     // Background tasks (`chores` has those that go on without a network); Net::shutdown stops them so none keeps the node (and its open store) alive.
     let mut tasks = Vec::new();
+
+    tasks.push(tokio::spawn(crate::people::run(node.clone(), Duration::from_secs(cfg.sync_secs.max(1)))));
 
     // Gossip delivers envelopes between periodic syncs.
     let c = ctx.clone();
@@ -2346,11 +2505,11 @@ mod tests {
         Ok(match key { Some(k) => b.secret_key(SecretKey::from_bytes(k.bytes())), None => b }.bind().await?)
     }
 
-    /// Join connections that send one byte of a request and then nothing.
-    async fn silent(from: &Endpoint, to: &EndpointAddr, n: usize) -> Result<Vec<(Connection, impl Send)>> {
+    /// Connections that send one byte of a request and then nothing.
+    async fn silent(from: &Endpoint, to: &EndpointAddr, alpn: &[u8], n: usize) -> Result<Vec<(Connection, impl Send)>> {
         let mut held = Vec::new();
         for _ in 0..n {
-            let conn = from.connect(to.clone(), JOIN_ALPN).await?;
+            let conn = from.connect(to.clone(), alpn).await?;
             // A connection the node already closed fails here; it still counts.
             let stream = match conn.open_bi().await {
                 Ok((mut send, recv)) => send.write_all(b"i").await.ok().map(|_| (send, recv)),
@@ -2398,7 +2557,7 @@ mod tests {
         let addr = EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]);
         let outsider = local_endpoint(None).await?;
         let extra = 8;
-        let one = silent(&outsider, &addr, MAX_STRANGERS_PER_NODE + extra).await?;
+        let one = silent(&outsider, &addr, JOIN_ALPN, MAX_STRANGERS_PER_NODE + extra).await?;
         let closed = tokio::time::timeout(Duration::from_secs(3), async {
             while one.iter().filter(|(c, _)| c.close_reason().is_some()).count() < extra { tokio::time::sleep(Duration::from_millis(50)).await; }
         }).await;
@@ -2406,7 +2565,7 @@ mod tests {
         let (mut others, mut held) = (Vec::new(), Vec::new());
         for _ in 0..MAX_STRANGERS_PER_ADDRESS / MAX_STRANGERS_PER_NODE + 2 {
             let o = local_endpoint(None).await?;
-            held.extend(silent(&o, &addr, MAX_STRANGERS_PER_NODE).await?);
+            held.extend(silent(&o, &addr, JOIN_ALPN, MAX_STRANGERS_PER_NODE).await?);
             others.push(o);
         }
         assert!(proto.strangers.lock().unwrap().len() <= MAX_STRANGERS_PER_ADDRESS);
@@ -2443,6 +2602,31 @@ mod tests {
         for (key, reply) in &more { crate::invite::handshake(&a, key, reply.as_bytes()); }
         println!("{} joins one after another at the inviting node: {:?}", more.len(), began.elapsed());
         assert_eq!(a.members.read().unwrap().nodes.len(), N + 1 + more.len());
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// Strangers with new keys hold every place they can get and say nothing. Somebody who asks something still gets an answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn silent_strangers_keep_nobody_from_the_people_protocol() -> Result<()> {
+        let a = Arc::new(invites::node_on(currents_core::random_bytes(), &["alice"]));
+        let ep = local_endpoint(Some(&a.seed)).await?;
+        let proto = PeopleProto::new(a.clone());
+        let router = Router::builder(ep.clone()).accept(PEOPLE_ALPN, proto.clone()).spawn();
+        let (to, addr) = (entry(&a.seed, &ep), EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]));
+        let (new, _) = newcomer(&a, "pickle").await?;
+        let hello = serde_json::to_vec(&serde_json::json!({ "network": a.members.read().unwrap().network, "what": "hello" }))?;
+        let (mut others, mut held) = (Vec::new(), Vec::new());
+        for i in 0..MAX_STRANGERS_PER_ADDRESS / MAX_STRANGERS_PER_NODE + 2 {
+            let o = local_endpoint(None).await?;
+            held.extend(silent(&o, &addr, PEOPLE_ALPN, MAX_STRANGERS_PER_NODE).await?);
+            others.push(o);
+            if i % 8 != 7 { continue; }
+            let r = dial_people(&new, &to, &hello, Duration::from_secs(10)).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&r)?["state"], "ok");
+        }
+        assert!(proto.strangers.lock().unwrap().len() <= MAX_STRANGERS_PER_ADDRESS);
+        assert_eq!((proto.vouched.available_permits(), proto.others.available_permits() > 0), (32, true), "they take none of the long places");
         router.shutdown().await?;
         Ok(())
     }

@@ -947,6 +947,7 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
+        crate::people::init(&db)?;
         crate::wake::init(&db)?;
         crate::guard::init(&db)?;
         let mut free = (0..=READERS).map(|_| {

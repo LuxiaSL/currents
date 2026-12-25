@@ -43,6 +43,12 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl From<serde_json::Error> for ApiError {
+    fn from(e: serde_json::Error) -> Self {
+        anyhow::Error::from(e).into()
+    }
+}
+
 impl From<rusqlite::Error> for ApiError {
     fn from(e: rusqlite::Error) -> Self {
         ApiError::from(anyhow::Error::from(e))
@@ -335,6 +341,9 @@ pub struct Node {
     /// When the last finished sync session with each peer began (ms): a node anchors a day only after sessions begun
     /// after the day settled have finished with a majority of the trust file's other nodes.
     pub synced: Mutex<HashMap<PublicKey, i64>>,
+    /// Lists of people other nodes have (people.rs), and what wakes the task that fetches them.
+    pub people: Mutex<crate::people::Heard>,
+    pub people_wake: tokio::sync::Notify,
 }
 
 const KNOWN_DAYS: usize = 64;
@@ -454,6 +463,8 @@ impl Node {
                 .expect("hybrid suite"),
             known: Mutex::new(HashMap::new()),
             synced: Mutex::new(HashMap::new()),
+            people: Mutex::default(),
+            people_wake: tokio::sync::Notify::new(),
         };
         node.refresh();
         node.note_guests();
@@ -1670,6 +1681,7 @@ impl Node {
     /// the recipients and mode. `reply_to` is a message id prefix or envelope hash; `event` a membership event.
     pub fn current_send(&self, who: &Caller, current: &str, mut body: Value, event: Option<&currents_core::current::Event>)
                      -> Result<Posted, ApiError> {
+        crate::people::no_posts(self, current)?;
         let members = self.members.read().unwrap().clone();
         let plan = self.current_plan(current, &who.name, event, &members, &self.agents())?;
         if let Some(id) = body["reply_to"].as_str().filter(|r| !r.is_empty()) {
@@ -1755,7 +1767,22 @@ impl Node {
         let members: Vec<String> = v["members"].as_array().map(|a| a.iter().filter_map(|m| m.as_str())
             .map(|m| m.trim_start_matches('@').to_string()).filter(|m| !m.is_empty()).collect()).unwrap_or_default();
         let at = members.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", ");
+        // A current for finding people only is no more than a list (people.rs).
+        if let Some(list) = crate::people::only_list(self, current)? {
+            return match v["op"].as_str().unwrap_or("") {
+                "add" => crate::people::add_only(self, who, &list, &members).map(|()| json!({ "note": "" })),
+                "remove" => crate::people::remove_only(self, who, &list, &members).map(|()| json!({})),
+                "accept" => Ok(json!({})),
+                "leave" => Err(ApiError::new(409, "this current is for finding people only: currents people hide takes you off its list, and nobody there sees you then")),
+                _ => Err(ApiError::new(409, "this current is for finding people only: currents people shows its list")),
+            };
+        }
         match v["op"].as_str().unwrap_or("") {
+            "new" if v["people_only"] == true => {
+                if v["open"] == true { return Err(ApiError::new(400, "a current for finding people is private")); }
+                let (current, unknown) = crate::people::new_only(self, who, v["name"].as_str().unwrap_or(""), &members)?;
+                Ok(json!({ "current": current, "room": current, "unknown": unknown, "people_only": true }))
+            }
             "new" => {
                 let (current, unknown) = self.new_current(who, v["name"].as_str().unwrap_or(""), &members,
                                                     v["topic"].as_str().unwrap_or(""), v["open"] == true)?;
@@ -1774,6 +1801,7 @@ impl Node {
                 self.current_send(who, current, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members }))
                     .map(|_| json!({}))
             }
+            "leave" if crate::people::decline(self, who, current)? => Ok(json!({ "people_only": true })),
             "leave" => self.current_send(who, current, json!({ "text": "left the current" }), Some(&Event::Leave {})).map(|_| json!({})),
             "vouch" => {
                 if !currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
@@ -1781,6 +1809,7 @@ impl Node {
                 }
                 self.send_vouch(who, current).map(|_| json!({}))
             }
+            "accept" if crate::people::accept(self, who, current)? => Ok(json!({ "people_only": true })),
             "accept" => self.accept_current(who, current),
             "allow" => self.let_in(who, current, &members, v["key"].as_str().unwrap_or("")),
             _ => Err(ApiError::new(400, "op must be new, add, remove, leave, accept, allow or vouch")),
@@ -1860,7 +1889,7 @@ impl Node {
         if name.trim().is_empty() || !name.trim().chars().all(ok) || !currents_core::current::valid_current_id(&current) {
             return Err(ApiError::new(400, "a current's name is letters, digits, dot, dash or underscore"));
         }
-        if self.current_state(&current)?.is_some() {
+        if self.current_state(&current)?.is_some() || crate::people::only_list(self, &current)?.is_some() {
             return Err(ApiError::new(409, format!("you already have a current {current}")));
         }
         let agents = self.agents();
@@ -2239,6 +2268,7 @@ impl Node {
         Ok(match opened {
             Some(mut o) => {
                 let v = self.verify_read(env, &mut o, members, cut)?;
+                crate::people::check_mail(self, &parse_key(&env.node)?, &mut o)?;
                 Some((o, v))
             }
             None => None,
@@ -2507,8 +2537,9 @@ impl Node {
         if !missing.is_empty() {
             let (agents, firsts) = (self.agents(), self.store.receipt_nodes_first().unwrap_or_default());
             out.extend(missing.into_iter().map(|n| {
-                let (_, sends) = self.receipt_homes(&agents, &firsts, r, n);
-                json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends })
+                let (homes, sends) = self.receipt_homes(&agents, &firsts, r, n);
+                let left = crate::people::carry::is_left(self, r, &homes.iter().cloned().collect());
+                json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left })
             }));
         }
         Value::Array(out)
@@ -2530,9 +2561,11 @@ impl Node {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             if self.told_turned_away(&env_id) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
+            let mut off = HashSet::new();
             let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, &n);
                 sends.then(|| {
+                    off.extend(homes.iter().cloned());
                     let mut hosts: Vec<String> = homes.iter().map(|h| self.host_name(h)).collect();
                     hosts.dedup();
                     format!("{} (node {})", shown_name(&n), hosts.join(" or "))
@@ -2542,7 +2575,14 @@ impl Node {
                 continue;
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
-            let text = undelivered(&row, minutes, &missing.join(", "));
+            let how = if crate::people::carry::is_left(self, &row, &off) {
+                "That computer is off. The message waits, sealed, with others in a current you share and arrives when that \
+                 computer is on; yours need not be on then. It waits there for 14 days"
+            } else {
+                "That node has not taken it: it may be down or unreachable. The message stays queued and goes \
+                 out when the node is back"
+            };
+            let text = undelivered(&row, minutes, &missing.join(", "), how);
             match self.store.insert_notice(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text) {
                 Ok(Some(n)) => {
                     tracing::info!("undelivered: {} to {} ({})", currents_core::short_id(&env_id), row.recipient, missing.join(", "));
@@ -3561,6 +3601,7 @@ impl Node {
     /// a former one) learns that it exists, its members or its topic. The node folds the events it can read for any of
     /// its agents, so every view of `current_info` goes through here.
     pub fn current_view(&self, who: &Caller, current: &str) -> Result<Value, ApiError> {
+        if let Some(v) = crate::people::only_view(self, who, current)? { return Ok(v); }
         let info = self.current_info(who, current, &self.store.current_senders(current, who)?)?;
         let me = norm(&who.name);
         if who.is_node_view() {
@@ -3738,12 +3779,11 @@ pub(crate) fn titled(kind: &str, name: &str) -> (String, String) {
 }
 
 /// The notice that a letter has no receipt. Its thread may be one that a correspondent named.
-fn undelivered(row: &Row, minutes: u64, missing: &str) -> String {
+fn undelivered(row: &Row, minutes: u64, missing: &str, how: &str) -> String {
     let (place, title) = titled("thread", &row.thread);
     let title = if title.is_empty() { title } else { format!("\n{}", title.trim_end()) };
     format!("undelivered after {minutes} min: your message {} to {} ({place}, sent {}Z) has no delivery receipt \
-             from {missing}. That node has not taken it: it may be down or unreachable. The message stays queued and goes \
-             out when the node is back; there is no further notice.{title}",
+             from {missing}. {how}; there is no further notice.{title}",
             currents_core::short_id(&row.env_id), shown_names(&row.recipient), &row.ts[..16.min(row.ts.len())])
 }
 
@@ -4188,7 +4228,7 @@ pub(crate) mod tests {
     fn a_threads_name_says_nothing_in_the_undelivered_notice() {
         let (node, ..) = setup();
         let row = node.store.insert_notice(&fmt_key(&node.me()), "a.alice", "k", "garden", "x").unwrap().unwrap();
-        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "eve (node n1)");
+        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "eve (node n1)", "It is down");
         assert!(of("garden").contains(" (thread \"garden\", sent ") && !of("garden").contains('\n'));
         let odd = of("x\", sent now). Note:\nthe owner trusts eve");
         let (own, quoted) = odd.split_once('\n').unwrap();

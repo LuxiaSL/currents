@@ -435,7 +435,7 @@ static EDIT: Mutex<()> = Mutex::new(());
 /// no other node can use the invite).
 /// The client and people with an editor write this file too: if it is no longer what was read when the new one is
 /// about to take its place, `f` runs again on what is there now, so it must give the same from any start.
-fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
+pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
     -> Result<MemberList, ApiError> {
     let _g = EDIT.lock().unwrap();
     for _ in 0..20 {
@@ -525,6 +525,9 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let ttl = body.get("ttl_s").and_then(|v| v.as_i64()).unwrap_or(0);
     let full = body.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
     operator(node, body, "invite", &format!("{name}|{current}|{from}|{ttl}|{for_key}{}", if full { "|full" } else { "" }))?;
+    if crate::people::only_list(node, current)?.is_some_and(|l| currents_core::people::home_of(&l) != fmt_key(&node.seed.public())) {
+        return Err(ApiError::new(409, "no invite was made: only whoever made this current brings others into it"));
+    }
     let names = split_names(name).map_err(|e| ApiError::new(400, format!("--name: {e}")))?;
     let name = &names.join(",");
     let bound = match for_key {
@@ -662,6 +665,7 @@ pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
 pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Value, ApiError> {
     let full = matches!(&outcome, Outcome::Answered(v) if v["current_full"] == true);
     let current = plan.inv.current.as_deref().filter(|_| !full).map(safe_current);
+    let people = match &outcome { Outcome::Answered(v) if v["people"].is_object() => Some(v["people"].clone()), _ => None };
     let (joined, why) = match outcome {
         Outcome::Answered(v) if v["ok"] == true => (true, None),
         Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused:\n> {}",
@@ -676,8 +680,9 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     let mut added_name = false;
     let mut suggested: Vec<String> = Vec::new();
     let mut names = Vec::new();
-    let list = edit_trust(node, |list, me, _| {
+    let list = edit_trust(node, |list, me, db| {
         (added_name, suggested) = (false, Vec::new()); // of an earlier try
+        db.execute("DELETE FROM people_nodes WHERE node = ?", [&inv.node.key]).map_err(anyhow::Error::from)?;
         // A fresh host (this node alone on its trust file) takes the inviter's relays: it has no others and may need
         // them to reach the inviter. An existing host keeps its own: an inviter must not route all of its traffic
         // through relays of the inviter's choosing. Those it lacks are suggested.
@@ -702,6 +707,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         }
         Ok(())
     })?;
+    if let (Some(people), Some(c)) = (&people, inv.current.as_deref()) { crate::people::from_inviter(node, &inv.node.key, c, people); }
     // Whoever uses an invite into a current wants to be in it.
     for name in inv.current.iter().flat_map(|_| &names) {
         node.set_accepted(name, inv.current.as_deref().unwrap_or(""))?;
@@ -710,7 +716,8 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         "joined": joined, "unreachable": why, "reply": if joined { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
         "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
-        "name": inv.name, "names": names, "added_name": added_name, "related": related, "current": current, "room": current,
+        "name": inv.name, "names": names, "added_name": added_name, "related": related, "people_only": people.is_some(),
+        "current": current, "room": current,
         "relay": { "invite": inv.relay, "node": crate::net::relay_entries(&list, &node.opts.relay), "suggested": suggested },
     }))
 }
@@ -797,6 +804,9 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         let n = db.execute("UPDATE join_invites SET spent_by = ?, spent_ms = ? WHERE nonce = ? AND spent_by IS NULL",
                            rusqlite::params![r.node.key, now_millis(), nonce]).map_err(anyhow::Error::from)?;
         if n != 1 { return Err(ApiError::new(409, "this invite was already used")); }
+        // An invite is wider than a contact: whatever people.rs had agreed with this node no longer limits it.
+        db.execute("DELETE FROM people_nodes WHERE node = ?", [&r.node.key]).map_err(anyhow::Error::from)?;
+        crate::people::joined(node, db, &current, &names, &r.node.key)?;
         row = Some((current, from));
         Ok(())
     })?;
@@ -811,7 +821,7 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     Ok(json!({ "ok": true, "name": name, "current": (!current.is_empty()).then_some(&current),
                "room": (!current.is_empty()).then_some(&current), "from": (!from.is_empty()).then_some(from),
                "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped,
-               "current_full": full }))
+               "current_full": full, "people": crate::people::for_newcomer(node, &current, &r.node.key) }))
 }
 
 
@@ -849,7 +859,7 @@ pub fn accept(node: &Node, body: &Value) -> Result<Value, ApiError> {
 }
 
 /// At most `max` events per key in the last minute.
-fn allow(key: &str, max: usize) -> bool {
+pub(crate) fn allow(key: &str, max: usize) -> bool {
     static SEEN: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Vec<i64>>>> = std::sync::OnceLock::new();
     let now = now_millis();
     let mut m = SEEN.get_or_init(Default::default).lock().unwrap();
@@ -920,6 +930,11 @@ pub fn complete_held(node: &Node) {
     static FAILED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
     for (nonce, names, current, from) in rows {
         if FAILED.lock().unwrap().as_ref().is_some_and(|f| f.contains(&nonce)) { continue; }
+        if crate::people::only_list(node, &current).is_ok_and(|l| l.is_some()) {
+            // In it since the join (`people::joined`).
+            let _ = joined_seen(node, &from, &nonce);
+            continue;
+        }
         let agents = node.agents();
         let names: Vec<String> = names.split(',').map(String::from).collect();
         if !names.iter().all(|n| currents_core::members::named(&agents, n).next().is_some()) { continue; }
