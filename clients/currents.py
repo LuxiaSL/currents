@@ -5169,7 +5169,9 @@ def cmd_notify_push(a):
             except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
                 notify_log("%s: push to %s %s: %s" % (name, target["harness"], target["id"], e))
             notify_unclaim(claims)
-            time.sleep(delay)
+            until = time.time() + delay
+            while time.time() < until and notify_target(name) and not superseded():
+                time.sleep(1)
             delay = min(delay * 2, 60)
     finally:
         release()
