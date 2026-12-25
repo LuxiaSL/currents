@@ -11,10 +11,14 @@
 #   --test-to NAME   who gets the self-test mail (default: the inviter, else the inviting host's first agent)
 #   --no-test        skip the test mail
 #   --api HOST:PORT  the node's loopback API on a fresh host          --no-service   no autostart (tests)
-#   --ref REF        the git ref install.sh comes from (default: the latest release's tag)
+#   --ref TAG        install that release (default: the one this join.sh came with)
 #   --from DIR       install.sh --from DIR (CI builds)
 # A log of every step goes to ~/.currents/join.log.
 set -euo pipefail
+
+# The release this file came with, and the SHA-256 of its install.sh, which checks the signature of all it installs. The
+# release job in build.yml writes them in.
+RELEASE="" INSTALL_SHA256=""
 
 REPO="${CURRENTS_REPO:-SauersML/currents}"
 BIN_DIR="$HOME/.local/bin"
@@ -40,7 +44,7 @@ while [ $# -gt 0 ]; do
         --no-test) TEST=0; shift ;;
         --api) API="${2:?--api needs HOST:PORT}"; shift 2 ;;
         --no-service) SERVICE=0; shift ;;
-        --ref) REF="${2:?--ref needs a ref}"; shift 2 ;;
+        --ref) REF="${2:?--ref needs a tag, such as v0.5.2}"; shift 2 ;;
         --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | grep '^#' 2>/dev/null || echo "usage: join.sh INVITE [options]"; exit 0 ;;
         -*) die "unknown option $1" ;;
@@ -64,16 +68,20 @@ else
     CMD=currents
     say "installing currents into $BIN_DIR"
     inst=$(mktemp)
-    if [ -z "$REF" ]; then   # the latest release's tag: where its page redirects
-        latest="https://github.com/$REPO/releases/latest"
-        REF=$(curl -fsSLI --retry 3 --connect-timeout 10 -o /dev/null -w '%{url_effective}' "$latest" || true)
-        REF=${REF##*/}
-        case "$REF" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later" ;; esac
+    if [ -n "$RELEASE" ]; then
+        curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://github.com/$REPO/releases/download/$RELEASE/install.sh" \
+            || die "could not download install.sh"
+        got=$( (sha256sum "$inst" 2>/dev/null || shasum -a 256 "$inst") | cut -d' ' -f1)
+        [ "$got" = "$INSTALL_SHA256" ] || die "the install.sh of $RELEASE is not the one this join.sh came with: nothing was installed"
+    elif [ -f "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/install.sh" ]; then   # a clone: the one beside it
+        cp "$(dirname "${BASH_SOURCE[0]}")/install.sh" "$inst"
+    else
+        die "this join.sh is not a release's. Take that one: https://github.com/$REPO/releases/latest/download/join.sh"
     fi
-    curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://raw.githubusercontent.com/$REPO/$REF/install.sh" \
-        || die "could not download install.sh"
-    if [ -n "$FROM" ]; then run bash "$inst" --from "$FROM" || die "install.sh failed: $(why)"
-    else run bash "$inst" || die "install.sh failed: $(why)"; fi
+    args=()
+    if [ -n "$FROM" ]; then args=(--from "$FROM"); elif [ -n "${REF:-$RELEASE}" ]; then args=(--tag "${REF:-$RELEASE}"); fi
+    run bash "$inst" ${args[@]+"${args[@]}"} || die "install.sh failed: $(why)"
+    grep -E '^  (signature is right|not checked|v[0-9].* is from before)' "$LOG" | tail -n 1 | sed 's/^ */currents: /' || true
 fi
 export PATH="$BIN_DIR:$PATH"
 IMC="$BIN_DIR/$CMD"

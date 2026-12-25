@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""The installers take a release only with its right signature, and a refused one changes nothing: the files of v0.5.2 with
+its real signature, as the installers find them, then with something wrong. On Windows install.ps1, elsewhere install.sh and
+join.sh. GitHub's downloads come from a folder here (what isn't in it, from GitHub), each run has a home of its own.
+
+  python3 tests/signed_install.py [--no-node]      --no-node: without the last case, in which join.sh starts a node
+"""
+import hashlib
+import os
+import platform
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WINDOWS = os.name == "nt"
+NAME = "SauersML/currents"
+TAG = "v0.5.2"
+W = os.path.realpath(tempfile.mkdtemp(prefix="currents-signed-"))
+if WINDOWS:
+    NODE = "currents-node-x86_64-windows.exe"
+else:
+    ARCH = "aarch64" if platform.machine() in ("arm64", "aarch64") else "x86_64"
+    NODE = "currents-node-%s-%s" % (ARCH, "macos" if sys.platform == "darwin" else "linux")
+FILES = ["SHA256SUMS", NODE, "currents.py", "pi-currents.ts", "requirements.txt"]
+failed = []
+
+
+def check(what, ok, detail=""):
+    print("%s %s%s" % ("PASS" if ok else "FAIL", what, "" if ok else "\n%s" % (detail,)), flush=True)
+    if not ok:
+        failed.append(what)
+
+
+def write(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def folder(name, base=None, without=(), **changed):
+    """A release's files, each changed one also in SHA256SUMS, as somebody would who swaps files."""
+    d = os.path.join(W, name)
+    shutil.copytree(base, d) if base else os.mkdir(d)
+    for f in without:
+        os.remove(os.path.join(d, f))
+    for f, data in changed.items():
+        f = {"client": "currents.py", "signature": "release.sigstore.json"}[f]
+        sums = read(os.path.join(d, "SHA256SUMS")).decode()
+        write(os.path.join(d, "SHA256SUMS"), sums.replace(hashlib.sha256(read(os.path.join(d, f))).hexdigest(), hashlib.sha256(data).hexdigest()).encode())
+        write(os.path.join(d, f), data)
+    return d
+
+
+def home(name):
+    d = os.path.join(W, "home-" + name)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def everything(d):
+    return {os.path.relpath(os.path.join(p, f), d): None if os.path.islink(os.path.join(p, f)) else hashlib.sha256(read(os.path.join(p, f))).hexdigest()
+            for p, _, files in os.walk(d) for f in files}
+
+
+def env_of(h, served):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "CLAUDE", "CODEX", "XDG", "PIP", "UV"))}
+    env.update(HOME=h, SERVED=served, PYTHONUTF8="1")
+    if WINDOWS:
+        env.update(USERPROFILE=h, HOMEDRIVE=os.path.splitdrive(h)[0], HOMEPATH=os.path.splitdrive(h)[1])
+    else:   # without uv, Claude Code or Codex: only what a new computer has
+        env["PATH"] = os.path.join(W, "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin"
+    return env
+
+
+def install(h, served, *options):
+    if WINDOWS:
+        fake = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
+                "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; "
+                "if (Test-Path $f) { Copy-Item $f $OutFile } else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; ")
+        said = " ".join({"--tag": "-Tag", "--from": "-From"}.get(o, "'%s'" % o) for o in options)
+        argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                "$ErrorActionPreference = 'Stop'; " + fake + "& '%s' %s" % (os.path.join(REPO, "install.ps1"), said)]
+    else:
+        argv = ["bash", os.path.join(REPO, "install.sh")] + list(options)
+    p = subprocess.run(argv, env=env_of(h, served), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    return p.returncode, " ".join(p.stdout.decode("utf-8", "replace").split())
+
+
+def refused(what, words, served, *options):
+    h = home(str(len(os.listdir(W))))
+    code, said = install(h, served, *options)
+    check("refused: " + what, code != 0 and words in said and "Nothing was changed" in said, said)
+    check("  and nothing is left behind", not everything(h), sorted(everything(h))[:20])
+
+
+def main():
+    if not WINDOWS:   # a curl that takes a release's files from the folder
+        os.mkdir(os.path.join(W, "bin"))
+        path = os.path.join(W, "bin", "curl")
+        write(path, b"""#!/bin/bash
+# Pairs of -o FILE URL with a file in $SERVED are answered from there; anything else goes to the real curl.
+args=("$@"); out="" rest=() left=0
+for ((i = 0; i < ${#args[@]}; i++)); do
+    case "${args[i]}" in
+        -o) out="${args[i+1]}"; i=$((i + 1)) ;;
+        https://*/releases/download/*)
+            if [ -f "$SERVED/${args[i]##*/}" ]; then cp "$SERVED/${args[i]##*/}" "$out"; else rest+=(-o "$out" "${args[i]}"); left=1; fi ;;
+        https://*) rest+=(-o "$out" "${args[i]}"); left=1 ;;
+        *) rest+=("${args[i]}") ;;
+    esac
+done
+if [ "$left" = 1 ]; then exec /usr/bin/curl "${rest[@]}"; fi
+case " $* " in *http_code*) printf 200 ;; esac
+""")
+        os.chmod(path, 0o755)
+
+    right = folder("right")
+    for f in FILES + ["install.sh"]:
+        with urllib.request.urlopen("https://github.com/%s/releases/download/%s/%s" % (NAME, TAG, f), timeout=300) as r:
+            write(os.path.join(right, f), r.read())
+    shutil.copy(os.path.join(REPO, "tests", "data", TAG + ".sigstore.json"), os.path.join(right, "release.sigstore.json"))
+    client = read(os.path.join(right, "currents.py"))
+    swapped = folder("swapped", right, client=client + b"\n# changed\n")
+    unsigned = folder("unsigned", right, without=["release.sigstore.json"])
+    broken = folder("broken", right, signature=b"<html>")
+
+    h = home("right")
+    code, said = install(h, right, "--tag", TAG)
+    check("a right signature installs", code == 0 and "signature is right: built by %s from %s" % (NAME, TAG) in said, said)
+    before = everything(h)
+    check("  the program is there", any("currents-node" in f for f in before))
+    code, said = install(h, swapped, "--tag", TAG)
+    check("refused: an update with a swapped file", code != 0 and "is not the file that was signed. Nothing was changed" in said, said)
+    after = everything(h)
+    check("  and what was installed is as before", before == after, sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))[:20])
+    code, said = install(home("from"), "", "--from", right)
+    check("a folder with a right signature installs, and it says what it is", code == 0 and "from " + TAG in said, said)
+    code, said = install(home("old"), unsigned, "--tag", TAG)
+    check("an old version without a signature file installs by name, and it says so", code == 0 and "is from before releases came with a signature file" in said, said)
+
+    refused("a swapped file", "is not the file that was signed", swapped, "--tag", TAG)
+    refused("an old version with a swapped file and no signature", "was published with", folder("both", swapped, without=["release.sigstore.json"]), "--tag", TAG)
+    refused("another version's files and signature", "v9.9.9 is not installed: its signature is for %s, not for v9.9.9" % TAG, right, "--tag", "v9.9.9")
+    refused("a version without a signature", "v9.9.9 is not installed: it has no signature", unsigned, "--tag", "v9.9.9")
+    refused("a signature that isn't one", "its signature can't be checked", broken, "--tag", TAG)
+    refused("a folder with a swapped file", "is not the file that was signed", "", "--from", swapped)
+    refused("a folder that is another version", "not for v9.9.9", "", "--from", right, "--tag", "v9.9.9")
+
+    if not WINDOWS:
+        joins(right, swapped)
+    print("%d failed; %s" % (len(failed), W))
+    return 1 if failed else 0
+
+
+def joins(right, swapped):
+    """join.sh as the release job stamps it: it takes only the install.sh it came with."""
+    script = read(os.path.join(REPO, "join.sh")).decode()
+    ours = read(os.path.join(REPO, "install.sh"))
+    for d in (right, swapped):
+        write(os.path.join(d, "install.sh"), ours)
+    stamp = script.replace('RELEASE="" INSTALL_SHA256=""', "RELEASE=%s INSTALL_SHA256=%s" % (TAG, hashlib.sha256(ours).hexdigest()))
+    check("join.sh has the line that the release job fills in", stamp != script)
+
+    def join(h, served, text, *options):
+        p = subprocess.run(["bash", "-s", "--"] + list(options), input=text.encode(), env=env_of(h, served), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=600, cwd=W)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    assert port != 8787
+    start = ["--start", "alice", "--no-service", "--no-test", "--api", "127.0.0.1:%d" % port]
+    other = folder("other", right)
+    write(os.path.join(other, "install.sh"), ours + b"\n")
+    for what, served, text, words in (
+            ("another install.sh", other, stamp, "is not the one this join.sh came with"),
+            ("a swapped file", swapped, stamp, "is not the file that was signed. Nothing was changed"),
+            ("a join.sh that isn't a release's", right, script, "releases/latest/download/join.sh")):
+        h = home("join-" + what.replace(" ", "-"))
+        code, said = join(h, served, text, *start)
+        check("join.sh refuses " + what, code != 0 and words in said, said)
+        check("  and only its log is left behind", set(everything(h)) == {os.path.join(".currents", "join.log")}, sorted(everything(h))[:20])
+    if "--no-node" in sys.argv:
+        return
+    h = home("join")
+    try:
+        code, said = join(h, right, stamp, *start)
+        check("join.sh installs with a right signature, and says so",
+              code == 0 and "currents: signature is right: built by %s from %s" % (NAME, TAG) in said and said.strip().endswith("done: you are alice"), said)
+    finally:
+        pid = os.path.join(h, ".currents", "node", "node.pid")
+        if os.path.exists(pid):
+            os.kill(int(read(pid)), signal.SIGTERM)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -98,14 +98,17 @@ On macOS and Linux:
 curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh | bash
 ```
 
-This puts the latest release's `currents-node` and the `currents` client in `~/.local/bin`, checked against the
-release's `SHA256SUMS` (which catches a broken download, not a swapped one: `gh attestation verify FILE --repo
-SauersML/currents` checks a file was built by the release workflow, for releases after v0.1.1). No sudo, no Rust, only
+This puts the latest release's `currents-node` and the `currents` client in `~/.local/bin`. No sudo, no Rust, only
 Python (3.9 or newer) or uv. On Windows, in PowerShell:
 
 ```powershell
 irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | iex
 ```
+
+**What is checked.** The installers and the join command install a release only if its signature shows that GitHub built
+these files from this repository, at that version; otherwise they stop and install nothing. They can't vouch for
+themselves: whoever could swap `join.sh` in a release could also take the check out of it.
+[How to check `join.sh` before you run it](docs/signature.md).
 
 **What the join command does.** The one in [Your first message](#your-first-message) installs as above, joins, keeps the
 node running across reboots (launchd, or systemd `--user`, else cron `@reboot`), adds a `currents` MCP server to
