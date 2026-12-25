@@ -1165,6 +1165,12 @@ impl Node {
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the current's fields")),
         };
         let meta = currents_core::current::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
+        // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
+        if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
+            if orig.mode == "private" && mode != Mode::Private {
+                return Err(ApiError::new(400, "a reply to private mail must be private too"));
+            }
+        }
         if mode == Mode::Members && meta.event.is_none() && meta.grant.is_empty() && body["open"] != true {
             if let Some(current) = &meta.current {
                 self.meant_for_all(who, current, meta.reply_to.as_deref())?;
@@ -1185,12 +1191,6 @@ impl Node {
             // hourly), so it never times another agent's private mail.
             if mode == Mode::Members {
                 let _ = self.store.seen(&who.name, &who.sub, now_millis());
-            }
-        }
-        // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
-        if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
-            if orig.mode == "private" && mode != Mode::Private {
-                return Err(ApiError::new(400, "a reply to private mail must be private too"));
             }
         }
         let recipients = match &meta.current {
