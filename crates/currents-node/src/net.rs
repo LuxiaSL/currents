@@ -2311,7 +2311,12 @@ mod tests {
         let router = Router::builder(ep.clone()).accept(JOIN_ALPN, proto.clone()).spawn();
         let to = entry(&a.seed, &ep);
         let mut new = Vec::new();
-        for i in 0..N { new.push(newcomer(&a, &format!("agent{i}")).await?); }
+        for i in 0..N {
+            // Only what asks: 50 open stores would need more files than many systems let a process open.
+            let (j, reply) = newcomer(&a, &format!("agent{i}")).await?;
+            let d = j.dialer.lock().unwrap().clone().unwrap();
+            new.push((d, reply));
+        }
 
         let addr = EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]);
         let outsider = local_endpoint(None).await?;
@@ -2331,10 +2336,9 @@ mod tests {
 
         let began = std::time::Instant::now();
         let gate = Arc::new(tokio::sync::Barrier::new(N));
-        let joins: Vec<_> = new.iter().cloned().map(|(j, reply)| {
+        let joins: Vec<_> = new.iter().cloned().map(|(d, reply)| {
             let (to, gate) = (to.clone(), gate.clone());
             tokio::spawn(async move {
-                let d = j.dialer.lock().unwrap().clone().unwrap();
                 gate.wait().await;
                 match try_join(&d, &to, &reply, &Default::default()).await {
                     Try::Answered(v) if v["ok"] == true => Ok(began.elapsed()),

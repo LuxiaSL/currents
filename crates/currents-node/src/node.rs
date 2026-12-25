@@ -290,7 +290,7 @@ pub struct Node {
     pub live_news: watch::Sender<u64>,
     /// The mail an agent's host last left unanswered, by the agent's key, and how many times (`mcpl::patience`).
     pub unanswered: Mutex<HashMap<String, (i64, u32)>>,
-    rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
+    pub(crate) rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
     touched: Mutex<HashMap<String, i64>>,
     auth_seen: Mutex<HashSet<String>>,
     /// Agent keys a post-capable /ui session lent this node (in memory only, until the session expires): agent key ->
