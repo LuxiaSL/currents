@@ -1359,7 +1359,10 @@ def http_error(e):
             msg = json.loads(e.read(8192)).get("error") or e.reason
         except (ValueError, AttributeError, HTTPException):
             msg = e.reason
-    return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, msg))
+    # One line of ours; what the node puts below it (another computer's words) stays quoted.
+    first, *more = _BREAKS.split(str(msg))
+    return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, _one_line(first))
+                + "".join("\n> " + _one_line(l.removeprefix("> ")) for l in more if l.strip()))
 
 
 def http(method, url, body=None, headers=None, raw=False, timeout=60):
@@ -2225,7 +2228,17 @@ def read_invite(exe, invite):
         why = (lines or ["invite refused"])[-1].strip().removeprefix("Error: ")
         raise Fail(why + (". Ask whoever invited you for a new one" if "expired" in why else
                           ". Copy the whole invite again, from im1 to its last letter"))
-    return json.loads(p.stdout)
+    inv = json.loads(p.stdout)
+    check_invite_words(inv)
+    return inv
+
+
+def check_invite_words(inv):
+    # The inviter chose these, and join prints them in lines of its own. An older node binary doesn't check them.
+    who, current = inv.get("from"), named_current(inv)
+    if (who and not (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", who) and not who.endswith("."))) \
+            or (current and not is_plain(current)) or not all(re.fullmatch(r"[!-~]+", r) for r in inv.get("relay") or []):
+        raise Fail("this invite holds words where a name belongs, so nothing was set up. Ask whoever invited you for a new one")
 
 
 def node_up():
@@ -2757,6 +2770,12 @@ def autostart_after(a, config):
         sys.stderr.write("currents: %s\n" % set_autostart(config, a.keep_proxy_password, a.bin))
 
 
+def join_refusal(said):
+    # The inviting node's words stand on a quoted line. An older node of ours puts them in its own line.
+    ours, refused, why = said.partition("the inviting node refused: ")
+    return ours + refused.rstrip() + "\n> " + _one_line(why)[:300] if refused else said
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
     inv = read_invite(node_exe(a), a.invite)
@@ -2791,16 +2810,16 @@ def cmd_join(a):
         out = owner_step("join", config, a.invite.strip(), {"invite": a.invite.strip(), "wait_s": a.wait},
                          timeout=a.wait + 45)
     except Fail as e:
-        raise Fail(str(e).removeprefix("503 /api/joins: ")) from None
+        raise Fail(join_refusal(str(e).removeprefix("503 /api/joins: "))) from None
     finally:
         waiting.cancel()
     n = out["inviter"]
-    notes = ["this node now trusts node %r (%s, names %s); trust file seq %d"
-             % (n["name"], n["key"], ", ".join(n["names"]) or "none", out["seq"])]
+    notes = ["this node now trusts node %s (%s, names %s); trust file seq %d"
+             % (_name(n["name"]), _name(n["key"]), _names(n["names"]) or "none", out["seq"])]
     if out["added_name"]:
         notes.append("this node may now certify %s" % ", ".join(out["names"]))
     if out["relay"].get("suggested"):
-        urls = " ".join(out["relay"]["suggested"])
+        urls = " ".join(map(_one_line, out["relay"]["suggested"]))
         notes.append("relay: the inviter suggests relays %s; this host keeps its own (add them to the trust file's "
                      "\"relays\" to use them)" % urls)
     if "n0" in out["relay"]["invite"] and "n0" not in out["relay"]["node"]:
@@ -2830,7 +2849,7 @@ def cmd_join(a):
         set_main_name(ident["name"])
     names = ", ".join(out["names"])
     url = "CURRENTS_URL=%s " % MAIL if MAIL != "http://127.0.0.1:8787" else ""
-    who = out["from"] or "THEIR-AGENT"
+    who = _name(out["from"]) if out["from"] else "THEIR-AGENT"
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
     if fresh:
@@ -2842,7 +2861,7 @@ def cmd_join(a):
         print(out["reply"])
         join_notify(a, ident)
         return
-    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (named_current(out), who)
+    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (_name(named_current(out)), who)
                                        if named_current(out) else ""))
     if out["from"] and ident:
         # One line in the inviter's inbox. Their agent's key reaches this node within seconds of the join.
@@ -2868,11 +2887,11 @@ def other_network(ident, network):
 def cmd_accept(a):
     out = owner_step("accept", a.config, a.reply.strip(), {"reply": a.reply.strip()})
     name = out["name"]
-    print("this node now trusts node %r (%s) for exactly %s%s; trust file seq %d"
-          % (out["node"]["name"], out["node"]["key"], name.replace(",", ", "),
+    print("this node now trusts node %s (%s) for exactly %s%s; trust file seq %d"
+          % (_name(out["node"]["name"]), _name(out["node"]["key"]), _names(name),
              " (scoped: only mail with those names)" if out.get("scoped") else "", out["seq"]))
     if named_current(out):
-        print("this node adds them to %s once their agent's key arrives" % named_current(out))
+        print("this node adds them to %s once their agent's key arrives" % _name(named_current(out)))
 
 
 def complete_joins(ident):
