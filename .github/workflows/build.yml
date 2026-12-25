@@ -286,7 +286,7 @@ jobs:
   # by hand (pack), which the check has to refuse, because it's not built from a tag.
   pack:
     if: startsWith(github.ref, 'refs/tags/v') || inputs.pack
-    needs: [build, signature, codex-wakes]
+    needs: [build, signature]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
