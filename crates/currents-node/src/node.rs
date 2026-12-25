@@ -4437,7 +4437,7 @@ pub(crate) mod tests {
                                       rusqlite::params![format!("late {id}"), id, now_millis() + 60_000]).unwrap();
             crate::invite::complete_held(&node);
             crate::invite::complete_held(&node);
-            let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 100).unwrap().0.into_iter().map(|r| r.text.unwrap())
+            let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap())
                 .filter(|t| t.contains(id)).collect();
             assert!(told.len() == 1 && told[0].contains("h.finn joined") && told[0].contains("no room"), "{told:?}");
 
