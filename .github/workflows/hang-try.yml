@@ -1,0 +1,26 @@
+name: hang-try
+on:
+  push:
+    branches: [hang-try]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  hang:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51693319821 -R "$GITHUB_REPOSITORY" -n currents-node-x86_64-unknown-linux-gnu -D art
+          mkdir new
+          cp art/currents-node new/currents-node-x86_64-linux
+          cp install.sh install.ps1 join.sh clients/currents.py clients/pi-currents.ts clients/requirements.txt new/
+          bash .github/old-names.sh new
+          (cd new && sha256sum -- * > SHA256SUMS)
+          mkdir -p .github/try/stub
+          for c in pgrep launchctl systemctl claude; do printf '#!/bin/sh\nexit 1\n' > .github/try/stub/$c; chmod 755 .github/try/stub/$c; done
+      - run: sudo "$(command -v python3)" .github/try/hang.py "$PWD/new" /tmp/trial
