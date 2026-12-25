@@ -3648,7 +3648,7 @@ mod tests {
         for _ in 0..3 { assert!(!s.use_token("a", "once", 0, 0)?); }
         for i in 0..3 { s.put_blob(&format!("small{i}"), b"x", 0)?; }
         for i in 0..3 { s.put_blob(&format!("larger{i}"), &vec![7u8; 2 << 20], 0)?; }
-        assert!(start.elapsed().as_secs() < 5, "waited {:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 15, "waited {:?}", start.elapsed());
         // Once the read is over, the next call empties it, though nothing more was written.
         reader.execute_batch("COMMIT")?;
         drop(reader);

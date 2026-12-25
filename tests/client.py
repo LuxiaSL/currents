@@ -469,6 +469,19 @@ def quiet_commands():
     assert path == "/api/rules" and body == {"do": "mute", "name": "pickle", "computer": False, "for_s": 7200} and "until" in out, (body, out)
     assert run("block", "ops.")[1][1] == {"do": "block", "name": "ops.", "computer": False}
     assert "They are not told" in run("block", "pickle")[0]
+    assert run("mute", "pickle", "2h")[1][1]["for_s"] == 7200
+    for wrong in (("in", "2h"), ("for",), ("soon",)):
+        try:
+            run("mute", "pickle", *wrong)
+        except im.Fail as e:
+            assert "currents mute pickle for 2h" in str(e)
+        else:
+            assert False, wrong
+    for word in ("mute", "block"):  # what it says to undo it does undo it
+        for args in ((word, "pickle"), (word, "--computer", "pickle"), (word, "ops.")):
+            out, (_, body) = run(*args)
+            undo = re.search(r"Undo: currents (.*)", out)[1].split()
+            assert run(*undo)[1][1] == dict(body, do="un" + word), (out, undo)
     assert run("unblock", "--computer", "pickle")[1][1] == {"do": "unblock", "name": "pickle", "computer": True}
     assert run("notify", "from", "known,", "gloom")[1][1] == {"do": "from", "names": ["known", "gloom"]}
     assert run("notify", "limits")[1] == run("mute")[1] == ("/api/rules", None)
