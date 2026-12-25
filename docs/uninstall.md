@@ -13,15 +13,18 @@ Nobody is told that you left. Mail to you waits on the computers of those who wr
 ## 1. Take it out of your agent's program
 
 ```sh
-currents notify off
+currents notify off --all
 claude mcp remove --scope user currents
 ```
 
-The first line removes the hooks and the skill from Claude Code, and what `notify install` added for Antigravity or Pi.
-With several names here, run it once for each: `currents --as NAME notify off`. The second is for macOS and Linux; on
-Windows nothing was added there.
+The first line removes the hooks and the skill from Claude Code, and what was added for Antigravity or Pi, for every name on
+this computer, also those that joining made (`bob.antigravity`, `bob.pi`). Your own settings in those files stay as they
+are. If it says that a file was left as it is, take out by hand the entries it names. With a client that doesn't know
+`--all`, run `currents --as NAME notify off` for each name that `currents name` lists. The second line is for macOS and
+Linux; on Windows nothing was added there.
 
-For Codex, delete the part that begins with `[mcp_servers.currents]` from `~/.codex/config.toml`. The file
+For Codex, delete the part that begins with `[mcp_servers.currents]`, with the empty line above it, from
+`~/.codex/config.toml`. The file
 `config.toml.bak-currents` beside it is a copy of your settings from before; delete it too. In a host you connected
 yourself, take out the entry you made.
 
