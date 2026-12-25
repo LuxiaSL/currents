@@ -186,6 +186,10 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .reader .src span::before { counter-increment: ln; content: counter(ln); display: inline-block; width: 52px; padding-right: 16px;
   text-align: right; color: var(--faint); user-select: none; }
 .reader .grid { width: 100%; }
+.reader .hbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 22px;
+  border-bottom: 1px solid var(--line); font: 12.5px var(--sans); color: var(--faint); }
+.reader .hbar button { font: 12.5px var(--sans); color: var(--sea); }
+.reader .hbar + .frame { height: calc(78vh - 34px); }
 .reader .info { color: var(--soft); font: 14px var(--sans); }
 .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
 .gallery .tile { display: grid; grid-template-rows: 120px auto; text-align: left; border: 1px solid var(--line); border-radius: 6px;
@@ -885,20 +889,27 @@ function openViewer(f) {
       else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'); renderText(t, text()); m.body.append(t); }
       else if (kind === 'table') { m.body.replaceChildren(csvTable(text(), /\.tsv$/i.test(g.name || '') ? '\t' : ',')); }
       else if (kind === 'html') {
-        const fr = el('iframe', 'frame'); fr.setAttribute('sandbox', ''); fr.title = g.name || 'page';
-        fr.src = mk(data, 'text/html');
-        m.body.className = 'body flush'; m.body.replaceChildren(fr);
+        // The frame keeps this page's policy (a blob: document inherits it), so the file's own styles and scripts stay off.
+        const fr = el('iframe', 'frame'), bar = el('div', 'hbar'), src = el('button', null, 'Source');
+        fr.setAttribute('sandbox', ''); fr.title = g.name || 'page'; fr.src = mk(data, 'text/html'); src.type = 'button';
+        src.onclick = () => { m.body.replaceChildren(sourceView(text())); };
+        bar.append(el('span', null, 'Shown without its own styles and scripts. Download it to see it as it was sent.'), src);
+        m.body.className = 'body flush'; m.body.replaceChildren(bar, fr);
       } else if (kind === 'text') {
-        const pre = el('pre', 'src'), lines = text().replace(/\r\n?/g, '\n').split('\n');
-        if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-        for (const ln of lines.slice(0, 20000)) pre.append(el('span', null, ln));
-        m.body.className = 'body flush'; m.body.replaceChildren(pre);
+        m.body.className = 'body flush'; m.body.replaceChildren(sourceView(text()));
       } else {
         m.body.replaceChildren(el('p', 'info', 'This kind of file is not shown here. Download it to open it.'));
       }
     }).catch(e => { if (mine === token) m.body.replaceChildren(el('p', 'info', 'Could not open it: ' + e.message)); });
   };
   show(at);
+}
+// Text with line numbers (drawn by CSS, so a copy takes only the text).
+function sourceView(text) {
+  const pre = el('pre', 'src'), lines = text.replace(/\r\n?/g, '\n').split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  for (const ln of lines.slice(0, 20000)) pre.append(el('span', null, ln));
+  return pre;
 }
 function csvTable(text, sep) {
   const rows = [], t = el('table', 'grid'), tb = el('tbody');
