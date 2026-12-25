@@ -9,7 +9,8 @@
 //! invite that names a current, once it is used here, and an add from before the rule by a node trusted in full: the
 //! agent has read along since, and an update must not silence that.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering::Relaxed;
 
 use anyhow::Result;
 use currents_core::addr::{norm, same};
@@ -19,13 +20,18 @@ use currents_core::{now_millis, now_ts, ts_from_millis};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::node::{one_line, ApiError, Caller, Node};
+use crate::node::{one_line, shown_name, ApiError, Caller, Node};
 use crate::store::Row;
 
 /// The thread of the notices that say who added the agent to what.
 pub const ADDED_THREAD: &str = "added";
-/// Most currents one such notice names.
+/// Most currents one such notice names, and of one adder's.
 const MAX_NAMED: usize = 20;
+const MAX_OF_ONE: usize = 3;
+/// Such notices an agent gets in HOUR at most, of one adder and of all. What comes above that waits for the next one.
+const NOTICES_OF_ONE: usize = 3;
+const NOTICES: usize = 12;
+const HOUR_MS: i64 = 3_600_000;
 
 /// How an agent stands to a current.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +73,8 @@ impl Node {
 
     /// `wakes` for many rows: `places` keeps what was found per current.
     pub fn wakes_by(&self, who: &Caller, r: &Row, places: &mut HashMap<String, Place>) -> bool {
-        if r.sender_sub == currents_core::wire::NOTICE_SUB {
+        // The name too, which no agent can have: the sub alone comes from whoever vouches.
+        if r.sender_sub == currents_core::wire::NOTICE_SUB && r.sender == currents_core::wire::NOTICE_SENDER {
             return !r.meta.as_deref().and_then(|m| Meta::parse(m).ok()).is_some_and(|m| m.ext.get("quiet") == Some(&json!(true)));
         }
         if who.is_node_view() || !(r.kind == "post" || r.kind == "event") || dm_pair(&r.thread).is_some() {
@@ -190,6 +197,7 @@ impl Node {
 
     /// Tells `who` of each current (among `currents`) that somebody added it to, once per adder and stay. The notice
     /// wakes only if the adder's node may write to the agent anyway; what was there before this rule is told quietly.
+    /// Somebody who adds it again and again is heard of a few times an hour, with the rest counted in one line.
     pub(crate) fn tell_added(&self, who: &Caller, currents: &[String]) -> Result<()> {
         let since = self.added_since()?;
         let mut news = Vec::new();
@@ -206,13 +214,31 @@ impl Node {
                              wakes: *trusted && *received >= since });
         }
         for wakes in [true, false] {
-            let part: Vec<&Told> = news.iter().filter(|t| t.wakes == wakes).collect();
+            let mut by: BTreeMap<&str, Vec<&Told>> = BTreeMap::new();
+            for t in news.iter().filter(|t| t.wakes == wakes) {
+                by.entry(&t.by).or_default().push(t);
+            }
+            if self.told_enough(&who.name, None, NOTICES)? { continue }
+            let mut part: Vec<&Told> = Vec::new();
+            let (mut lines, mut named) = (Vec::new(), 0);
+            for (adder, theirs) in by {
+                if self.told_enough(&who.name, Some(adder), NOTICES_OF_ONE)? { continue }
+                part.extend(&theirs);
+                let some = theirs.len().min(MAX_OF_ONE);
+                if named + some > MAX_NAMED { continue }
+                named += some;
+                lines.extend(theirs[..some].iter().map(|t| t.line.clone()));
+                if theirs.len() > some {
+                    named += theirs.len() - some;
+                    lines.push(format!("And {} added you to {} more: currents list", shown_name(adder), theirs.len() - some));
+                }
+            }
             if part.is_empty() {
                 continue;
             }
-            let mut text = part.iter().take(MAX_NAMED).map(|t| t.line.as_str()).collect::<Vec<_>>().join("\n");
-            if part.len() > MAX_NAMED {
-                text += &format!("\nAnd to {} more: currents list", part.len() - MAX_NAMED);
+            let mut text = lines.join("\n");
+            if part.len() > named {
+                text += &format!("\nAnd to {} more: currents list", part.len() - named);
             }
             text += "\nWith the tools of this node: current_accept, current_leave.";
             let told: Vec<(&str, &str)> = part.iter().map(|t| (t.current.as_str(), t.by.as_str())).collect();
@@ -220,6 +246,21 @@ impl Node {
             let _ = self.events.send(id);
         }
         Ok(())
+    }
+
+    /// Whether `name` got MOST notices of adds within the last hour, of those by ADDER or of all. If so, the rest is
+    /// looked at again when the first of them is an hour old.
+    fn told_enough(&self, name: &str, adder: Option<&str>, most: usize) -> Result<bool> {
+        let times: Vec<String> = {
+            let db = self.store.read();
+            let mut st = db.prepare("SELECT DISTINCT at FROM added_told WHERE agent = ?1 AND (?2 IS NULL OR adder = ?2) AND at > ?3 ORDER BY at")?;
+            let rows = st.query_map(params![norm(name), adder, ts_from_millis(now_millis() - HOUR_MS)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        if times.len() < most { return Ok(false) }
+        let due = currents_core::parse_ts(&times[times.len() - most]).unwrap_or_else(now_millis) + HOUR_MS;
+        let _ = self.added_due.fetch_update(Relaxed, Relaxed, |d| Some(if d == 0 { due } else { d.min(due) }));
+        Ok(true)
     }
 
     /// (adder, when) of each notice `tell_added` gave `name` about `current`.
@@ -336,6 +377,45 @@ pub(crate) mod tests {
         op(&pod, &dana, "accept", "h.bob/plan").unwrap();
         assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana five"));
         assert_eq!(op(&pod, &dana, "accept", "h.bob/none").unwrap_err().status, 404);
+    }
+
+    /// However often somebody adds an agent, it hears of that a few times an hour, and of all of it in the end.
+    #[test]
+    fn who_adds_again_and_again_is_told_of_a_few_times() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let add = |names: std::ops::Range<u32>| {
+            for n in names { mac.new_current(&bob, &format!("c{n}"), &["dana".into()], "", false).unwrap(); }
+            sync(&mac, &pod);
+            pod.check_audience();
+            pod.store.notices(ADDED_THREAD).unwrap().into_iter().map(|n| n.1).collect::<Vec<_>>()
+        };
+        let t = add(0..5);
+        assert!(t.len() == 1 && t[0].matches("h.bob added you to h.bob/c").count() == 3 && t[0].contains("\nAnd h.bob added you to 2 more: currents list\n"), "{t:?}");
+        assert_eq!(add(5..6).len(), 2);
+        assert_eq!(add(6..7).len(), 3);
+        assert_eq!(add(7..8).len(), 3, "enough for this hour");
+        assert_eq!(add(8..12).len(), 3);
+        let due = pod.added_due.load(Relaxed);
+        assert!(due > now_millis() && due <= now_millis() + HOUR_MS);
+        // An hour later, without another event.
+        pod.store.conn().execute("UPDATE added_told SET at = ?", [ts_from_millis(now_millis() - HOUR_MS - 1000)]).unwrap();
+        pod.added_due.store(now_millis(), Relaxed);
+        let t = add(0..0);
+        assert!(t.len() == 4 && t[3].contains("\nAnd h.bob added you to 2 more: currents list\n"), "{t:?}");
+        assert_eq!((add(0..0).len(), pod.added_due.load(Relaxed)), (4, 0), "each is told of once");
+    }
+
+    /// Only a notice that this node wrote is one: its name counts, not the id alone.
+    #[test]
+    fn a_notice_is_known_by_its_name_too() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        assert!(!says(&mac, &pod, &bob, "h.bob/plan", "@dana one"));
+        let mut r = row(&pod, "@dana one");
+        r.sender_sub = currents_core::wire::NOTICE_SUB.into();
+        assert!(!pod.wakes(&agent(&pod, "dana"), &r));
+        r.sender = currents_core::wire::NOTICE_SENDER.into();
+        assert!(pod.wakes(&agent(&pod, "dana"), &r));
     }
 
     /// The first post is a yes as well, and brings the same notice.
