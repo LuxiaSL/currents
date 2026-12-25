@@ -31,6 +31,8 @@ pub struct AppState {
     pub ui: Arc<crate::ui::Sessions>,
     pub streams: Arc<Mutex<HashMap<String, usize>>>,
     pub sockets: Arc<mcpl::Sockets>,
+    /// Where clients reach this node: `api_listen`, and what its owner names in `api_also`.
+    pub addresses: Arc<Vec<std::net::SocketAddr>>,
 }
 
 impl IntoResponse for ApiError {
@@ -329,11 +331,14 @@ pub fn query_from(p: &HashMap<String, String>) -> Result<Query, ApiError> {
 /// With `?nonce=` (16-128 base64url characters) the node also proves it holds that key: `proof` is its signature over
 /// `currents_core::statement(NODE_PROOF)` over NONCE and TS for its network (`bound`), and, until the trust file
 /// says `network_bound_only`, in the v1 form too (`sig`), so a process that took the port while the node was down
-/// cannot pass for it.
+/// cannot pass for it. A client puts the address it asks at into the nonce (`for_another_address`).
 async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Response {
     let nonce = params(&raw).remove("nonce");
     if nonce.as_ref().is_some_and(|n| !(16..=128).contains(&n.len()) || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
         return ApiError::new(400, "nonce must be 16-128 base64url characters").into_response();
+    }
+    if let Some(e) = nonce.as_ref().and_then(|n| for_another_address(n, &s.addresses)) {
+        return e.into_response();
     }
     let members = s.node.members.read().unwrap();
     let mut info = json!({ "node": currents_core::keys::fmt_key(&s.node.seed.public()), "network": members.network, "network_id": currents_core::b64u(&members.topic()),
@@ -356,6 +361,18 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
         }
     }
     json_resp(info, 200)
+}
+
+/// Why a nonce is not signed: it names an address that is none of `own`. The client writes `RANDOM-ADDRESS-` and the
+/// base64url of `IP:PORT`, and checks the signature over all of it. So a program at another address, such as this node's
+/// port of before, cannot pass this node's proof on as its own. A nonce without an address, as clients before 0.5.4
+/// send, is signed.
+fn for_another_address(nonce: &str, own: &[std::net::SocketAddr]) -> Option<ApiError> {
+    let (_, at) = nonce.split_once("-ADDRESS-")?;
+    let at = currents_core::b64u_decode(at).and_then(|b| String::from_utf8(b).ok()?.parse::<std::net::SocketAddr>().ok());
+    let Some(at) = at else { return Some(ApiError::new(400, "the nonce names no address")) };
+    let place = |a: &std::net::SocketAddr| (a.ip().to_canonical(), a.port());
+    (!own.iter().any(|a| place(a) == place(&at))).then(|| ApiError::new(403, format!("{at} is not an address of this node")))
 }
 
 /// The domain of what a node signs to show a client it holds its key (GET /api/node?nonce=).
@@ -916,6 +933,21 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_is_only_for_an_address_of_the_node() {
+        let own: [std::net::SocketAddr; 2] = ["127.0.0.1:8787".parse().unwrap(), "127.0.0.1:9000".parse().unwrap()];
+        let said = |at: &str| {
+            let nonce = format!("{}-ADDRESS-{}", currents_core::b64u(&[7; 24]), currents_core::b64u(at.as_bytes()));
+            for_another_address(&nonce, &own).map(|e| e.status)
+        };
+        for at in ["127.0.0.1:8787", "127.0.0.1:9000", "[::ffff:127.0.0.1]:8787"] { assert_eq!(said(at), None, "{at}"); }
+        // Another program can have the same port at the other loopback addresses.
+        for at in ["127.0.0.1:8788", "[::1]:8787", "127.0.0.2:8787", "0.0.0.0:8787"] { assert_eq!(said(at), Some(403), "{at}"); }
+        for at in ["", "localhost:8787", "127.0.0.1", "127.0.0.1:8787 ", "127.0.0.1:8787-ADDRESS-"] { assert_eq!(said(at), Some(400), "{at}"); }
+        assert_eq!(for_another_address("x-ADDRESS-!", &own).map(|e| e.status), Some(400));
+        assert!(for_another_address(&currents_core::b64u(&[7; 24]), &own).is_none(), "a client before 0.5.4");
+    }
+
+    #[test]
     fn only_loopback_hosts_with_the_api_port_pass() {
         let allowed = allowed_hosts("127.0.0.1:8787".parse().unwrap());
         for ok in ["127.0.0.1:8787", "localhost:8787", "LOCALHOST:8787", "[::1]:8787"] {
@@ -1005,7 +1037,7 @@ mod tests {
         assert!(node.verify_node(&token(&node.seed, now + 13 * 3_600_000)).is_err(), "over 12 h");
 
         let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
-                               sockets: Arc::new(Default::default()) };
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
         let (key, _) = state.ui.open(who, false);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
