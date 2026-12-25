@@ -311,6 +311,8 @@ pub struct Node {
     /// The (trust generation, id of the last membership event) `check_audience` last ran at; None: run at the next
     /// tick.
     audience_at: Mutex<Option<(u64, i64)>>,
+    /// An agent here said yes to a current: `check_audience` looks again though no membership event came.
+    pub(crate) audience_again: std::sync::atomic::AtomicBool,
     /// This node's hybrid (Ed25519 + ML-DSA-65) key for day anchors, from its seed.
     anchor_key: currents_core::sigs::KeyPair,
     /// Fixed days whose id set this node knows (day -> (fixed hash, ids)): its own, once it holds exactly that set, or
@@ -422,6 +424,7 @@ impl Node {
             receipt_rx: Mutex::new(Some(receipt_rx)),
             receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
+            audience_again: false.into(),
             anchor_key: currents_core::sigs::KeyPair::new(seed.clone(), currents_core::sigs::SUITE_HYBRID)
                 .expect("hybrid suite"),
             known: Mutex::new(HashMap::new()),
@@ -1263,6 +1266,9 @@ impl Node {
                 let _ = self.store.seen(&who.name, &who.sub, now_millis());
             }
         }
+        // The first post in a current somebody else added the agent to is its yes, and who reads it there is news then.
+        let says_yes = mode == Mode::Private && meta.event.is_none()
+            && meta.current.as_deref().is_some_and(|c| self.place(who, c).is_ok_and(|p| p == crate::wake::Place::Added));
         let recipients = match &meta.current {
             Some(current) => {
                 if *current != thread {
@@ -1460,6 +1466,9 @@ impl Node {
             self.apply_grant(&env, &o.header, &meta, &agents)?;
         }
         self.take_bookkeeping(&row, &meta, &env.node);
+        if says_yes {
+            self.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if !bookkeeping && !self.receipt_readers(&row).is_empty() {
             let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
             let _ = self.store.add_alarm(&row.env_id, t + minutes as i64 * 60_000);
@@ -2524,7 +2533,7 @@ impl Node {
     /// `readers` gives, a later check the lines of every item new since, in one notice.
     pub fn check_audience(&self) {
         let now_at = (*self.trust.borrow(), self.store.last_event_id().unwrap_or(0));
-        if *self.audience_at.lock().unwrap() == Some(now_at) {
+        if !self.audience_again.swap(false, std::sync::atomic::Ordering::Relaxed) && *self.audience_at.lock().unwrap() == Some(now_at) {
             return;
         }
         let me = fmt_key(&self.me());

@@ -858,11 +858,11 @@ def own_prefix(book=None):
     return next((e for e in names if e.endswith(".")), None)
 
 
-def _trust_file():
-    # (path, trust file, this node's entry on it) of the node MAIL answers for, when its config is in the usual place and
-    # this user can write it; None otherwise.
+def _trust_file(config=None):
+    # (path, trust file, this node's entry on it) of the node MAIL answers for, when its config is in the usual place (or
+    # at CONFIG) and this user can write it; None otherwise.
     try:
-        _, cfg, _, path = node_config(None)
+        _, cfg, _, path = node_config(config)
         if "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:") != MAIL:
             return None
         with open(path, encoding="utf-8") as f:
@@ -1301,6 +1301,62 @@ def cmd_allow(a):
             node["names"] = list(node["names"]) + [prefix]
         change_trust(path, widen)
     print("allowed: this node takes mail from every name under %s that %s's computer certifies" % (prefix, prefix[:-1]))
+
+
+def cmd_remove(a):
+    # Puts another computer out: its names leave the currents that agents here made, then its entry leaves the trust file.
+    # In this order, so that the creator's vouch no longer names it when the trust file stops doing so.
+    want = _addr(a.name).lstrip("@")
+    t = _trust_file(a.config)
+    if not t:
+        raise Fail("this node's trust file is not in the usual place (%s); name the node's config with --config" % default_config())
+    path, trust, me = t
+
+    def theirs(trust, me):
+        return next((n for n in trust["nodes"] if n is not me and want in map(_addr, n.get("names") or [])), None)
+    node = theirs(trust, me)
+    if not node:
+        others = [e for n in trust["nodes"] if n is not me for e in n.get("names") or []]
+        raise Fail("no other computer has the name %s here, so nothing was changed.%s" % (
+            want, " Names of others: " + ", ".join(others[:20]) if others else " No other computer is in this node's trust file."))
+    names, out, left, failed = list(node["names"]), [], [], []
+    for mine in identities_here():
+        try:
+            ident = _load_identity(mine, create=False)
+            currents = current_api(ident, "GET", "s", key="currents")
+        except Fail as e:
+            failed.append("the currents of %s could not be looked at: %s" % (mine, e))
+            continue
+        for r in currents:
+            there = [m for m in r.get("members") or [] if any(_covers(e, _addr(m)) for e in names)]
+            if not there or r["kind"] not in ("private", "open"):
+                continue
+            if _addr(r["id"].partition("/")[0]) != _addr(mine) or "/" not in r["id"]:
+                left.append(r["id"])
+                continue
+            try:
+                current_op(ident, "remove", current=r["id"], members=there)
+                out.append(r["id"])
+            except Fail as e:
+                failed.append("%s could not be taken out of %s: %s" % (", ".join(there), r["id"], e))
+
+    def drop(trust, me):
+        node = theirs(trust, me)
+        if node:  # else somebody else took it off meanwhile
+            trust["nodes"].remove(node)
+            trust["scoped"] = [s for s in trust.get("scoped") or [] if s["key"] != node["key"]]
+    change_trust(path, drop)
+    print("removed the computer of %s: this node takes no more mail from it and sends it none" % ", ".join(names))
+    if out:
+        print("out of the currents made here: " + ", ".join(map(_name, dict.fromkeys(out))))
+    left = [r for r in dict.fromkeys(left) if r not in out]
+    if left:
+        print("still with you in currents that others made, where they may write: %s. Ask their makers, or leave them" % ", ".join(map(_name, left)))
+    print("They keep the letters and files they have, and you keep theirs. To let them in again: currents invite --name %s" % names[0])
+    for line in failed:
+        sys.stderr.write("currents: %s\n" % line)
+    if failed:
+        sys.exit(1)
 
 
 def did_you_mean(name, names):
@@ -2391,6 +2447,52 @@ def cmd_start(a):
     print("done: you are %s" % name)
 
 
+def current_to_invite(ident, name):
+    # The current an invite leads into, as the node tells it, for the NAME somebody typed: one that is there and that ident is
+    # in. A plain thread has no members, so whoever was invited into one would get nothing from it.
+    name, me = name.strip(), ident["name"]
+    typed = shlex.quote(_name(name))
+
+    def told(current):
+        try:
+            return [current_info(ident, current)]
+        except Fail as e:
+            if str(e).startswith("404 "):  # none of that name here
+                return []
+            raise
+    if name.startswith(("dm:", "@")):
+        raise Fail("%s is a talk between two; nobody was invited. To invite into a current: --current %s/NAME" % (typed, me))
+    if "/" in name:
+        fits = told(name)
+    else:
+        mine = "%s/%s" % (me, name)
+        fits = {_addr(r["id"]): r for r in told(mine) + current_api(ident, "GET", "s", key="currents")
+                if r["id"].partition("/")[2].lower() == name.lower()}.values()
+    fits = [r for r in fits if r["kind"] in ("private", "open") and r.get("created") and "/" in r["id"]]
+    ours = [r for r in fits if r.get("member")]
+    if len(ours) == 1:
+        return ours[0]
+    if ours:
+        raise Fail("you are in %d currents of that name: %s. Say which, by its full name; nobody was invited"
+                   % (len(ours), ", ".join(_name(r["id"]) for r in ours)))
+    if fits:
+        raise Fail("%s is not in the current %s, so nobody was invited into it" % (me, _name(fits[0]["id"])))
+    maker, _, bare = name.rpartition("/")
+    raise Fail("there is no current %s here; nobody was invited. %s" % (typed,
+               "currents list shows yours" if maker and _addr(maker) != _addr(me) else
+               "(A plain thread of that name has no members, so they would get nothing from it.) Make the current first, then "
+               "invite again: currents current new %s" % shlex.quote(_name(bare or "NAME"))))
+
+
+def said_of_current(r):
+    return "currents: in %s they can read %s\n" % (_name(r["id"]), "what is posted from then on" if r["kind"] == "open"
+                                                             or r.get("history") != "full" else "everything, also from before they came")
+
+
+FULL_TRUST = ("currents: --full: their computer gets sealed copies of all mail here, all open mail and every name. That is meant for "
+              "a computer of your own; for anybody else, revoke it and invite again without --full: currents invite revoke %s\n")
+
+
 def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=False):
     # {invite, exp}: a signed invite for NAME (one exact name, or a comma list of several) and optionally a current of
     # ident's, from this host's node: the line `join` takes. KEY (ed25519:…, from `nodekey` on their host) binds it to
@@ -2442,7 +2544,8 @@ def cmd_invite(a):
     except Fail:
         if a.current:
             raise
-    out = make_invite(ident, a.name, a.current, a.config, a.ttl, a.key or "", a.full)
+    into = invited_into(ident, a)
+    out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full)
     print(out["invite"])
     if "full" not in out:
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "
@@ -2452,14 +2555,30 @@ def cmd_invite(a):
                      "currents: leave this computer on until they have joined. If it can't be reached then, they get a line to "
                      "send back to you, for: currents accept REPLY. A text to send along: "
                      "https://github.com/SauersML/currents/blob/main/docs/invite.md\n"
-                     % (a.name, " (into the current %s)" % a.current if a.current else "",
+                     % (a.name, " into the current %s" % _name(into["id"]) if into else "",
                         ", only at node %s" % a.key if a.key else "", out["exp"],
                         "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run the line for "
                         "their computer" % a.name,
                         "  currents join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
+    if into:
+        sys.stderr.write(said_of_current(into))
+    if out.get("full"):
+        sys.stderr.write(FULL_TRUST % a.name)
     if out.get("full") is False:  # an invited node fetches its mail at each sync
         sys.stderr.write("currents: their computer gets only the mail between %s and the agents here (--full: everything). "
                          "It can take half a minute to arrive\n" % a.name)
+
+
+def invited_into(ident, a):
+    if not a.current:
+        return None
+    global MAIL
+    saved = MAIL
+    try:
+        use_node(node_config(a.config)[1])
+        return current_to_invite(ident, a.current)
+    finally:
+        MAIL = saved
 
 
 def invite_each(a):
@@ -2476,6 +2595,7 @@ def invite_each(a):
     except Fail:
         if a.current:
             raise
+    into = invited_into(ident, a)
     waiting = {_addr(n): i["exp"] for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]
                for n in i["name"].split(",")}
     try:
@@ -2492,7 +2612,7 @@ def invite_each(a):
                 if open_until:
                     raise Fail("has an invite that nobody has used yet, until %s. For a new one, first: currents invite revoke %s"
                                % (open_until, name.split(",")[0]))
-                out = make_invite(ident, name, a.current, a.config, a.ttl, "", a.full)
+                out = make_invite(ident, name, into and into["id"], a.config, a.ttl, "", a.full)
             except Fail as e:
                 left.append(name)
                 sys.stderr.write("currents: left out %s: %s\n" % (_one_line(name), e))
@@ -2500,6 +2620,10 @@ def invite_each(a):
             table.writerow([name, out["exp"], *join_lines(out["invite"])])
             f.flush()
     print("%d invites in %s, one row for each name" % (len(names) - len(left), a.to))
+    if into:
+        sys.stderr.write("currents: they are invited into the current %s\n%s" % (_name(into["id"]), said_of_current(into)))
+    if a.full and len(left) < len(names):
+        sys.stderr.write(FULL_TRUST % "NAME")
     sys.stderr.write("currents: whoever uses a line first has that name, so send each person only their own row. Leave this computer "
                      "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n")
     if left:
@@ -4838,8 +4962,11 @@ def cmd_notify_wake(a):
             try:
                 _, after = start_cursor(ident, "notify")
                 modes = notify_current_modes(ident)
-                got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
-                direct = any(m.get("from") != name and notify_keeps(m, name, modes) for m in got)
+                direct, more = False, True
+                while more and not direct:  # what wakes nobody may fill pages before what does
+                    got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
+                    direct = any(m.get("from") != name and notify_keeps(m, name, modes) for m in got)
+                    after, more = max([after] + [m["seq"] for m in got]), len(got) >= 50
                 chatter, first = 0 if direct else currents_waiting(ident, modes), time.time()
                 while chatter and time.time() - first < NOTIFY_QUIET_MAX:  # as the other waiters: once the current is quiet
                     time.sleep(NOTIFY_QUIET)
@@ -6791,6 +6918,10 @@ def main():
     p.add_argument("--to", nargs="+", metavar="AGENT", help="instead: let NAME, somebody you invited, write to these agents of "
                                                             "this computer too: `allow bob --to heron`")
     p.set_defaults(fn=cmd_allow)
+    p = sub.add_parser("remove", help="put another computer out, by a name it has here: no more mail from it or to it")
+    p.add_argument("name")
+    p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
+    p.set_defaults(fn=cmd_remove)
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)

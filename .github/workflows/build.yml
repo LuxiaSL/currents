@@ -434,6 +434,8 @@ jobs:
           rc=0
           said=$("$RUNNER_TEMP/venv/bin/python" clients/check_release.py --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" dist $files) || rc=$?
           echo "$said"
+          # pip asks rustc for its version, and rustup would make its folder in the new home.
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export HOME="$RUNNER_TEMP/home"
           mkdir "$HOME"
           case "$GITHUB_REF" in
