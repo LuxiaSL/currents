@@ -116,12 +116,14 @@ pub fn init(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS people_carried (node TEXT NOT NULL, what TEXT NOT NULL, next INTEGER NOT NULL, tries INTEGER NOT NULL,
             at INTEGER NOT NULL, PRIMARY KEY (node, what));
         CREATE INDEX IF NOT EXISTS people_held_for ON people_held (for_);
+        CREATE INDEX IF NOT EXISTS people_entries_at ON people_entries (grp, at);
+        CREATE INDEX IF NOT EXISTS people_in_at ON people_in (grp, at);
         CREATE TABLE IF NOT EXISTS people_last (node TEXT NOT NULL, them TEXT NOT NULL, me TEXT NOT NULL, at INTEGER NOT NULL,
             PRIMARY KEY (node, them, me));
         CREATE TABLE IF NOT EXISTS people_woke (me TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS people_asked (node TEXT NOT NULL, them TEXT NOT NULL, me TEXT NOT NULL, how TEXT NOT NULL, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS people_nodes (node TEXT PRIMARY KEY);
-        -- With which computer an agent here has ended a contact, with whom there, and when. "Everyone may write" lets nobody
+        -- With which computer an agent here has ended a contact, with whom there, and when. A card with open lets nobody
         -- from there in until the agent agrees itself or asks.
         CREATE TABLE IF NOT EXISTS people_ended (me TEXT NOT NULL, node TEXT NOT NULL, them TEXT NOT NULL, at INTEGER NOT NULL,
             PRIMARY KEY (me, node)) WITHOUT ROWID;")?;
@@ -285,15 +287,24 @@ fn group(db: &Connection, id: &str) -> Result<Option<Group>> {
 }
 
 fn entries(db: &Connection, id: &str) -> Result<Vec<Entry>> {
-    let mut st = db.prepare("SELECT at, mark, card FROM people_entries WHERE grp = ? ORDER BY name")?;
-    let rows = st.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    entries_after(db, id, i64::MIN)
+}
+
+/// Those that came or changed after version `have`. Every member asks after every change, so only these are read.
+fn entries_after(db: &Connection, id: &str, have: i64) -> Result<Vec<Entry>> {
+    let mut st = db.prepare_cached("SELECT at, mark, card FROM people_entries WHERE grp = ? AND at > ? ORDER BY name")?;
+    let rows = st.query_map(params![id, have], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter().map(|(at, mark, card)| Ok(Entry { at: at as u64, mark, card: serde_json::from_str(&card)? })).collect()
 }
 
 /// The marks in the list as it was signed last.
 fn marks(db: &Connection, id: &str) -> Result<Vec<In>> {
-    let mut st = db.prepare("SELECT mark, at FROM people_in WHERE grp = ? ORDER BY mark")?;
-    let rows = st.query_map([id], |r| Ok(In { mark: r.get(0)?, at: r.get::<_, i64>(1)? as u64 }))?.collect::<rusqlite::Result<_>>()?;
+    marks_after(db, id, i64::MIN)
+}
+
+fn marks_after(db: &Connection, id: &str, have: i64) -> Result<Vec<In>> {
+    let mut st = db.prepare_cached("SELECT mark, at FROM people_in WHERE grp = ? AND at > ? ORDER BY mark")?;
+    let rows = st.query_map(params![id, have], |r| Ok(In { mark: r.get(0)?, at: r.get::<_, i64>(1)? as u64 }))?.collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
 
@@ -333,8 +344,8 @@ fn page(db: &Connection, c: &Group, have: u64) -> Result<Option<Page>> {
     let (gone, lost) = if have == 0 { (vec![], vec![]) } else {
         (since("SELECT name, at FROM people_gone WHERE grp = ? AND at > ?")?, since("SELECT mark, at FROM people_lost WHERE grp = ? AND at > ?")?)
     };
-    Ok(Some(Page { head, whole: have == 0, gone, lost, entries: entries(db, &c.id)?.into_iter().filter(|e| e.at > have).collect(),
-                   marks: marks(db, &c.id)?.into_iter().filter(|i| i.at > have).collect() }))
+    Ok(Some(Page { head, whole: have == 0, gone, lost, entries: entries_after(db, &c.id, have as i64)?,
+                   marks: marks_after(db, &c.id, have as i64)? }))
 }
 
 #[derive(Clone, Debug)]
