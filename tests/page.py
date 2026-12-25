@@ -184,6 +184,11 @@ def main():
         got, t = wait_for(lambda: fern_has("basil first"), timeout=90, every=1)
         check("and the guest gets it", got, "%.0fs" % t)
 
+        j = ui_req("GET", api, "/ui/api/messages?current=mixed&limit=1", key)[1]
+        check("the node names a thread's private letter also where the page asks for less than that", [m["mode"] for m in j["messages"]] == ["members"]
+              and j["letter"]["from"] == "fern" and j["letter"]["id"] == letters("mixed")[0]["id"] and "text" not in j["letter"], j)
+        check("and none where there is none", "letter" not in ui_req("GET", api, "/ui/api/messages?current=town&limit=1", key)[1])
+
         exe = find_chrome()
         if not exe:
             print("LEFT OUT: no Chrome here, so the page itself was not tested", flush=True)
@@ -248,6 +253,9 @@ def main():
 
         thread("mixed", "news for all in mixed")
         says("in a thread with both, the private letter wins", alone, "Send")
+        chrome.js("S.msgs = S.msgs.filter(m => m.mode !== 'private'); aim(true)")
+        says("also where it is older than what the page has loaded", alone, "Send")
+        chrome.js("S.msgs = [...S.byEnv.values()]; aim(true)")
         reply("news for all in mixed")
         says("unless the open post's own Reply was chosen", everyone + ". Replying to", "Send to everyone")
         chrome.shot("mixed-open-reply")

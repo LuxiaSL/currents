@@ -2292,6 +2292,18 @@ impl Store {
         Ok(rows)
     }
 
+    /// The newest private letter of a thread that the viewer can see; a notice of the node only where there is nothing else.
+    pub fn last_letter(&self, thread: &str, viewer: &Caller) -> Result<Option<Row>> {
+        let (shown, mut ps) = in_thread(thread);
+        ps.extend(viewer_params(viewer));
+        ps.push(Value::Text(currents_core::wire::NOTICE_SUB.into()));
+        let env: Option<String> = self.read().prepare(&format!(
+            "SELECT env_id FROM messages WHERE {shown} AND {} AND kind = 'mail' AND mode = 'private'
+             ORDER BY sender_sub = ?, id DESC LIMIT 1", visible_sql(viewer)))?
+            .query_row(params_from_iter(ps), |r| r.get(0)).optional()?;
+        env.map(|e| self.by_env(&e, viewer)).transpose().map(Option::flatten)
+    }
+
     /// Distinct senders of a thread's rows the viewer can see (an open current's participants): a sender of mail the
     /// viewer cannot read is not named to it.
     pub fn current_senders(&self, thread: &str, viewer: &Caller) -> Result<Vec<String>> {

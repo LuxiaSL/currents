@@ -5071,6 +5071,17 @@ pub(crate) mod tests {
             assert!(!texts(&eve, id.strip_prefix("mail:").unwrap()).contains(&said));
         }
 
+        // The newest letter of each, for whoever sees it; a post in the DM or the current is none.
+        let last = |who: &Caller, id: &str| node.store.last_letter(id, who).unwrap().map(|r| r.text.unwrap());
+        assert_eq!(last(&eve, "mail:h.eve/launch").as_deref(), Some("page: mail:h.eve/launch from dana"));
+        assert_eq!(last(&finn, "mail:h.eve/launch").as_deref(), Some("page: mail:h.eve/launch from h.finn"));
+        assert_eq!((last(&eve, plan), last(&finn, plan)), (None, None));
+        // A viewer whose content rule it falls under gets no word of it, nor the name of its thread.
+        node.store.set_withhold(&[("h.eve".to_string(), "launch".to_string())].into()).unwrap();
+        let m = node.store.last_letter("mail:h.eve/launch", &eve).unwrap().unwrap().to_message();
+        assert!(m["thread"] == "withheld" && !m.to_string().contains("launch") && !m.to_string().contains("page:"), "{m}");
+        node.store.set_withhold(&Default::default()).unwrap();
+
         // Who joins the current later reads its posts, and not the letters that only have its name.
         node.current_add(&eve, plan, &["h.finn".to_string()]).unwrap();
         assert!(texts(&finn, plan).iter().any(|t| t.starts_with("created")));
