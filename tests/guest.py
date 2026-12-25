@@ -9,6 +9,7 @@ With GUEST_BIN and GUEST_CLIENT, the node and client of an older release, biscui
 """
 import json
 import os
+import re
 import signal
 import socket
 import time
@@ -112,6 +113,14 @@ def main():
         arrives("biscuit", "do write to me")
         sent("biscuit", "for heron, who wrote", "--to", "heron")
         arrives("heron", "for heron, who wrote")
+        # A letter that names everybody and reaches fewer: the answer goes to those, not to all it names.
+        sent("biscuit", "for moss, and it says all", "--to", "moss,all", "--thread", "oak")
+        arrives("moss", "for moss, and it says all")
+        letter = re.search(r'"id": "(\w+)"', cl("moss", "read", "--peek", "--thread", "oak", "--json")[1])  # the only one there
+        rc, out = cl("moss", "reply", letter.group(1) if letter else "none", "a secret for biscuit")
+        check("moss answers, and hears that not all get it", rc == 0 and "not to all" in out, out[-300:])
+        arrives("biscuit", "a secret for biscuit")
+        check("pickle has neither the letter nor the answer", not has("pickle", "for moss, and it says all") and not has("pickle", "a secret for biscuit"))
         sent("biscuit", "for pickle, who did not", "--to", "pickle")
         sent("biscuit", "to everybody", "--to", "all", "--open", "--thread", "garden")
         rc, out = cl("biscuit", "current", "new", "pizza", "@moss", "@pickle")
