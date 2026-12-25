@@ -1540,8 +1540,8 @@ impl Node {
             let name = safe_current(name);
             return Err(ApiError::new(409, format!(
                 "not sent: {name} is an open current. Everybody whose node trusts yours can read it, not only those in it, and you have not \
-                 written there before. If it is for everyone, say so: \"open\": true with the post (the tool current_send), or currents \
-                 current send --open {name} TEXT. If your program doesn't know that, it is older than this node: update Currents")));
+                 written there before. If it is for everyone, say so: \"open\": true with the post (the tools reply and \
+                 current_send), or currents current send --open {name} TEXT, or currents reply --open ID TEXT. If your program doesn't know that, it is older than this node: update Currents")));
         }
         if let Some(orig) = reply_to.map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
             if orig.mode == "members" && orig.thread == name { return Ok(()); }
