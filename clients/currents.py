@@ -2298,11 +2298,18 @@ def read_invite(exe, invite):
     return inv
 
 
+def invited_current(current):
+    # The current an invite leads into. The node gives "~" and a hash for a name that isn't plain; an older one the name.
+    if is_plain(current):
+        return current
+    return "a current whose name isn't shown here" + (" (%s)" % current if re.fullmatch("~[a-z2-7]{12}", current) else "")
+
+
 def check_invite_words(inv):
     # The inviter chose these, and join prints them in lines of its own. An older node binary doesn't check them.
-    who, current = inv.get("from"), named_current(inv)
+    who = inv.get("from")
     if (who and not (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", who) and not who.endswith("."))) \
-            or (current and not is_plain(current)) or not all(re.fullmatch(r"[!-~]+", r) for r in inv.get("relay") or []):
+            or not all(re.fullmatch(r"[!-~]+", r) for r in inv.get("relay") or []):
         raise Fail("this invite holds words where a name belongs, so nothing was set up. Ask whoever invited you for a new one")
 
 
@@ -2926,7 +2933,7 @@ def cmd_join(a):
         print(out["reply"])
         join_notify(a, ident)
         return
-    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (_name(named_current(out)), who)
+    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (invited_current(named_current(out)), who)
                                        if named_current(out) else ""))
     if out["from"] and ident:
         # One line in the inviter's inbox. Their agent's key reaches this node within seconds of the join.
@@ -2956,7 +2963,7 @@ def cmd_accept(a):
           % (_name(out["node"]["name"]), _name(out["node"]["key"]), _names(name),
              " (scoped: only mail with those names)" if out.get("scoped") else "", out["seq"]))
     if named_current(out):
-        print("this node adds them to %s once their agent's key arrives" % _name(named_current(out)))
+        print("this node adds them to %s once their agent's key arrives" % invited_current(named_current(out)))
 
 
 def complete_joins(ident):
