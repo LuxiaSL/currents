@@ -2422,7 +2422,7 @@ def restarting():
     b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
     pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
-    posts, stolen, state = [], [], {"impostor": False, "cut": False}
+    posts, stolen, state = [], [], {"impostor": False, "cut": False, "hang_up": False, "proofs": 0}
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"  # as the node: its proof and the request go over one connection
@@ -2436,6 +2436,8 @@ def restarting():
             nonce, ts = self.path.partition("nonce=")[2], "2026-01-01T00:00:00.000Z"
             sig = b"\0" * 64 if state["impostor"] else key.sign(("islandmail-node-proof|v1|%s|%s" % (nonce, ts)).encode())
             self.reply({"node": pub, "envelope_version": 1, "auth": ["agent-token"], "proof": {"ts": ts, "sig": b64u(sig)}})
+            state["proofs"] += 1
+            self.close_connection = self.close_connection or state["hang_up"]
 
         def do_POST(self):
             posts.append(self.rfile.read(int(self.headers["Content-Length"])))
@@ -2522,6 +2524,32 @@ def restarting():
         im._node_info.clear()
         fails((im.Fail, OSError))
         assert len(posts) == 4, posts  # it went out, so nobody sends it again
+        down()
+        # The connection ends between the proof and the letter: a failure, and no second try on another connection.
+        up(impostor=False, cut=False)
+        im._node_info.clear()
+        im.node_info()
+        state.update(hang_up=True, proofs=0)
+        fails((im.Fail, OSError))
+        assert len(posts) == 4 and state["proofs"] == 1, (posts, state)
+        state.update(hang_up=False)
+        # A proxy in the environment is for other addresses: nothing for the node goes there.
+        proxied = {k: os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY", "all_proxy", "no_proxy", "NO_PROXY")}
+        try:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))  # bound, and nobody listens
+                for k in proxied:
+                    os.environ.pop(k, None)
+                for k in ("http_proxy", "HTTP_PROXY", "all_proxy"):
+                    os.environ[k] = "http://127.0.0.1:%d" % s.getsockname()[1]
+                fresh = load()
+                fresh.DIR, fresh.MAIL = im.DIR, im.MAIL
+                assert fresh.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == 5, posts
+        finally:
+            for k, v in proxied.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
         down()
         im._node_info.clear()
         im.REFUSED_WAIT = 0.6
