@@ -3752,6 +3752,7 @@ def arrival_hooks(a):
 
 NOTIFY_WAIT = 7 * 86400  # the asyncRewake hooks' timeout; the waiter ends itself a minute before it
 NOTIFY_PROMPT_TIMEOUT = 10
+NOTIFY_LOOKING = 4  # seconds after which a claim asks the node for no further page
 # A notice shows each message's text, every line quoted with "> " as show() quotes it, up to NOTIFY_TEXT characters;
 # a longer text ends with NOTIFY_CUT. Pi's "preview": false (notify bridge --no-preview) leaves the text out.
 NOTIFY_TEXT = 8000
@@ -3853,13 +3854,13 @@ def notify_keeps(m, name, modes):
     return modes.get(named_current(m)) != "off" or for_me(m, name, direct=True)
 
 
-def that_wake(ident, msgs):
+def that_wake(ident, msgs, until=None):
     # Those of MSGS that wake this agent. The node decides it, for every program alike (its guard.rs): who is muted, who
     # may, and how many an hour. What wakes is decided nowhere else. A node that can't say it holds nothing back.
     now = set()
     try:
         for i in range(0, len(msgs), 200):
-            now.update(api(ident, "POST", "/api/wake", {"ids": [m["seq"] for m in msgs[i:i + 200]]}, timeout=10)["now"])
+            now.update(api(ident, "POST", "/api/wake", {"ids": [m["seq"] for m in msgs[i:i + 200]]}, timeout=_left(until))["now"])
     except (Fail, OSError, HTTPException, KeyError, TypeError, ValueError) as e:
         if not str(e).startswith("404 "):  # a node from before 0.5.3 has no such question
             notify_log("%s: which mail wakes: %s" % (ident["name"], e))
@@ -3871,23 +3872,14 @@ def current_cursor(ident, current):
     return start_cursor(ident, "notify-room-" + hashlib.sha256(current.encode()).hexdigest()[:16])
 
 
-def current_chatter(ident, current, limit, claims=None):
-    # Others' posts among the next LIMIT messages after the current's cursor, which moves past those only. CLAIMS (a
-    # list) gets (path, before, after) when the cursor moved, for notify_unclaim.
+def current_chatter(ident, current, limit, claims=None, have=(), until=None):
+    # The first LIMIT posts of others after the current's cursor that wake, as notify_claim claims them. HAVE: the ids of
+    # those the notice has already.
     path, _ = current_cursor(ident, current)
-    with _CursorLock(path):
-        after = read_cursor(path)
-        q = urllib.parse.urlencode({"thread": current, "after": after, "limit": limit})
-        page = api(ident, "GET", "/api/messages?" + q, timeout=10)
-        got = page.get("messages") or []
-        last = max([after] + [m["seq"] for m in got])
-        if not page.get("more") and type(page.get("upto")) is int:
-            last = max(last, page["upto"])
-        if last > after:
-            write_private(path, str(last))
-            if claims is not None:
-                claims.append((path, after, last))
-        return [m for m in got if m["from"] != ident["name"] and m.get("kind") != "event" and m.get("wakes") is not False]
+    return notify_claim(ident, path, claims=claims, query=urllib.parse.urlencode({"thread": current}), most=limit, until=until,
+                        keep=lambda page: that_wake(ident, [
+                            m for m in page if m["from"] != ident["name"] and m.get("kind") != "event"
+                            and m.get("wakes") is not False and m["id"] not in have], until))
 
 
 def currents_waiting(ident, modes, quiet, waking=None):
@@ -3919,20 +3911,22 @@ def currents_waiting(ident, modes, quiet, waking=None):
 def notify_collect(ident, path, modes, seen=0, claims=None):
     # This agent's mail its settings per current keep, then posts in currents set to all while the notice has room.
     # CLAIMS (a list) gets each cursor move, the notify cursor's and the currents', so a notice not taken can be put
-    # back. Mail that doesn't wake (that_wake) is passed over: it stays unread. However much of it there is, what wakes
-    # behind it comes now.
-    msgs, more = [], True
-    while more and not msgs:
-        msgs, more = notify_claim(ident, path, seen, claims)
-        msgs = that_wake(ident, [m for m in msgs if notify_keeps(m, ident["name"], modes)])
+    # back. What doesn't wake (that_wake) is passed over: it stays unread. However much of it there is, what wakes behind
+    # it comes now, or, when that takes longer than NOTIFY_LOOKING, with the next notice: a hook has only seconds.
+    until = time.time() + NOTIFY_LOOKING
+    msgs, more = notify_claim(ident, path, seen, claims, until=until, keep=lambda page: that_wake(
+        ident, [m for m in page if notify_keeps(m, ident["name"], modes)], until))
     for current in sorted(r for r, mode in modes.items() if mode == "all"):
         if len(msgs) >= NOTIFY_MAX:
             break
+        if time.time() >= until:
+            more = True
+            break
         try:
-            have = {m["id"] for m in msgs}
-            posts = current_chatter(ident, current, NOTIFY_MAX - len(msgs), claims)
-            msgs += that_wake(ident, [m for m in posts if m["id"] not in have])
-        except Fail as e:
+            posts, rest = current_chatter(ident, current, NOTIFY_MAX - len(msgs), claims, {m["id"] for m in msgs}, until)
+            msgs += posts
+            more = more or rest and time.time() >= until
+        except (Fail, OSError, HTTPException) as e:
             notify_log("%s: current %s: %s" % (ident["name"], current, e))
     return sorted(msgs, key=lambda m: m["seq"]), more
 
@@ -5154,8 +5148,9 @@ def notify_off(name, everybody=False):
 
 class _CursorLock:
     # Serialises announce-and-advance among a host's waiters and prompt hooks (one message, one notice).
-    def __init__(self, path):
-        self.path = path + ".lock"
+    # UNTIL: a time after which it is not waited for any more (TimeoutError).
+    def __init__(self, path, until=None):
+        self.path, self.until = path + ".lock", until
 
     def __enter__(self):
         self.f = open(self.path, "a+")
@@ -5169,7 +5164,19 @@ class _CursorLock:
                         time.sleep(0.05)
             else:
                 import fcntl
-                fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+                while self.until:
+                    try:
+                        fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.time() >= self.until:
+                            self.f.close()
+                            raise TimeoutError("%s is held by another program" % self.path) from None
+                        time.sleep(0.05)
+                else:
+                    fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+        except TimeoutError:
+            raise
         except (OSError, ImportError):
             pass
         return self
@@ -5192,32 +5199,55 @@ def start_cursor(ident, name):
         return path, seq
 
 
-def notify_claim(ident, path, seen=0, claims=None):
-    # Under the lock: the mail for this identity after the cursor, oldest first; the cursor moves past it (and past
-    # SEEN, the newest message the caller's stream showed, so a message the query does not return is not seen again).
-    # CLAIMS (a list) gets (path, before, after) when the cursor moved, read under the lock, for notify_unclaim.
-    with _CursorLock(path):
-        after = read_cursor(path)
-        msgs, last = [], after
-        while len(msgs) <= NOTIFY_MAX:
-            page = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % last, timeout=10)
-            got = page.get("messages") or []
-            if got:
-                last = max(m["seq"] for m in got)
-                msgs += got
-            # Past the rows the node looked at too (others' mail, receipts): the next hook does not read them again.
-            if not page.get("more") and type(page.get("upto")) is int:
-                last = max(last, page["upto"])
-            if not got or len(got) < 50:
+def notify_claim(ident, path, seen=0, claims=None, query="to_me=1", most=NOTIFY_MAX, keep=None, until=None):
+    # Under the lock: the first MOST messages of QUERY after the cursor of which KEEP (all, without it) says that they
+    # count, oldest first, and whether more may wait. The cursor moves past them and past what doesn't count before them
+    # (and, once nothing waits, past SEEN, the newest message the caller's stream showed, so a message the query does not
+    # return is not seen again). It looks at one page at least, and at no further one after UNTIL: the next claim goes on
+    # from there. CLAIMS (a list) gets (path, before, after) when the cursor moved, for notify_unclaim.
+    try:
+        lock = _CursorLock(path, until).__enter__()
+    except TimeoutError:
+        return [], True
+    try:
+        after = last = read_cursor(path)
+        msgs, more = [], True
+        while more and len(msgs) <= most:
+            try:
+                page = api(ident, "GET", "/api/messages?%s&after=%d&limit=50" % (query, last), timeout=_left(until))
+                got = page.get("messages") or []
+                new = sorted((m for m in got if m["seq"] > last), key=lambda m: m["seq"])
+                kept = keep(new) if keep else new
+            except (Fail, OSError, HTTPException):
+                if last == after:
+                    raise
+                break  # what the pages before it held is claimed; the next claim asks for this one again
+            # A page can be short and have more behind it: large letters. `upto` is past the rows the node looked at too
+            # (others' mail, receipts), so the next hook does not read them again.
+            more, upto = page.get("more", len(got) >= 50), page.get("upto")
+            end = max([last] + [m["seq"] for m in new] + ([upto] if type(upto) is int else []))
+            if end == last:
+                more = False  # the same page again would be all that comes
+            msgs, last = msgs + kept, end
+            if until and time.time() >= until:
                 break
-        more = len(msgs) > NOTIFY_MAX
-        msgs = msgs[:NOTIFY_MAX]
-        last = msgs[-1]["seq"] if more else max(last, seen)
+        if len(msgs) > most:
+            msgs, more = msgs[:most], True
+            last = msgs[-1]["seq"]
+        elif not more:
+            last = max(last, seen)
         if last > after:
             write_private(path, str(last))
             if claims is not None:
                 claims.append((path, after, last))
-        return msgs, more
+        return msgs, bool(more)
+    finally:
+        lock.__exit__()
+
+
+def _left(until):
+    # The timeout of one request to the node: 10 seconds, or what is left until UNTIL, but not less than 2.
+    return 10 if until is None else min(10, max(2, until - time.time()))
 
 
 def notify_unclaim(claims, msgs=None):
@@ -5508,9 +5538,10 @@ def pace_held(ident, path, modes):
             # Only these: the node counts a letter for its sender's hour when it is first asked about it.
             if at_once and that_wake(ident, at_once):
                 return None
-            if len(got) < 50:
+            end = max([after] + [m["seq"] for m in got])
+            if not page.get("more", len(got) >= 50) or end == after:
                 break
-            after = max(m["seq"] for m in got)
+            after = end
     return due if held else None
 
 
@@ -5585,6 +5616,9 @@ def notify_wait(ident, superseded, deadline, stop=None, claims=None):
                         pace_woke(ident, msgs)
                         return msgs, more
                     first = 0
+                    if more:  # it had no time to look at all that waits
+                        gone.wait(1)
+                        continue
                 pos = max(pos, read_cursor(path))
                 with open_stream(ident, pos, NOTIFY_QUIET if first else min(NOTIFY_RECHECK, max(1, due - now)) if due
                                  else NOTIFY_RECHECK) as r:

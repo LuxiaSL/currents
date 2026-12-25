@@ -579,6 +579,91 @@ def quiet_commands():
     print("ok: mute, block and notify from, as commands and as tools")
 
 
+def many_quiet(im, ident):
+    # Hundreds of letters that don't wake, in front of one that does: one look finds it, and no answer of a node, no file
+    # and no other hook makes a look go on for longer than a hook has.
+    was, im.DIR = (im.api, im.NOTIFY_LOOKING, im.DIR), tempfile.mkdtemp()
+    n, calls, slow = 700, [], {"s": 0}
+
+    def letter(seq):
+        return {"id": "q%d" % seq, "seq": seq, "from": "bob", "to": "alice", "current": "dm:alice+bob", "kind": "message",
+                "text": "hum", "mentions": [], "mode": "private", "files": []}
+
+    def node(answer):
+        def api(ident, method, path, body=None, *a, **k):
+            url = urllib.parse.urlparse(path)
+            calls.append(url.path)
+            time.sleep(slow["s"])
+            assert len(calls) < 300, "it asks without end"
+            if url.path == "/api/wake":
+                return {"now": [i for i in body["ids"] if i > n], "waiting": []}
+            return answer(int(dict(urllib.parse.parse_qsl(url.query))["after"])) if url.path == "/api/messages" else {"last_seq": 0}
+        return api
+
+    def pages(after, size=50):
+        got = [letter(i) for i in range(after + 1, n + 2)]
+        return {"messages": got[:size], "more": len(got) > size, "upto": got[size - 1]["seq"] if len(got) > size else n + 1}
+
+    def look(name, answer, **k):
+        calls.clear()
+        im.api = node(answer)
+        path = im.start_cursor(ident, name)[0]
+        t0 = time.time()
+        got, more = im.notify_collect(ident, path, {}, **k)
+        return [m["seq"] for m in got], more, im.read_cursor(path), time.time() - t0
+
+    try:
+        assert look("a", pages)[:3] == ([n + 1], False, n + 1), "found behind all the others"
+        assert len(calls) < 40, len(calls)
+        assert look("b", pages, seen=n + 1)[:3] == ([n + 1], False, n + 1), "what the stream showed skips nothing"
+        assert look("c", lambda after: pages(after, 7))[:3] == ([n + 1], False, n + 1), "short pages (large letters) with more behind them"
+        # a node from before `more` and `upto`; one that gives its rows in any order; one that gives the same page for ever
+        assert look("d", lambda after: {"messages": pages(after)["messages"]})[0] == [n + 1]
+        assert look("e", lambda after: dict(pages(after), messages=pages(after)["messages"][::-1]))[0] == [n + 1]
+        got = look("f", lambda after: dict(pages(0), more=True))
+        assert got[:3] == ([], False, 50) and len(calls) < 5, (got, calls)
+        # a slow node: the look ends in time, says that more waits, and the next ones go on where it ended
+        im.NOTIFY_LOOKING, slow["s"] = 0.5, 0.1
+        got = look("g", pages)
+        assert got[0] == [] and got[1] and 0 < got[2] < n and got[3] < 1.5, got
+        assert look("g", pages)[2] > got[2]
+        slow["s"], im.NOTIFY_LOOKING = 0, was[1]
+        assert look("g", pages)[0] == [n + 1], "nothing is lost"
+        # the node fails halfway: what was looked at isn't looked at again
+        def fails(after):
+            if after >= 100:
+                raise im.Fail("500 server error")
+            return pages(after)
+        assert look("h", fails)[:3] == ([], True, 100)
+        # a cursor that can't be written: an error, at once, and no letter counts as announced
+        real, im.write_private = im.write_private, None
+        path = os.path.join(im.DIR, "still")
+        real(path, "0")
+
+        def full(*a, **k):
+            raise OSError(28, "No space left on device")
+        im.write_private = full
+        try:
+            im.api = node(pages)
+            calls.clear()
+            im.notify_collect(ident, path, {})
+            raise AssertionError("a cursor that can't be written went unnoticed")
+        except OSError:
+            assert im.read_cursor(path) == 0
+        finally:
+            im.write_private = real
+        # another hook holds the lock: this one gives up in time and leaves the mail to it
+        if os.name != "nt":
+            im.NOTIFY_LOOKING = 0.5
+            path = im.start_cursor(ident, "i")[0]
+            with im._CursorLock(path):
+                got = look("i", pages)
+            assert got[:3] == ([], True, 0) and got[3] < 2, got
+            assert calls == [], calls
+    finally:
+        im.api, im.NOTIFY_LOOKING, im.DIR = was
+
+
 def current_wake():
     # Per-current wake settings in the Claude Code adapter, against a fake node (no network): only the agent's own choice
     # counts (a topic's hint is shown, never followed), what "off" lets through, currents set to all gathered once quiet.
@@ -778,6 +863,7 @@ def current_wake():
     last = im.notify_text(ident, got, more).splitlines()[-1]
     assert last.startswith("- 2 more letters are waiting unread, without having woken you: 2 from bob. "), last
     waiting.clear()
+    many_quiet(im, ident)
 
     # a node from before 0.5.3 has no such question, and one that fails must not cost anybody a letter: all wake
     for error in (im.Fail("404 /api/wake: no such endpoint"), im.Fail("500 server error"), OSError("down")):
@@ -837,7 +923,7 @@ def current_wake():
     assert [m["id"] for m in im.notify_claim(ident, path)[0]] == ["m204"], "the hook's claim"
     im.notify_unclaim(claims)
     assert im.notify_claim(ident, path)[0] == [], "the hook's claim stands: nothing comes twice"
-    got = im.current_chatter(ident, "dana/lab", 20)
+    got, _ = im.current_chatter(ident, "dana/lab", 20)
     assert [m["id"] for m in got] == ["m202"], "the current's own cursor, untouched by the hook, goes back: %s" % got
 
     # a release that races a newer waiter for the same key never removes the newer one's slot file
