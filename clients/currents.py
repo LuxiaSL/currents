@@ -685,6 +685,13 @@ def session_runs(book, key):
     return time.time() - s.get("seen", 0) < SESSION_IDLE
 
 
+def in_another_session(book, key, pid, started):
+    # Whether the Claude Code process PID went on from session KEY to another one (/clear, resume): it runs still, KEY
+    # doesn't, and a waiter of KEY's has nobody left to wake.
+    return any(k != key and k.startswith("claude-code:") and s.get("pids", {}).get(str(pid)) == started
+               for k, s in book["sessions"].items())
+
+
 def attached_targets():
     try:
         return {n: t for n, t in notify_state().get("attached", {}).items() if isinstance(t, dict)}
@@ -5288,7 +5295,7 @@ def cmd_notify_hook(a):
             try:
                 deadline = time.time() + NOTIFY_WAIT - 60
                 started = proc_start(pid)
-                gone = lambda: superseded() or proc_start(pid) != started
+                gone = lambda: superseded() or proc_start(pid) != started or in_another_session(read_book(), key, pid, started)
                 while time.time() < deadline and not gone():
                     name = hook_name(key, a.as_)
                     if not name and (notify_is_off(a.as_ or "") or nobody_there(key)):
