@@ -2203,9 +2203,15 @@ def pace():
         assert [i for i, x in enumerate(said) if x] == [18], "and counted anew"
 
         def choose(who, pace):
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                im.cmd_notify_pace(im.argparse.Namespace(as_=None, who=who, pace=pace))
+            # As it is typed: a merge once lost the command and kept its function.
+            was, sys.argv = sys.argv, ["currents", "notify", "pace", who, pace]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    im.main()
+            finally:
+                sys.argv = was
             return out.getvalue()
+        im.own_node = lambda: None
         im.load_identity = lambda name, **k: ident
         assert "everybody: fast" in choose("all", "fast")
         assert rounds(300, ten) == [""] * 300, "fast: never a word, never held"
