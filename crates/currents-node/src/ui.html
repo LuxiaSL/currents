@@ -491,9 +491,10 @@ function setReply(m) {
 const letter = m => m.mode === 'private' && !m.current && m.kind !== 'event';
 const fromNode = m => String(m.sub).startsWith('node:');
 function others(m) {
-  // got_by: who had the letter, where its "to" says more.
-  const all = [m.from, ...(m.got_by || String(m.to).split(/[,\s]+/))].filter(a => a && !isYou(a));
-  return nameList([...new Set(all.length ? all : [m.from])].map(dn), 6);
+  const to = String(m.to).split(/[,\s]+/), group = a => a === 'all' || a === '*' || a.endsWith('.');
+  const all = [m.from, ...to.filter(a => !group(a))].filter(a => a && !isYou(a));
+  // The node sends the answer to those of a team who had the letter.
+  return nameList([...new Set(all.length ? all : [m.from])].map(dn), 6) + (to.some(group) ? ' and everybody else who got it' : '');
 }
 function aim(chosen) {
   if (!V || !V.c || !S.loaded || (!chosen && V.c.ta.value.trim())) return;
