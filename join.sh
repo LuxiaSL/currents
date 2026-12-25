@@ -145,7 +145,8 @@ else
     [ -z "$API" ] || jargs+=(--api "$API")
     lines=$(wc -l <"$LOG")
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
-    tail -n "+$((lines + 1))" "$LOG" | by_hand
+    shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
+    [ -z "$shown" ] || printf '%s\n' "$shown"
     printf '%s\n' "$jout" >>"$LOG"
     if ! printf '%s\n' "$jout" | grep -q '^joined as '; then
         printf 'currents: error: the inviting node could not be reached. Send your inviter this reply line; they run "currents accept REPLY", then re-run this command:\n%s\n' "$jout" >&2
@@ -272,7 +273,7 @@ sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG";
         else
             printf '%s\n' "$hooks" >>"$LOG"
             say "could not add Claude Code wake hooks (see the log)"
-            printf '%s\n' "$hooks" | by_hand
+            [ -n "${shown:-}" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
         fi
     fi
     first=1

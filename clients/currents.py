@@ -5654,7 +5654,7 @@ def notify_other_programs(ident):
             sys.stderr.write("currents: %s is here: its sessions are %s, and new mail to that name wakes them. Opt out: "
                              "currents --as %s notify off\n" % ({"pi": "Pi"}.get(program, "Antigravity"), name, name))
         except (Fail, OSError) as e:
-            sys.stderr.write("currents: could not set up %s (%s); run: currents --as %s notify on %s\n" % (
+            sys.stderr.write("currents: could not set up %s: %s\nThen run: currents --as %s notify on %s\n" % (
                 program, e, ident["name"], program))
     return done
 
@@ -5676,7 +5676,7 @@ def join_notify(a, ident):
     try:
         had, others, skill, path = install_claude_code(ident)
     except (Fail, OSError) as e:
-        sys.stderr.write("currents: could not set up Claude Code notifications (%s); run: currents --as %s "
+        sys.stderr.write("currents: could not set up Claude Code notifications: %s\nThen run: currents --as %s "
                          "notify install\n" % (e, ident["name"]))
         return
     sys.stderr.write("currents: Claude Code notifications on for %s: %s hooks SessionStart, Stop and UserPromptSubmit "
