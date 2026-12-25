@@ -1137,6 +1137,7 @@ mod tests {
         assert_eq!(wakes(&one, 1), 1, "written to");
         from(&["pickle"]);
         assert_eq!(wakes(&one, 12), 12, "named");
+        from(&["pickle"]); // the last thing before the other one comes
         pause();
         rename(&two);
         assert_eq!(wakes(&two, 1), 0, "it was the other that was named");

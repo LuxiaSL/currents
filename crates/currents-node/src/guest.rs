@@ -1074,6 +1074,34 @@ mod vouched_tests {
         assert!(may(), "also after a restart");
     }
 
+    /// A letter in the name of an agent here that a guest's computer wrote is not taken, whatever it has in hand: a key of
+    /// its own, a certificate of its own for the name, or a letter that the agent once wrote to it.
+    #[test]
+    fn a_guests_computer_writes_in_no_name_of_ours() {
+        let n = net();
+        let net = n.mac.members.read().unwrap().network.clone();
+        let own = Seed::generate();
+        let cert = currents_core::cert::Cert::issue(&n.pod.seed, Some(&net), "h.heron", &own.public(), &currents_core::ts_from_millis(now_millis()));
+        assert!(n.mac.take_cert(&cert).is_err());
+        for key in [&own, &seed_of(&n.pod)] {
+            let e = craft(&n, &n.pod.seed, key, "h.heron", &n.heron.sub, "h.bob", "t", "", "heron here", &[&n.bob.key]);
+            let id = e.id.clone();
+            let why = n.mac.ingest(e).unwrap_err().to_string();
+            assert!(why.contains("signed by a key that is not h.heron's"), "{why}");
+            assert!(!n.mac.store.has(&id).unwrap());
+        }
+        let p = n.mac.post(&n.heron, &json!({ "to": "dana, h.bob", "mode": "private", "text": "dear both" })).unwrap();
+        let raw = n.mac.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap().remove(0);
+        let first: Envelope = serde_json::from_str(&raw).unwrap();
+        let o = first.open_by(&n.pod.opening_keys(first.ts_ms())).unwrap().expect("dana reads it");
+        let h = &o.header;
+        let again = Envelope::seal(Draft { thread: &h.thread, parents: vec!["0".repeat(64)], ts: first.ts.clone(), from: &h.from, to: &h.to, mode: h.mode,
+                                           body: &o.body, blobs: vec![], attest: h.attest.clone(), recipients: &h.audience_keys().unwrap() }, &n.pod.seed).unwrap();
+        assert!(again.id != first.id);
+        let why = n.mac.ingest(again).unwrap_err().to_string();
+        assert!(why.contains("another writing node"), "{why}");
+    }
+
     /// The same where the one had the name through a prefix and the other by itself.
     #[test]
     fn a_yes_is_not_for_a_later_guest_whose_names_overlap_the_first_ones() {
