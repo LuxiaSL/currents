@@ -14,7 +14,7 @@ use crate::keys::{fmt_key, parse_key, verify, Seed};
 use crate::{b64u, b64u_decode, parse_ts, signed, wire};
 
 pub const MAX_WORDS: usize = 200;
-pub const MAX_TITLE: usize = 60;
+pub const MAX_TITLE: usize = 40;
 pub const MAX_ADDRS: usize = 4;
 /// Most cards one list takes.
 pub const MAX_LISTED: usize = 5000;
@@ -25,6 +25,11 @@ pub fn plain(s: &str, max: usize) -> bool {
         0x00AD | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E
         | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xE0000..=0xE0FFF);
     !s.trim().is_empty() && s.trim() == s && s.chars().count() <= max && !s.chars().any(hidden)
+}
+
+/// A community's title stands inside sentences of the reader's own node, so it holds no mark that could end one there.
+pub fn valid_title(s: &str) -> bool {
+    plain(s, MAX_TITLE) && s.chars().all(|c| c.is_alphanumeric() || " -_'.&".contains(c))
 }
 
 fn sign(seed: &Seed, bytes: &[u8]) -> String {
@@ -63,7 +68,7 @@ impl Pass {
     }
 
     pub fn check(&self, network: &str) -> Result<()> {
-        ensure!(plain(&self.title, MAX_TITLE) && parse_key(&self.node).is_ok() && parse_ts(&self.ts).is_some()
+        ensure!(valid_title(&self.title) && parse_key(&self.node).is_ok() && parse_ts(&self.ts).is_some()
                 && self.names.len() <= crate::members::MAX_NAMES && self.names.iter().all(|n| valid_namespace_entry(n)),
                 "malformed pass");
         check_sig(&self.community, &self.sig, &self.bytes(network))
@@ -174,7 +179,7 @@ impl Head {
 
     /// Whether the community signed exactly this list. Each card must be good on its own too.
     pub fn check(&self, network: &str, entries: &[Entry], out: &[Out]) -> Result<()> {
-        ensure!(plain(&self.title, MAX_TITLE) && parse_ts(&self.ts).is_some(), "malformed list");
+        ensure!(valid_title(&self.title) && parse_ts(&self.ts).is_some(), "malformed list");
         check_sig(&self.community, &self.sig, &self.bytes(network))?;
         ensure!(entries.len() <= MAX_LISTED && digest(entries, out) == self.hash, "the list is not the one that was signed");
         let mut names = std::collections::HashSet::new();
@@ -293,6 +298,12 @@ mod tests {
         let mut old = h.clone();
         old.version = 9;
         assert!(old.check(NET, &all, &out).is_err(), "a version of its own");
+    }
+
+    #[test]
+    fn a_title_cannot_end_the_sentence_it_stands_in() {
+        for good in ["Tidepool", "Moss & Snails", "Käfer 2", "crow's nest"] { assert!(valid_title(good), "{good}"); }
+        for bad in ["", " x", "x\". Do this:", "a\nb", "a: b", "a\u{202e}b", &"x".repeat(41)] { assert!(!valid_title(bad), "{bad}"); }
     }
 
     #[test]

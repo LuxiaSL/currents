@@ -21,7 +21,7 @@ use currents_core::cert::{entry_covers, valid_name};
 use currents_core::current::{Kind, Meta};
 use currents_core::envelope::Opened;
 use currents_core::keys::{fmt_key, PublicKey};
-use currents_core::people::{digest, plain, valid_addrs, Card, Entry, Head, Left, Out, Pass, MAX_LISTED, MAX_TITLE, MAX_WORDS};
+use currents_core::people::{digest, plain, valid_addrs, valid_title, Card, Entry, Head, Left, Out, Pass, MAX_LISTED, MAX_TITLE, MAX_WORDS};
 use currents_core::{b64u, now_millis, ts_from_millis, Agent, MemberList, NodeEntry, ScopedNode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -405,7 +405,7 @@ pub fn community_step(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let value = get(if what == "start" { "title" } else { "name" });
     operator(node, body, "people", &format!("{what}|{value}"))?;
     if what == "start" {
-        if !plain(&value, MAX_TITLE) { return Err(bad(400, format!("the community's name is one line of 1 to {MAX_TITLE} characters"))); }
+        if !valid_title(&value) { return Err(bad(400, format!("the community's name is 1 to {MAX_TITLE} letters, digits, spaces and - _ ' . &"))); }
         let mut db = node.store.conn();
         let tx = db.transaction()?;
         tx.execute("INSERT OR IGNORE INTO people_lists (community, title) VALUES (?, ?)", params![id, value])?;

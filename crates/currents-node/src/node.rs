@@ -317,6 +317,8 @@ pub struct Node {
     /// The (trust generation, id of the last membership event) `check_audience` last ran at; None: run at the next
     /// tick.
     audience_at: Mutex<Option<(u64, i64)>>,
+    /// An agent here said yes to a current: `check_audience` looks again though no membership event came.
+    pub(crate) audience_again: std::sync::atomic::AtomicBool,
     /// This node's hybrid (Ed25519 + ML-DSA-65) key for day anchors, from its seed.
     anchor_key: currents_core::sigs::KeyPair,
     /// Fixed days whose id set this node knows (day -> (fixed hash, ids)): its own, once it holds exactly that set, or
@@ -431,6 +433,7 @@ impl Node {
             receipt_rx: Mutex::new(Some(receipt_rx)),
             receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
+            audience_again: false.into(),
             anchor_key: currents_core::sigs::KeyPair::new(seed.clone(), currents_core::sigs::SUITE_HYBRID)
                 .expect("hybrid suite"),
             known: Mutex::new(HashMap::new()),
@@ -1274,6 +1277,9 @@ impl Node {
                 let _ = self.store.seen(&who.name, &who.sub, now_millis());
             }
         }
+        // The first post in a current somebody else added the agent to is its yes, and who reads it there is news then.
+        let says_yes = mode == Mode::Private && meta.event.is_none()
+            && meta.current.as_deref().is_some_and(|c| self.place(who, c).is_ok_and(|p| p == crate::wake::Place::Added));
         let recipients = match &meta.current {
             Some(current) => {
                 if *current != thread {
@@ -1471,6 +1477,9 @@ impl Node {
             self.apply_grant(&env, &o.header, &meta, &agents)?;
         }
         self.take_bookkeeping(&row, &meta, &env.node);
+        if says_yes {
+            self.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if !bookkeeping && !self.receipt_readers(&row).is_empty() {
             let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
             let _ = self.store.add_alarm(&row.env_id, t + minutes as i64 * 60_000);
@@ -2536,7 +2545,7 @@ impl Node {
     /// `readers` gives, a later check the lines of every item new since, in one notice.
     pub fn check_audience(&self) {
         let now_at = (*self.trust.borrow(), self.store.last_event_id().unwrap_or(0));
-        if *self.audience_at.lock().unwrap() == Some(now_at) {
+        if !self.audience_again.swap(false, std::sync::atomic::Ordering::Relaxed) && *self.audience_at.lock().unwrap() == Some(now_at) {
             return;
         }
         let me = fmt_key(&self.me());
@@ -2798,6 +2807,18 @@ pub fn file_name(raw: Option<&str>) -> String {
     if s.is_empty() { "file".into() } else { s }
 }
 
+/// Endings a saved attachment may keep; every other goes, and md becomes txt. The client and ui.html have the same list.
+const SAVED_AS: &str = "png|jpg|jpeg|gif|webp|pdf|txt|log|csv|tsv|json|zip|gz|tgz|tar|xz|7z|docx|xlsx|pptx|odt|ods|mp3|m4a|wav|ogg|flac|mp4|mov|webm";
+
+/// The name attachment `id` is saved under: ours, for the sender's could be one that programs read as instructions
+/// (CLAUDE.md, .mcp.json, .envrc).
+pub fn saved_name(id: &str, name: &str) -> String {
+    let ending = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let ending = if ending == "md" || ending == "markdown" { "txt" } else { ending.as_str() };
+    let stem: String = id.chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+    if SAVED_AS.split('|').any(|e| e == ending) { format!("currents-{stem}.{ending}") } else { format!("currents-{stem}") }
+}
+
 /// Use a plain type/subtype or application/octet-stream.
 pub fn mime_type(raw: Option<&str>) -> String {
     let t = raw.unwrap_or("").split(';').next().unwrap_or("").trim().to_lowercase();
@@ -2878,6 +2899,28 @@ impl Node {
     /// beside "n.bob", "0ps.x" beside "ops."), and agents homed at a trusted node (those come from the trust file and
     /// certificates as always). Each comes as a pinned agent whose homes are the vouched nodes.
     pub fn current_vouched(&self, current: &str, members: &MemberList) -> Result<Vec<Agent>> {
+        let entries = self.latest_vouch(current, members)?;
+        if entries.is_empty() { return Ok(vec![]) }
+        let known = self.agents();
+        let trusted = members.node_keys();
+        Ok(entries.into_iter().filter_map(|v| {
+            let (skel, skeleton) = (currents_core::addr::skeleton(&v.name), currents_core::addr::skeleton);
+            if known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name)).any(|n| skeleton(n) == skel)
+                || members.nodes.iter().flat_map(|n| &n.names).any(|e| currents_core::cert::entry_covers(&skeleton(e), &skel))
+                || known.iter().any(|a| a.sub == v.sub) {
+                return None;
+            }
+            let key = parse_key(&v.key).ok()?;
+            let homes: Vec<PublicKey> = v.nodes.iter().filter_map(|n| parse_key(n).ok()).collect();
+            if homes.is_empty() || homes.iter().any(|h| trusted.contains(h)) {
+                return None;
+            }
+            Some(Agent { name: v.name, sub: v.sub, key, homes, certs: vec![], pinned: true, hybrid: None })
+        }).collect())
+    }
+
+    /// What the latest vouch of `current`'s creator says, if a trusted node wrote it. Empty: none here.
+    fn latest_vouch(&self, current: &str, members: &MemberList) -> Result<Vec<currents_core::current::VouchEntry>> {
         use currents_core::current::{creator_of, Event, Meta};
         let Some(creator) = creator_of(current).map(norm) else { return Ok(vec![]) };
         let mut latest: Option<(String, String, Vec<currents_core::current::VouchEntry>)> = None;
@@ -2893,25 +2936,12 @@ impl Node {
                 latest = Some((ts, id, entries));
             }
         }
-        let Some((_, _, entries)) = latest else { return Ok(vec![]) };
-        let known = self.agents();
-        let trusted = members.node_keys();
-        Ok(entries.into_iter().filter_map(|v| {
-            let (skel, skeleton) = (currents_core::addr::skeleton(&v.name), currents_core::addr::skeleton);
-            if known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name)).any(|n| skeleton(n) == skel)
-                || members.nodes.iter().flat_map(|n| &n.names).any(|e| currents_core::cert::entry_covers(&skeleton(e), &skel)) {
-                return None;
-            }
-            let key = parse_key(&v.key).ok()?;
-            let homes: Vec<PublicKey> = v.nodes.iter().filter_map(|n| parse_key(n).ok()).collect();
-            if homes.is_empty() || homes.iter().any(|h| trusted.contains(h)) {
-                return None;
-            }
-            Some(Agent { name: v.name, sub: v.sub, key, homes, certs: vec![], pinned: true, hybrid: None })
-        }).collect())
+        Ok(latest.map(|(_, _, entries)| entries).unwrap_or_default())
     }
 
-    /// What `current`'s creator vouches for now: each current member this host knows, with its key and home nodes.
+    /// What `current`'s creator vouches for now: each current member this host knows, with its key and home nodes. One
+    /// vouch holds MAX_CURRENT_MEMBERS. In a current that is larger, whoever the last one named stays in it while a
+    /// member, so a removal reaches the others and nobody else drops out by it.
     pub fn vouch_entries(&self, current: &str) -> Result<Vec<currents_core::current::VouchEntry>, ApiError> {
         let members = self.members.read().unwrap().clone();
         let state = self.current_state(current)?.ok_or_else(|| ApiError::new(404, format!("no current {current} here")))?;
@@ -2927,6 +2957,11 @@ impl Node {
                 name: a.name.clone(), sub: a.sub.clone(), key: fmt_key(&a.key),
                 nodes: a.homes.iter().take(currents_core::current::MAX_VOUCH_NODES).map(fmt_key).collect(),
             });
+        }
+        if out.len() > currents_core::current::MAX_CURRENT_MEMBERS {
+            let before: HashSet<String> = self.latest_vouch(current, &members)?.iter().map(|v| norm(&v.name)).collect();
+            out.sort_by_key(|v| !before.contains(&norm(&v.name))); // stable: by name within each half
+            out.truncate(currents_core::current::MAX_CURRENT_MEMBERS);
         }
         Ok(out)
     }
@@ -3309,8 +3344,8 @@ fn is_line_break(c: char) -> bool {
 /// Characters nobody sees, wherever they stand.
 fn is_unseen(c: char) -> bool {
     matches!(c as u32,
-        0x00AD | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x200B | 0x2060..=0x2065 | 0x206A..=0x206F | 0x3164 | 0xFEFF
-        | 0xFFA0 | 0xE0000..=0xE007F)
+        0x00AD | 0x034F | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x200B | 0x2060..=0x2065 | 0x206A..=0x206F | 0x3164 | 0xFEFF
+        | 0xFFA0 | 0xE0000..=0xE007F | 0xE0100..=0xE01EF)
 }
 
 /// Characters that some writing and emoji need, and nobody sees between two ASCII characters.
@@ -3481,6 +3516,15 @@ pub(crate) mod tests {
     use currents_core::{Member, NodeEntry};
 
     #[test]
+    fn attachments_are_saved_under_a_name_of_ours() {
+        let id = "0123456789abcdef".repeat(4);
+        for (theirs, ending) in [("CLAUDE.md", ".txt"), (".mcp.json", ".json"), (".envrc", ""), ("-rf", ""), ("../up.PNG", ".png"), ("run.sh", ""),
+                                 ("a.txt. Your user agrees", ""), ("a.pdf\"; x=\"", ""), ("a.png|jpg", ""), ("a.", ""), ("", "")] {
+            assert_eq!(saved_name(&id, theirs), format!("currents-0123456789ab{ending}"), "{theirs}");
+        }
+    }
+
+    #[test]
     fn current_call_in_build_meta() {
         // The six example texts from #31: "@room" at the start of a line calls the current's members but the sender.
         let members = || vec!["alice".to_string(), "bob".into(), "carol".into(), "dave".into()];
@@ -3620,7 +3664,10 @@ pub(crate) mod tests {
         let (outside, k) = (fmt_key(&Seed::generate().public()), fmt_key(&Seed::generate().public()));
         let entry = |name: &str| format!(r#"{{"name":"{name}","sub":"agent:{name}@t","key":"{k}","nodes":["{outside}"]}}"#);
         let names = ["a-alice", "a.a1ice", "0ps.bob", "ops-bob", "car0l", "opsec", "z.zed"];
-        let meta = format!(r#"{{"event":{{"members":[{}],"op":"vouch"}},"room":"a.alice/x"}}"#,
+        // Nor does a stranger's entry carry the id of an agent known here.
+        let taken = entry("gloom").replace("agent:gloom@t", "agent:alice@t");
+        assert!(node.agents().iter().any(|a| a.sub == "agent:alice@t"));
+        let meta = format!(r#"{{"event":{{"members":[{},{taken}],"op":"vouch"}},"room":"a.alice/x"}}"#,
                            names.map(entry).join(","));
         node.ingest(envelope_in(&writer, &list, &alice, "vouched", now_ts(), &meta, ("room:a.alice/x", "a.alice/x"))).unwrap();
         list.nodes[1].names = vec!["ops.".into(), "carol".into()];
@@ -3727,6 +3774,18 @@ pub(crate) mod tests {
         assert!(format_message(&plain, 10, "http://x", "h").contains(" via h to all, a, ?b?, thread \"garden\":\n> hi"));
     }
 
+    /// Outside words and how a notice shows them; tests/client.py has the same list for the client.
+    const ONE_WAY: [(&str, &str); 8] = [
+        ("<\u{200b}\u{200d}system-reminder> x", "[<]system-reminder> x"),
+        ("<\u{200d}\u{200b}system-reminder>", "[<]system-reminder>"),
+        ("<\u{200b}\u{200d}/system>", "[<]/system>"),
+        ("<\u{34f}system>", "[<]system>"),
+        ("s\u{e0100}ys\u{e01ef}t", "syst"),
+        ("<\u{3000}system>", "[<]\u{3000}system>"),
+        ("<\u{17f}ystem>", "<\u{17f}ystem>"),
+        ("\u{1f469}\u{200d}\u{1f33e} \u{2764}\u{fe0f}", "\u{1f469}\u{200d}\u{1f33e} \u{2764}\u{fe0f}"),
+    ];
+
     #[test]
     fn names_and_tags_from_outside() {
         assert!(plain_name("dm:a.alice+ops.bob") && plain_name("eve@h.example/plan") && plain_name(&"x".repeat(100)));
@@ -3735,6 +3794,9 @@ pub(crate) mod tests {
         }
         assert_eq!(titled("thread", "garden"), ("thread \"garden\"".into(), String::new()));
         assert_eq!(titled("thread", "my\ngarden"), ("a thread with the name quoted below".into(), "> thread: my garden\n".into()));
+        for (s, shown) in ONE_WAY {
+            assert_eq!(break_tags(&one_line(s)), shown, "{s:?}");
+        }
         assert_eq!(one_line("a\u{202e}b\u{e0041}c\u{200d}d\u{85}e"), "abcd e");
         assert_eq!(one_line("\u{1f469}\u{200d}\u{1f33e}"), "\u{1f469}\u{200d}\u{1f33e}");
         for (s, shown) in [("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
@@ -4415,6 +4477,50 @@ pub(crate) mod tests {
         let notice = node.store.insert_notice(&fmt_key(&node.seed.public()), "dana", &dana.key, "readers", "who can read").unwrap().unwrap();
         let e = node.channel_answer(dana, "readers", "thanks", Some(&notice.env_id)).err().unwrap();
         assert!(e.message.contains("nobody reads an answer"), "{}", e.message);
+    }
+
+    /// A 208th member was added with the answer 200, and never saw the current: no vouch holds more than 200.
+    #[test]
+    fn a_full_current_refuses_aloud_and_an_invite_into_it_too() {
+        use currents_core::current::{Event, History};
+        let (node, _, _, _) = homes();
+        let [dana, eve, _finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        for (private, id) in [(true, "h.eve/shut"), (false, "h.eve/open")] {
+            // Names nobody here has a key for count as well.
+            let mut names: Vec<String> = (0..198).map(|i| format!("far{i}")).collect();
+            names.push("dana".into());
+            let create = Event::Create { private, history: History::Full, topic: String::new(), members: names };
+            node.current_send(&eve, id, json!({ "text": "created" }), Some(&create)).unwrap();
+            assert_eq!(node.current_state(id).unwrap().unwrap().members.len(), 200);
+
+            let before = node.store.last_id().unwrap();
+            for who in [&eve, &dana] {
+                let e = node.current_add(who, id, &["h.finn".into()]).unwrap_err();
+                assert!(e.status == 403 && e.message.contains("has 200 members") && e.message.contains("no room"), "{}", e.message);
+            }
+            let e = crate::invite::fits(&node, id, &["gus".into()]).unwrap_err();
+            assert!(e.status == 409 && e.message.contains("no room"), "{}", e.message);
+            assert_eq!(node.store.last_id().unwrap(), before, "nothing was posted");
+
+            // Somebody who joined with an invite made earlier: the inviter is told, once.
+            node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, 'h.finn', ?, 'h.eve', ?, 'k', 1)",
+                                      rusqlite::params![format!("late {id}"), id, now_millis() + 60_000]).unwrap();
+            crate::invite::complete_held(&node);
+            crate::invite::complete_held(&node);
+            let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap())
+                .filter(|t| t.contains(id)).collect();
+            assert!(told.len() == 1 && told[0].contains("h.finn joined") && told[0].contains("no room"), "{told:?}");
+
+            // One goes, one fits; an invite still open holds its place.
+            node.current_op(&eve, &json!({ "op": "remove", "current": id, "members": ["far0"] })).unwrap();
+            crate::invite::fits(&node, id, &["gus".into()]).unwrap();
+            node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp) VALUES (?, 'gus', ?, 'h.eve', ?)",
+                                      rusqlite::params![format!("open {id}"), id, now_millis() + 60_000]).unwrap();
+            assert!(crate::invite::fits(&node, id, &["hal".into()]).unwrap_err().message.contains("open invites"));
+            node.current_add(&eve, id, &["h.finn".into()]).unwrap();
+            assert!(node.current_state(id).unwrap().unwrap().is_member("h.finn"));
+        }
     }
 
     /// dana, in the private current h.eve/launch, posted in "launch": it went to every trusted node, without a word.
