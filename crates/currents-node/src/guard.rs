@@ -57,6 +57,8 @@ const ALL: &str = "all";
 const GUESTS: &str = "guests";
 /// Whose part a guest's computer takes that nobody here invited, or that was put out (`part_of`).
 const OTHERS: &str = "others";
+/// The part of all computers that are no longer trusted or vouched for here (`guard_gone`), for KEPT_MS.
+const GONE: &str = "gone";
 /// The row of `guard_room` that remembers what was said of the disk.
 const DISK: &str = "disk";
 const THREAD: &str = "storage";
@@ -78,6 +80,8 @@ pub fn init(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS guard_wakes_held ON guard_wakes (agent, until) WHERE wakes = 0 AND told = 0;
         CREATE TABLE IF NOT EXISTS guard_room (node TEXT PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT 0, most INTEGER,
             warned INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+        -- Since when a computer that has something here is neither trusted nor vouched for any more.
+        CREATE TABLE IF NOT EXISTS guard_gone (node TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS guard_blobs (id TEXT PRIMARY KEY, node TEXT NOT NULL, size INTEGER NOT NULL,
             opened INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS guard_ask (id TEXT PRIMARY KEY, node TEXT NOT NULL, most INTEGER, wanted INTEGER NOT NULL) WITHOUT ROWID;
@@ -336,6 +340,14 @@ impl Store {
         let db = self.read();
         let mut st = db.prepare_cached("SELECT node, bytes, most FROM guard_room")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// The computers that are gone from here, and since when.
+    fn gone(&self) -> Result<HashMap<String, i64>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT node, at FROM guard_gone")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -668,10 +680,18 @@ impl Node {
         let (me, each, free) = (fmt_key(&self.me()), self.store.rooms()?, self.free_disk());
         let others = || each.iter().filter(|(k, _)| **k != me && ![ALL, GUESTS, DISK].contains(&k.as_str()));
         let all: i64 = others().map(|(_, r)| r.0).sum();
+        // What computers left here that are gone takes no room from those that are here. It has a part of its own for a while,
+        // so that nobody gets more by bringing in one computer after the other.
+        let (gone, forgotten) = (self.store.gone()?, now_millis() - KEPT_MS);
         let mut guests: HashMap<String, i64> = members.scoped.iter().filter(|s| each.get(&s.key).is_none_or(|r| r.1.is_none()))
             .map(|s| (s.key.clone(), 0)).collect();
         for (k, r) in others().filter(|(k, r)| r.1.is_none() && parse_key(k).is_ok_and(|k| self.is_guest(members, &k))) {
-            *guests.entry(part_of(members, k)).or_default() += r.0;
+            let part = match gone.get(k) {
+                Some(at) if *at < forgotten => continue,
+                Some(_) => GONE.to_string(),
+                None => part_of(members, k),
+            };
+            *guests.entry(part).or_default() += r.0;
         }
         let set = |key: &str| each.get(key).and_then(|r| r.1);
         let free = free.unwrap_or(u64::MAX);
@@ -835,7 +855,10 @@ impl Node {
         here.extend(self.vouched_agents(&members).iter().flat_map(|a| a.homes.iter().map(fmt_key)));
         let freed = self.store.give_back(|_, node, _| !here.contains(node))?;
         if freed > 0 { tracing::info!("{} of attachments nobody had opened deleted: their computers are no longer trusted here", size(freed)); }
-        let db = self.store.conn();
+        let (db, here) = (self.store.conn(), serde_json::to_string(&here)?);
+        db.execute("DELETE FROM guard_gone WHERE node IN (SELECT value FROM json_each(?))", [&here])?;
+        db.execute("INSERT OR IGNORE INTO guard_gone (node, at) SELECT node, ?1 FROM guard_room WHERE node NOT IN (?2, ?3, ?4)
+            AND node NOT IN (SELECT value FROM json_each(?5))", params![now_millis(), ALL, GUESTS, DISK, here])?;
         db.execute("DELETE FROM guard_wakes WHERE at < ?", [now_millis() - KEPT_MS])?;
         db.execute("DELETE FROM guard_rules WHERE until > 0 AND until < ?", [now_millis()])?;
         Ok(())
@@ -1209,6 +1232,21 @@ mod tests {
         assert_eq!((r.guests.len(), r.guests[OTHERS]), (2, 4000 * MIB));
         assert!(!node.fits(&brought[0], MIB, &members, false).unwrap(), "they have taken what is free for all");
         assert!(node.fits(&b.public(), 200 * MIB, &members, false).unwrap(), "the invited one still has room");
+
+        // They are gone: what they left takes no room from the next ones, and after a month it doesn't count at all.
+        node.guard_upkeep().unwrap();
+        let r = node.room(&members).unwrap();
+        assert_eq!((r.guests.get(OTHERS), r.guests[GONE]), (None, 4000 * MIB));
+        assert!(node.fits(&Seed::generate().public(), 200 * MIB, &members, false).unwrap(), "a new one has room");
+        node.store.conn().execute("UPDATE guard_gone SET at = at - ?", [KEPT_MS + 1]).unwrap();
+        assert_eq!(node.room(&members).unwrap().guests.values().sum::<i64>(), 0);
+        node.members.write().unwrap().scoped.push(ScopedNode { key: fmt_key(&brought[0]), share: vec![] });
+        let list = node.members.read().unwrap().clone();
+        let entry = currents_core::NodeEntry { name: "back".into(), key: fmt_key(&brought[0]), addrs: vec![], names: vec![] };
+        *node.members.write().unwrap() = MemberList { nodes: list.nodes.iter().cloned().chain([entry]).collect(), ..list };
+        node.guard_upkeep().unwrap();
+        let members = node.members.read().unwrap().clone();
+        assert_eq!(node.room(&members).unwrap().guests[&fmt_key(&brought[0])], 40 * MIB, "one that is back counts again");
     }
 
     #[test]
