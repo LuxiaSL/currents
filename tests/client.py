@@ -544,11 +544,17 @@ def current_wake():
     state["member"] = True
     im.accept_saved(ident, {"eve/left": "all"}, {})
     assert len(state["sent"]) == 2, "left before the update, added again later: that needs a new yes"
-    im.api, im.current_info = fake_api, info_was
     kept = im.notify_current_modes(ident)
     im.change_notify_state(lambda s: s["rooms"]["alice"].update({"eve/x": "all"}))
     im.forget_current_mode("alice", "eve/x")
     assert im.notify_current_modes(ident) == kept, "leaving clears that setting alone"
+    im.change_notify_state(lambda s: s["rooms"]["alice"].update({"eve/x": "all"}))
+    im.current_info = lambda ident, current: {"id": current, "member": current != "eve/x", "former": ["alice"] if current == "eve/x" else []}
+    modes = im.notify_current_modes(ident)
+    im.accept_saved(ident, modes, {})
+    assert modes == kept == im.notify_current_modes(ident), "left by another program: its setting goes at the next look"
+    im.api, im.current_info = fake_api, info_was
+    im.change_notify_state(lambda s: s.pop("accepted", None))
     old, new = im.not_accepted({"added_by": "eve"}), im.not_accepted({"added_by": "eve", "wakes": False})
     assert "nothing here wakes you" in new and "nothing here" not in old and "from before 0.5.3" in old, (old, new)
     assert im.tool_command("current_accept", {"current": "eve/x"}) == (["current", "accept", "--", "eve/x"], "")

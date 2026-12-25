@@ -51,7 +51,7 @@ struct Steps {
     left: String,
     /// The last event it wrote itself (a leave or a vouch is none), or that this node wrote to add it.
     own: String,
-    /// The last add by another computer: (time, envelope), who, whether its node is trusted, when it came here (ms).
+    /// The last add by another computer: (time, envelope), who, whether its node is trusted, its row.
     added: Option<((String, String), String, bool, i64)>,
     /// The last add from before the rule by a node trusted in full.
     before: String,
@@ -115,9 +115,9 @@ impl Node {
         Ok(if named { Place::Added } else { Place::Out })
     }
 
-    /// When the rule began here (ms).
-    fn added_since(&self) -> Result<i64> {
-        Ok(self.store.read().query_row("SELECT v FROM settings WHERE k = 'added_since'", [], |r| r.get::<_, String>(0))?.parse()?)
+    /// The last row that was here when the rule began. Rows are numbered as they come, so no clock can make one older.
+    fn rule_after(&self) -> Result<i64> {
+        Ok(self.store.read().query_row("SELECT v FROM settings WHERE k = 'added_after'", [], |r| r.get::<_, String>(0))?.parse()?)
     }
 
     fn trusts_in_full(&self, node: &str) -> bool {
@@ -126,9 +126,9 @@ impl Node {
     }
 
     fn steps(&self, current: &str, name: &str) -> Result<Steps> {
-        let (here, creator, since) = (fmt_key(&self.me()), creator_of(current), self.added_since()?);
+        let (here, creator, last) = (fmt_key(&self.me()), creator_of(current), self.rule_after()?);
         let mut s = Steps::default();
-        for (env, ts, from, raw, node, received) in self.store.event_steps(current)? {
+        for (env, ts, from, raw, node, received, id) in self.store.event_steps(current)? {
             let Some(event) = Meta::parse(&raw).ok().and_then(|m| m.event) else { continue };
             let mine = same(&from, name);
             let names = |l: &[String]| l.iter().any(|m| same(m, name));
@@ -147,11 +147,11 @@ impl Node {
                         s.own = s.own.max(ts);
                         continue;
                     }
-                    if received < since && self.trusts_in_full(&node) {
+                    if id <= last && self.trusts_in_full(&node) {
                         s.before = s.before.max(ts.clone().min(ts_from_millis(received)));
                     }
                     if s.added.as_ref().is_none_or(|a| a.0 < (ts.clone(), env.clone())) {
-                        s.added = Some(((ts, env), from, self.trusts(&node), received));
+                        s.added = Some(((ts, env), from, self.trusts(&node), id));
                     }
                 }
                 _ => {}
@@ -199,11 +199,11 @@ impl Node {
     /// wakes only if the adder's node may write to the agent anyway; what was there before this rule is told quietly.
     /// Somebody who adds it again and again is heard of a few times an hour, with the rest counted in one line.
     pub(crate) fn tell_added(&self, who: &Caller, currents: &[String]) -> Result<()> {
-        let since = self.added_since()?;
+        let last = self.rule_after()?;
         let mut news = Vec::new();
         for current in currents {
             let s = self.steps(current, &who.name)?;
-            let Some((_, by, trusted, received)) = &s.added else { continue };
+            let Some((_, by, trusted, id)) = &s.added else { continue };
             let before = self.told(&who.name, current)?;
             if before.iter().any(|(b, at)| same(b, by) || *at > s.left) || self.place(who, current)? != Place::Added {
                 continue;
@@ -211,7 +211,7 @@ impl Node {
             let Some(state) = self.current_state(current)?.filter(|c| c.is_member(&who.name)) else { continue };
             let others = state.members.keys().filter(|m| !same(m, &who.name) && !same(m, by)).count();
             news.push(Told { line: added_line(current, by, others), current: current.clone(), by: norm(by),
-                             wakes: *trusted && *received >= since });
+                             wakes: *trusted && *id > last });
         }
         for wakes in [true, false] {
             let mut by: BTreeMap<&str, Vec<&Told>> = BTreeMap::new();
@@ -295,7 +295,8 @@ pub(crate) fn init(db: &rusqlite::Connection) -> Result<()> {
                         PRIMARY KEY (agent, thread)) WITHOUT ROWID;
                       CREATE TABLE IF NOT EXISTS added_told (agent TEXT NOT NULL, thread TEXT NOT NULL, adder TEXT NOT NULL,
                         at TEXT NOT NULL, PRIMARY KEY (agent, thread, adder)) WITHOUT ROWID;")?;
-    db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('added_since', ?)", [now_millis().to_string()])?;
+    db.execute("INSERT OR IGNORE INTO settings (k, v) SELECT 'added_after', COALESCE((SELECT seq FROM sqlite_sequence
+                WHERE name = 'messages'), 0)", [])?;
     Ok(())
 }
 
@@ -472,15 +473,21 @@ pub(crate) mod tests {
     fn what_was_there_before_goes_on() {
         let (mac, pod, _ops, bob) = sealed_net();
         let dana = agent(&pod, "dana");
-        let began = |ms: i64| pod.store.conn().execute("UPDATE settings SET v = ? WHERE k = 'added_since'", [ms.to_string()]).unwrap();
-        began(now_millis() + 60_000);
+        // As the update finds the store: without the setting, with the rows of before.
+        let began = || {
+            pod.store.conn().execute("DELETE FROM settings WHERE k = 'added_after'", []).unwrap();
+            init(&pod.store.conn()).unwrap();
+        };
         mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        sync(&mac, &pod);
+        began();
         assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana one"));
         pod.check_audience();
         assert!(pod.store.notices(ADDED_THREAD).unwrap().is_empty());
-        began(now_millis());
-        std::thread::sleep(std::time::Duration::from_millis(5));
         mac.new_current(&bob, "later", &["dana".into()], "", false).unwrap();
+        sync(&mac, &pod);
+        // A clock that was set back makes no add older than it is.
+        pod.store.conn().execute("UPDATE messages SET received = 1000 WHERE thread = 'h.bob/later'", []).unwrap();
         assert!(!says(&mac, &pod, &bob, "h.bob/later", "@dana two") && says(&mac, &pod, &bob, "h.bob/plan", "@dana three"));
         mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
         assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana four"), "adding it once more takes nothing away");
@@ -493,7 +500,7 @@ pub(crate) mod tests {
     fn what_a_guest_did_before_is_told_quietly() {
         let (mac, pod, _ops, bob) = sealed_net();
         pod.members.write().unwrap().scoped.push(currents_core::ScopedNode { key: fmt_key(&mac.me()), share: vec!["dana".into()] });
-        pod.store.conn().execute("UPDATE settings SET v = ? WHERE k = 'added_since'", [(now_millis() + 60_000).to_string()]).unwrap();
+        pod.store.conn().execute("UPDATE settings SET v = '1000000' WHERE k = 'added_after'", []).unwrap();
         mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
         sync(&mac, &pod);
         pod.check_audience();

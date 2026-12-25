@@ -2112,12 +2112,12 @@ impl Store {
         Ok(rows)
     }
 
-    /// `current_events` with the writing node and when each came here: (envelope, time, sender, meta, node, received ms).
-    pub fn event_steps(&self, thread: &str) -> Result<Vec<(String, String, String, String, String, i64)>> {
+    /// `current_events` with the writing node and when each came here: (envelope, time, sender, meta, node, received ms, row).
+    pub fn event_steps(&self, thread: &str) -> Result<Vec<(String, String, String, String, String, i64, i64)>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT env_id, ts, sender, meta, node, received FROM messages WHERE kind = 'event' AND thread = ? \
+        let mut st = db.prepare("SELECT env_id, ts, sender, meta, node, received, id FROM messages WHERE kind = 'event' AND thread = ? \
                                  AND text IS NOT NULL AND meta IS NOT NULL")?;
-        let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }

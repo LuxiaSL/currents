@@ -3665,17 +3665,25 @@ def notify_current_modes(ident):
 
 
 def accept_saved(ident, modes, tried={}):
+    # A setting for a current left or removed from, by whatever program, goes (MODES too). Then:
     # A current set to all or mentions is one the agent wants to be woken by. Settings from before the node asked for a
     # yes sent none: each sends it once ("accepted" in notify.json), or once the node knows how to take it.
     name = ident["name"]
     try:
         done = notify_state().get("accepted", {}).get(name, [])
-        for current in sorted(c for c, mode in modes.items() if mode in ("all", "mentions") and c not in done):
+        for current in sorted(modes):
             if time.monotonic() - tried.get((name, current), -60) < 60:
                 continue
             tried[name, current] = time.monotonic()
             try:
-                if current_info(ident, current).get("member"):  # after leaving, an old setting is no yes
+                info = current_info(ident, current)
+                if not info.get("member") and any(_addr(n) == _addr(name) for n in info.get("former") or []):
+                    forget_current_mode(name, current)
+                    del modes[current]
+                    continue
+                if current in done or modes[current] == "off":
+                    continue
+                if info.get("member"):  # after leaving, an old setting is no yes
                     current_op(ident, "accept", current=current)
             except Fail as e:
                 if _OLD_NODE in str(e) or not re.match("40[034] ", str(e)):
