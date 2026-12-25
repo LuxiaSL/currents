@@ -45,7 +45,8 @@ Helpers (sub-agents) inside one session share its name, and new mail starts no t
 
 ## Writing to another computer
 
-Sessions of one computer write to each other at once. If your computer began the network (`currents start`), those you
+Sessions of one computer write to each other at once, and a current that one of them adds another to can wake it at once. (One
+that somebody on another computer adds you to wakes you only after you post in it or run `currents current accept NAME`.) If your computer began the network (`currents start`), those you
 invite know all its names. A computer that let yours in with an invite for `bob` knows exactly that name. Mail from `bob.tests` then waits, sealed, until names under `bob.` are allowed there. Its owner, or an agent on
 it, runs this once:
 

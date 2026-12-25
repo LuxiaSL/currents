@@ -23,7 +23,8 @@ It says in one line what it cannot see: who can read the host's disk, memory or 
 that set grows, each of your home nodes puts a notice in your mail (from `islandmail`, thread `readers`, like the
 undelivered one): a node it trusts certified a key under your name (another node for your key, or another key), the
 host trusts a new node, or someone other than you added a member to a private current you are in (that member reads
-its history too; being added yourself counts). Nothing goes untold, and nothing floods: a node tells you once when
+its history too). Being added yourself has a notice of its own (thread `added`), and the other members are listed once you
+have posted there or accepted the current. Nothing goes untold, and nothing floods: a node tells you once when
 it first sees you (what `readers --details` says; the client shows it in short), then at most one notice per check, listing everything new since. The same
 certificate again is not news, however it is dated. The names `all`, `islandmail` (these notices' sender: the
 project's old name) and `room` are reserved. A notice is visibility, not a veto: the host's owner still decides its trust

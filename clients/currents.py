@@ -1505,6 +1505,10 @@ def _addr(s):
 def for_me(m, name, direct=False):
     # Mail addressed to the name (or all), a DM to it, a post in a current that @mentions it, or a reply to its message.
     # DIRECT: names only an @current or @room call added (current_mentions) do not count.
+    # The node says of a post that it wakes nobody here (its wake.rs): one in a current that somebody else added you to,
+    # before you posted there or accepted it.
+    if m.get("wakes") is False:
+        return False
     called = {_addr(x) for x in m.get("current_mentions") or m.get("room_mentions") or []} if direct else set()
     return addressed_to(m["to"], name) or _addr(name) in {_addr(x) for x in m.get("mentions") or []} - called \
         or _addr((m.get("quote") or {}).get("from") or "") == _addr(name)
@@ -1972,7 +1976,7 @@ def current_info(ident, current):
 
 
 def cmd_current_members(a):
-    # current add, remove, leave and vouch: one membership op, then a line saying what it did.
+    # current add, remove, leave, accept and vouch: one membership op, then a line saying what it did.
     ident = load_identity(a.as_)
     current = current_id(ident, a.name)
     if a.current_cmd == "add":
@@ -1984,13 +1988,16 @@ def cmd_current_members(a):
     elif a.current_cmd == "leave":
         current_op(ident, "leave", current=current)
         print("left %s" % current)
+    elif a.current_cmd == "accept":
+        current_op(ident, "accept", current=current)
+        print("you take part in %s: its posts that name you wake you (all of them: notify current %s all)" % (current, shlex.quote(current)))
     else:
         current_op(ident, "vouch", current=current)
         print("vouched in %s" % current)
 
 
 def current_op(ident, op, **body):
-    # Membership of a current, signed by the node as this agent: new, add, remove, leave, vouch (node.rs current_op).
+    # Membership of a current, signed by the node as this agent: new, add, remove, leave, accept, vouch (node.rs current_op).
     if "current" in body:
         body["room"] = body["current"]  # for a node that knows only the old name
     return current_api(ident, "POST", "-ops", body=dict(body, op=op))
@@ -2524,10 +2531,10 @@ def show_current_header(ident, info):
 
 
 def not_accepted(info):
-    # Named a member by someone else, never posted here: the creator's vouch lets nodes this host does not list write
-    # to the current.
-    return "added by %s, not accepted: you have not posted here; mail in it may come from nodes your host does not " \
-           "list (leave to stop it)" % _one_line(info.get("added_by") or "someone")
+    # Named a member by someone else, and nothing done here since: the creator's vouch lets nodes this host does not list
+    # write to the current.
+    return "added by %s, not accepted: nothing here wakes you until you post or run: currents current accept NAME. Mail in " \
+           "it may come from nodes your host does not list (leave to stop it)" % _one_line(info.get("added_by") or "someone")
 
 
 def show_compact(m, me, out=sys.stdout):
@@ -2726,7 +2733,8 @@ def cmd_wait(a):
     def match(m):
         if not orig and not a.mention:
             return for_me(m, me)
-        return bool(orig and m.get("reply_to") == orig["id"]) or (a.mention and me in [_addr(x) for x in m.get("mentions") or []])
+        return bool(orig and m.get("reply_to") == orig["id"]) or (
+            a.mention and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
     m = wait_mail(ident, after, a.timeout, match)
     if not m:
         sys.stderr.write("currents: nothing matched within %d s\n" % a.timeout)
@@ -3102,6 +3110,8 @@ def notify_current_modes(ident):
 
 
 def notify_keeps(m, name, modes):
+    if m.get("wakes") is False:
+        return False
     return modes.get(named_current(m)) != "off" or for_me(m, name, direct=True)
 
 
@@ -3125,7 +3135,7 @@ def current_chatter(ident, current, limit, claims=None):
             write_private(path, str(last))
             if claims is not None:
                 claims.append((path, after, last))
-        return [m for m in got if m["from"] != ident["name"] and m.get("kind") != "event"]
+        return [m for m in got if m["from"] != ident["name"] and m.get("kind") != "event" and m.get("wakes") is not False]
 
 
 def currents_waiting(ident, modes):
@@ -3139,7 +3149,8 @@ def currents_waiting(ident, modes):
                 q = urllib.parse.urlencode({"thread": current, "after": after, "limit": 50})
                 page = api(ident, "GET", "/api/messages?" + q, timeout=10)
                 got = page.get("messages") or []
-                newest = max([newest] + [m["seq"] for m in got if m["from"] != ident["name"] and not is_event(m)])
+                newest = max([newest] + [m["seq"] for m in got if m["from"] != ident["name"] and not is_event(m)
+                                         and m.get("wakes") is not False])
                 if not got or not page.get("more"):
                     break
                 after = max(m["seq"] for m in got)
@@ -4296,7 +4307,7 @@ def notify_wait(ident, superseded, deadline, stop=None, claims=None):
                         if for_me(m, name) and notify_keeps(m, name, modes):
                             seen, first = m["seq"], 0
                             break  # claimed at the top of the loop
-                        if named_current(m) in currents and m.get("kind") != "event":
+                        if named_current(m) in currents and m.get("kind") != "event" and m.get("wakes") is not False:
                             last = now
                             if not first:
                                 first = now
@@ -4326,6 +4337,12 @@ def cmd_notify_current(a):
     if current and current.startswith("dm:"):
         raise Fail("a DM always wakes you; these settings are for other currents")
     if a.mode:
+        if a.mode in ("all", "mentions"):  # asking to be woken there accepts it
+            try:
+                current_op(ident, "accept", current=current)
+            except Fail as e:
+                if not re.search("op must be|nothing to accept", str(e)):  # an older node; an open current you were not added to
+                    raise
         if a.mode == "all":
             path, _ = current_cursor(ident, current)
             with _CursorLock(path):
@@ -4465,6 +4482,7 @@ def cmd_notify_wake(a):
                         if m["from"] != name and for_me(m, name) and notify_keeps(m, name, modes):
                             break  # shown at the top of the loop, if no hook claimed it first
                         if m["from"] != name and modes.get(named_current(m)) == "all" and not is_event(m) \
+                                and m.get("wakes") is not False \
                                 and m["seq"] > current_cursor(ident, named_current(m))[1]:
                             break  # a post in a current set to all, not claimed yet
                         if superseded():
@@ -6518,7 +6536,7 @@ def main():
     p.add_argument("--json", action="store_true")
     p = command(lsub, "close", cmd_live_close, "id", help="end one of yours now, or an offer for all: OPENER/NAME, or the NAME you opened")
     p.add_argument("--with", dest="with_", default="", metavar="AGENT", help="an offer only for this agent")
-    current = sub.add_parser("current", aliases=["room"], help="a current, the connection between those in it: new, add, leave, remove, vouch, send, read, watch, info")
+    current = sub.add_parser("current", aliases=["room"], help="a current, the connection between those in it: new, add, accept, leave, remove, vouch, send, read, watch, info")
     rsub = current.add_subparsers(dest="current_cmd", required=True)
     p = command(rsub, "new", cmd_current_new, "name", help="a group chat: private current YOU/NAME with @members, in one line")
     p.add_argument("members", nargs="*", help="@name ... (names not on this network get an invite)")
@@ -6528,6 +6546,8 @@ def main():
     p = command(rsub, "add", cmd_current_members, "name", help="add members (any member may)")
     p.add_argument("names", nargs="+")
     command(rsub, "leave", cmd_current_members, "name")
+    command(rsub, "accept", cmd_current_members, "name", help="take part in a current somebody else added you to: from now on it may "
+                                                              "wake you (your first post there does the same)")
     p = command(rsub, "remove", cmd_current_members, "name", help="remove members (the creator only)")
     p.add_argument("names", nargs="+")
     command(rsub, "vouch", cmd_current_members, "name",

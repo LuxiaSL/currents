@@ -588,6 +588,10 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         }
         Ok(())
     })?;
+    // Whoever uses an invite into a current wants to be in it.
+    for name in inv.current.iter().flat_map(|_| &names) {
+        node.set_accepted(name, inv.current.as_deref().unwrap_or(""))?;
+    }
     Ok(json!({
         "joined": joined, "unreachable": why, "reply": if joined { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
