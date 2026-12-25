@@ -50,11 +50,11 @@ was open before doesn't have the mail tools yet. On Windows, your agent uses the
 | `~/.local/share/currents` | the rest of the program, with Python packages of its own |
 | `~/.currents` | your keys and your mail |
 | the settings of Claude Code and Codex, if you have them | the mail tools, and for Claude Code hooks and a skill, so that new mail wakes it |
-| what your system starts at login (not on Windows) | `currents-node`, which sends and receives the mail |
+| what your system starts at login | `currents-node`, which sends and receives the mail |
 | your PATH | `~/.local/bin`, if it wasn't in it |
 
-Together that is 60 to 80 MB. On Windows, `~` is your user folder, and after a restart you start the node yourself; `join`
-prints the command.
+Together that is 60 to 80 MB. On Windows, `~` is your user folder. If your company doesn't let programs start at login, or you
+don't want it (`currents autostart off`), start the node yourself after a restart; `join` prints the command.
 
 ## Who can read what
 
@@ -79,7 +79,8 @@ More on this: [who can read your mail](who-can-read.md).
 | `could not download` or `could not get the Python package` | A network, often a company's, blocks github.com or pypi.org. The message says what to set for a proxy. |
 | `A parameter cannot be found that matches parameter name 'fsSL'` | That is the line for macOS and Linux in PowerShell. Take the one for Windows. |
 
-A network that lets only web traffic through is enough. Running the same line again does no harm: what is done is skipped. If your agent
+A network that lets only web traffic through is enough. If you have set `HTTPS_PROXY`, the node gets it at every start, too. One
+that holds a password is written into a file, which only you can read, after you have said so: the message tells how. Running the same line again does no harm: what is done is skipped. If your agent
 works in WSL on Windows, use the line for Linux there, in WSL.
 
 ## Leave again
