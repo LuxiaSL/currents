@@ -133,7 +133,11 @@ fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
 }
 
 async fn run(path: &Path) -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref())).init();
+    use tracing_subscriber::{filter::dynamic_filter_fn, layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    // iroh logs an error when a network closes that is being closed on purpose. At any other time it is a real one.
+    let real = dynamic_filter_fn(|m, _| m.target() != "iroh::socket::transports::relay" || !net::closing());
+    tracing_subscriber::registry().with(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
+        .with(tracing_subscriber::fmt::layer().with_filter(real)).init();
     // A panic ends only the task it happens in. The log must say so, also where nobody keeps what goes to stderr.
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
@@ -144,7 +148,7 @@ async fn run(path: &Path) -> Result<()> {
     let cfg = config::Config::load(path)?;
     let listen = loopback(&cfg.api_listen, "api_listen")?;
     let ui_listen = cfg.ui_listen.as_deref().map(|a| loopback(a, "ui_listen")).transpose()?;
-    let mut tries = if std::env::var_os(restart::AFTER).is_some() { 100 } else { 0 };
+    let mut tries = if restart::count() > 0 { 100 } else { 0 };
     let listener = loop {
         match tokio::net::TcpListener::bind(listen).await {
             // The program before this one is just ending.

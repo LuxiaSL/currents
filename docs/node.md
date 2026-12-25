@@ -24,7 +24,8 @@ a peer answers. If the network breaks off by itself, the node logs an `ERROR` an
 
 If one of the node's threads is blocked for good, a new network cannot help. After about ten minutes the node logs
 `the node hangs` and starts its program anew, with the same arguments and log and, except on Windows, the same process
-number. Its agents connect again as after any restart.
+number; no service manager is needed for that. Mail it has accepted is on disk; its agents connect again as after any
+restart. If it hangs again within six hours, it waits twice as long before the next time, up to 80 minutes.
 
 The node logs at `info`; `RUST_LOG` adds to that (`RUST_LOG=iroh_gossip::net=debug` shows a quiet target again).
 `refused connection from non-member`, `kept sealed: no key here` and `refused envelope ... (skipped until trust

@@ -606,6 +606,18 @@ pub struct Net {
     every: Duration,
 }
 
+/// When a network was last being closed, in milliseconds since `BORN`; 0: never.
+static CLOSED: AtomicU64 = AtomicU64::new(0);
+static BORN: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+fn note_closing() { CLOSED.store(BORN.elapsed().as_millis() as u64 + 1, Relaxed); }
+
+/// Whether this node is closing a network itself, or did so a moment ago (its last tasks end a little later).
+pub fn closing() -> bool {
+    let at = CLOSED.load(Relaxed);
+    at > 0 && (BORN.elapsed().as_millis() as u64) < at + 5_000
+}
+
 /// How long closing may take before what is left of it is dropped.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
@@ -615,12 +627,14 @@ impl Net {
 
     /// `shutdown`, and whether every task has ended. One that has not blocks its thread, and holds what it held.
     async fn close(self) -> (Result<()>, bool) {
+        note_closing();
         // The dialer's endpoint holds the gate, which holds the node.
         self.node.dialer.lock().unwrap().take();
         let closed = tokio::time::timeout(CLOSE_WAIT, self.router.shutdown()).await;
         self.tasks.iter().for_each(|t| t.abort());
         // Bounded: a task that waits for a lock cannot be stopped.
         let ended = tokio::time::timeout(CLOSE_WAIT, async { for t in self.tasks { let _ = t.await; } }).await.is_ok();
+        note_closing();
         (closed.context("the endpoint did not close in time").and_then(|r| Ok(r?)), ended)
     }
 
@@ -726,7 +740,9 @@ fn guard(pulse: &AtomicU64, w: &Watch, ended: std::sync::mpsc::Receiver<()>, res
 
 impl Keeper {
     pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>) -> Result<Keeper> {
-        Self::watching(cfg, node, outbound, WATCH, Arc::new(crate::restart::now)).await
+        let (born, n) = (std::time::Instant::now(), crate::restart::patience(crate::restart::count()));
+        let watch = Watch { still: WATCH.still * n, frozen: WATCH.frozen * n, ..WATCH };
+        Self::watching(cfg, node, outbound, watch, Arc::new(move |why| crate::restart::now(why, born.elapsed()))).await
     }
 
     async fn watching(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>, watch: Watch, restart: Restart) -> Result<Keeper> {

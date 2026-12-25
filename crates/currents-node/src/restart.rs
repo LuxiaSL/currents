@@ -5,12 +5,31 @@ use std::ffi::OsString;
 use std::process::Command;
 use std::time::Duration;
 
-/// Set for a program that was started this way: the one before it may still be about to let go of its ports.
+/// How many times in a row a program was started this way; not set for one that was started by anybody else.
 pub const AFTER: &str = "CURRENTS_RESTARTED";
 
+/// A program that ran this long before it hung counts as one that works: the next restart is a first one again.
+const WORKED: Duration = Duration::from_secs(6 * 3600);
+
+/// The number in `AFTER`. If above 0, the program before this one may still be about to let go of its ports.
+pub fn count() -> u32 {
+    std::env::var(AFTER).ok().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// How many times longer a program that was started anew `count` times waits before it does so again: where a restart
+/// does not help, its agents are not cut off every ten minutes.
+pub fn patience(count: u32) -> u32 {
+    1 << count.min(3)
+}
+
+fn next(count: u32, ran: Duration) -> u32 {
+    if ran >= WORKED { 1 } else { count.saturating_add(1) }
+}
+
 /// Starts the program anew with the same arguments, folder and log. The mail store is whole at any moment. Uses
-/// nothing that a blocked thread could hold up, and returns only if it did not work.
-pub fn now(why: &'static str) {
+/// nothing that a blocked thread could hold up, and returns only if it did not work. `ran`: how long it has run.
+pub fn now(why: &'static str, ran: Duration) {
+    let n = next(count(), ran);
     say(move || tracing::error!("the node hangs: {why}; starting the program anew"));
     let mut args = std::env::args_os();
     let first = args.next();
@@ -18,7 +37,7 @@ pub fn now(why: &'static str) {
     // By the name it was started with first: after an update, the path of the running program is a deleted file.
     for program in first.into_iter().chain(std::env::current_exe().ok().map(OsString::from)) {
         let mut c = Command::new(&program);
-        c.args(&rest).env(AFTER, "1");
+        c.args(&rest).env(AFTER, n.to_string());
         let e = replace(c);
         say(move || tracing::error!("starting {} anew failed: {e}", program.to_string_lossy()));
     }
@@ -55,6 +74,14 @@ fn replace(mut c: Command) -> std::io::Error {
 mod tests {
     use super::*;
 
+    #[test]
+    fn restarts_that_do_not_help_become_seldom() {
+        let short = Duration::from_secs(700);
+        assert_eq!([0, 1, 2, 3, 4, u32::MAX].map(patience), [1, 2, 4, 8, 8, 8]);
+        assert_eq!((next(0, short), next(3, short), next(u32::MAX, short)), (1, 4, u32::MAX));
+        assert_eq!(next(3, WORKED), 1, "it has worked for hours in between");
+    }
+
     /// This test's own program, started a second time, blocks one of its threads and starts itself anew.
     #[test]
     fn a_program_with_a_blocked_thread_starts_anew() {
@@ -64,14 +91,14 @@ mod tests {
             use std::io::Write;
             let file = std::path::PathBuf::from(file);
             let mut f = std::fs::OpenOptions::new().append(true).create(true).open(&file).unwrap();
-            writeln!(f, "{} {}", std::process::id(), std::env::var(AFTER).is_ok()).unwrap();
+            writeln!(f, "{} {}", std::process::id(), count()).unwrap();
             drop(f);
             if lines(&file).len() > 1 { return; }
             let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
             let held = lock.lock().unwrap();
             let l = lock.clone();
             std::thread::spawn(move || drop(l.lock()));
-            now("a test");
+            now("a test", Duration::ZERO);
             drop(held);
             panic!("still the old program");
         }
@@ -86,7 +113,7 @@ mod tests {
         let seen = lines(&file);
         let _ = std::fs::remove_file(&file);
         assert_eq!(seen.len(), 2, "{seen:?} {status}");
-        assert!(seen[0].ends_with(" false") && seen[1].ends_with(" true"), "{seen:?}");
+        assert!(seen[0].ends_with(" 0") && seen[1].ends_with(" 1"), "{seen:?}");
         #[cfg(unix)]
         {
             assert!(status.success(), "{status}");
