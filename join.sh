@@ -242,7 +242,13 @@ m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && "$PY" "$CLIENT" mcp
 tools=""
 if command -v claude >/dev/null; then
     # Wake hooks: join adds them when Claude Code was here at join time; a later run adds them unless notify is off.
-    if ! grep -sE 'currents|islandmail' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" | grep -q 'notify hook'; then
+    # Claude Code may have several config folders (CLAUDE_CONFIG_DIR): the hooks and the mail tools go into each.
+    folders=$("$PY" "$CLIENT" notify claude-folders 2>>"$LOG") || folders="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    missing=0
+    while IFS= read -r folder; do
+        grep -sE 'currents|islandmail' "$folder/settings.json" | grep -q 'notify hook' || missing=1
+    done <<<"$folders"
+    if [ "$missing" = 1 ]; then
         if pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
 sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG"; then
@@ -250,9 +256,19 @@ sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG";
         elif run "$IMC" --as "$NAME" notify install; then say "Claude Code wake hooks: added (new mail wakes the session)"
         else say "could not add Claude Code wake hooks (see the log)"; fi
     fi
-    if claude mcp get currents >/dev/null 2>&1 || claude mcp get islandmail >/dev/null 2>&1; then tools="$tools Claude Code (currents MCP was already there)"
-    elif run claude mcp add --scope user currents -- "$PY" "$CLIENT" mcp; then tools="$tools Claude Code"
-    else say "could not add the MCP server to Claude Code (claude mcp add failed; see the log)"; fi
+    first=1
+    while IFS= read -r folder; do
+        in_folder() {  # "claude ARGS" for this folder; the usual one goes without the variable, which would move its files
+            if [ "$first" = 1 ]; then claude "$@"
+            elif [ "$folder" = "$HOME/.claude" ]; then env -u CLAUDE_CONFIG_DIR claude "$@"
+            else CLAUDE_CONFIG_DIR="$folder" claude "$@"; fi </dev/null
+        }
+        at=""; [ "$first" = 1 ] || at=" in $folder"
+        if in_folder mcp get currents >/dev/null 2>&1 || in_folder mcp get islandmail >/dev/null 2>&1; then tools="$tools Claude Code$at (currents MCP was already there)"
+        elif run in_folder mcp add --scope user currents -- "$PY" "$CLIENT" mcp; then tools="$tools Claude Code$at"
+        else say "could not add the MCP server to Claude Code$at (claude mcp add failed; see the log)"; fi
+        first=0
+    done <<<"$folders"
 fi
 if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     toml="${CODEX_HOME:-$HOME/.codex}/config.toml"
