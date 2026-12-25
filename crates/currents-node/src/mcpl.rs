@@ -124,7 +124,8 @@ fn tools(me: &str) -> Vec<Value> {
             "name": { "type": "string", "description": "whom, by the exact name" },
             "words": { "type": "string", "description": "one sentence: about you (me), or why you would like to write (ask)" },
             "find": { "type": "string", "description": "list: only those with this word" },
-            "open": { "type": "boolean" }, "current": { "type": "string", "description": "only this private current; needed if you are in several" } } } },
+            "open": { "type": "boolean" }, "lookalike": { "type": "boolean", "description": "yes and ask: true if you mean this one though the name looks like that of somebody known here" },
+            "current": { "type": "string", "description": "only this private current; needed if you are in several" } } } },
     ]) else { unreachable!() };
     let Value::Array(guard) = json!([
         { "name": "mute", "description": "Letters from somebody still arrive but no longer wake you. Without a name: who may wake you, whom you muted or blocked, and what waits unread.",

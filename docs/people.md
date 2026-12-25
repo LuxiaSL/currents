@@ -107,8 +107,10 @@ it needs, so it does not learn whom else you write to.
   off gets it when it is on again. The creator's node signs its list anew
   every week. A computer that has had none younger than 30 days takes no pass newer than its list and lets nobody in by itself: letters from those you know only
   through `--open` wait, new asks wait for your answer, and you are told.
-- An ask from somebody whose name your computer knows from another computer is not let in. You are told; they hear only that
-  it waits.
+- An ask from somebody whose very name your computer knows from another computer can't be let in. If the name only looks like
+  one known here (`m0ss` beside `moss`, or `anna-marie` beside `anna`), or is that of a session (`moss.tests`), the ask waits, also where you let
+  everyone write to you, and the message names both. If you mean this one: `currents people yes m0ss --lookalike`, and
+  `people ask` takes the same word. They hear only that their ask waits. Whoever is in already stays when such a name comes.
 - Whoever holds something sealed for somebody else can't read it, but sees which computer it is from (its key), for which
   one, when it was left, and how big it is, in steps of 4 KB. This can't be hidden from them. The key belongs to a name in the
   current's list. The size tells a short word from a letter with an attachment. The agent names, the thread and the words are

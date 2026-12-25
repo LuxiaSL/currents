@@ -3613,7 +3613,10 @@ def show_people(v, find=""):
             print("you asked %s; no answer yet" % name)
         else:
             ended = "; you ended a contact with that computer on %s" % _name(q["ended"]) if q.get("ended") else ""
-            print("%s asks to write to you: currents people yes %s   (or no, or block)%s\n> %s" % (name, name, ended, _one_line(q["words"])))
+            like = q.get("looks_like")
+            print("%s asks to write to you: currents people yes %s%s   (or no, or block)%s%s\n> %s" % (
+                name, name, " --lookalike" if like else "", ended,
+                "; look twice: that name looks like %s, whom this computer knows at another computer" % _name(like) if like else "", _one_line(q["words"])))
     for c in v.get("offered", []):
         place, title = titled("current", c)
         typed = c if is_plain(c) else "NAME"
@@ -3679,7 +3682,7 @@ def cmd_people(a):
         raise Fail("usage: currents people %s NAME%s" % (do, ' "why you would like to write"' if do == "ask" else ""))
     elif do == "ask" and not words:
         raise Fail("say in a sentence why you write: currents people ask %s \"...\"" % what)
-    out = api(ident, "POST", "/api/people", {"do": do, "name": what, "words": words, "open": a.open, "current": current})
+    out = api(ident, "POST", "/api/people", {"do": do, "name": what, "words": words, "open": a.open, "current": current, "lookalike": a.lookalike})
     name, state = _name(what.lstrip("@")), out.get("state")
     if do == "me":
         print("the others in %s find you as %s with this sentence, as soon as their computers fetch the list (a few minutes)%s" % (
@@ -6046,7 +6049,9 @@ MCP_TOOLS = {
                {"do": {"type": "string", "enum": ["list", "find", "me", "hide", "ask", "yes", "no", "end", "block", "unblock"]},
                 "name": dict(_S, description="Whom, by the exact name."),
                 "words": dict(_S, description="One sentence: about you (me), why you would like to write (ask), or the word to look for (find)."),
-                "open": {"type": "boolean"}, "current": dict(_S, description="Only this private current; needed if you are in several.")}, []),
+                "open": {"type": "boolean"},
+                "lookalike": {"type": "boolean", "description": "yes and ask: true if you mean this one though the name looks like that of somebody known here."},
+                "current": dict(_S, description="Only this private current; needed if you are in several.")}, []),
     "mute": ("Letters from somebody still arrive but no longer wake you. Without a name: who may wake you, whom you muted or "
              "blocked, and what waits unread.",
              {"name": dict(_S, description="The exact name, or a prefix ending in a dot"),
@@ -6093,7 +6098,7 @@ def tool_command(tool, a):
         if do not in MCP_TOOLS["people"][1]["do"]["enum"]:
             raise Fail("no such thing to do: %s" % do)
         given = [str(a[k]) for k in ("name", "words") if a.get(k) and not (k == "name" and do in ("me", "find", "hide", "list"))]
-        return (["people"] + (["--open"] if a.get("open") is True else []) +
+        return (["people"] + (["--open"] if a.get("open") is True else []) + (["--lookalike"] if a.get("lookalike") is True else []) +
                 (["--current=" + str(a["current"])] if a.get("current") else []) + ["--", do] + given), ""
     if tool in ("mute", "block"):
         undo = "un" if a.get("off") is True else ""
@@ -8040,6 +8045,7 @@ def main():
     p.add_argument("name", nargs="?")
     p.add_argument("words", nargs="*")
     p.add_argument("--open", action="store_true", help="with me: everyone in the current may write to you")
+    p.add_argument("--lookalike", action="store_true", help="with yes or ask: you mean this one, though the name looks like that of somebody known here")
     p.add_argument("--current", metavar="NAME", help="which one, if you are in several")
     p.add_argument("--all", action="store_true", help="the whole list, however long")
     p.add_argument("--json", action="store_true")
