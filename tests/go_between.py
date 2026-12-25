@@ -87,7 +87,8 @@ def main():
 
         rc, out = net.client("a", "--as", "fern", "send", "--to", "moss", "the made-up secret")
         check("a letter: refused, and what to do is said", rc != 0 and "not its address" in out and "CURRENTS_URL" in out
-              and "api_also" in out, out[-600:])
+              and "docs/node.md, api_also" in out, out[-600:])
+        check("but no line to copy that would let the program in between through", '"api_also"' not in out and "[" not in out, out[-600:])
         rc, out = net.client("a", "--as", "fern", "ui", "--post")
         check("ui --post: refused", rc != 0 and "not its address" in out, out[-300:])
 
@@ -110,6 +111,18 @@ def main():
         said = refused(lambda: im.node_socket(ident["moss"], "/mcpl", 60))
         im.api = api
         check("the MCPL socket: refused", "not its address" in said, said)
+        near = socket.create_connection(("127.0.0.1", old))
+        im._node_info.update(info)
+        im.MAIL, url = "http://127.0.0.1:%d" % new, im.MAIL
+        im._node_info[im.MAIL] = info[url]
+        try:
+            im.prove(near)
+            said = "no failure"
+        except im.Fail as e:
+            said = str(e)
+        im.MAIL = url
+        near.close()
+        check("the address is the connection's, also when the client's own setting names the node's", "not its address" in said, said)
         seen = bytes(between.seen)
         check("the program in between was asked for the proof", seen.count(b"GET /api/node?nonce=") >= 5, str(seen.count(b"GET ")))
         check("and got nothing else", seen.count(b" HTTP/1.1\r\n") == seen.count(b"GET /api/node?nonce=") and b"uthorization" not in seen
