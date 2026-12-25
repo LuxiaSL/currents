@@ -3208,6 +3208,7 @@ impl Node {
                 // own host does not list.
                 if s.is_member(&who.name) && self.place(who, current)? == crate::wake::Place::Added {
                     info["accepted"] = json!(false);
+                    info["wakes"] = json!(false); // a node from before this rule says only the line above
                     info["added_by"] = json!(self.added_by(current, &me));
                 }
                 info

@@ -350,6 +350,7 @@ pub(crate) mod tests {
         assert_eq!(shown[0]["wakes"], json!(false));
         let info = pod.current_view(&dana, "h.bob/plan").unwrap();
         assert_eq!((&info["accepted"], &info["added_by"]), (&json!(false), &json!("h.bob")));
+        assert_eq!(info["wakes"], json!(false), "by this a client knows that the node keeps this rule");
         let t = told();
         assert!(t.len() == 1 && t[0].starts_with("h.bob added you to h.bob/plan. Nothing there wakes you until you post in it or run: \
             currents current accept h.bob/plan\nTo leave: currents current leave h.bob/plan"), "{t:?}");

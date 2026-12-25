@@ -2193,13 +2193,23 @@ def cmd_current_members(a):
         print("removed %s from %s" % (", ".join(a.names), current))
     elif a.current_cmd == "leave":
         current_op(ident, "leave", current=current)
+        forget_current_mode(ident["name"], current)
         print("left %s" % current)
     elif a.current_cmd == "accept":
-        current_op(ident, "accept", current=current)
+        try:
+            current_op(ident, "accept", current=current)
+        except Fail as e:
+            if _OLD_NODE in str(e):
+                raise Fail("the node of this computer is from before 0.5.3 and doesn't know accept: there, a post that names you "
+                           "wakes you already. Update it, or leave: currents current leave %s" % shlex.quote(current))
+            raise
         print("you take part in %s: its posts that name you wake you (all of them: notify current %s all)" % (current, shlex.quote(current)))
     else:
         current_op(ident, "vouch", current=current)
         print("vouched in %s" % current)
+
+
+_OLD_NODE = "op must be "  # how a node answers an op it doesn't know
 
 
 def current_op(ident, op, **body):
@@ -3029,9 +3039,11 @@ def show_current_header(ident, info):
 
 def not_accepted(info):
     # Named a member by someone else, and nothing done here since: the creator's vouch lets nodes this host does not list
-    # write to the current.
-    return "added by %s, not accepted: nothing here wakes you until you post or run: currents current accept NAME. Mail in " \
-           "it may come from nodes your host does not list (leave to stop it)" % _name(info.get("added_by") or "someone")
+    # write to the current. A node from before the rule for waking says nothing of "wakes".
+    return "added by %s, not accepted: %s. Mail in it may come from nodes your host does not list (leave to stop it)" % (
+        _name(info.get("added_by") or "someone"),
+        "nothing here wakes you until you post or run: currents current accept NAME" if info.get("wakes") is False else
+        "this computer's node is from before 0.5.3, so a post here that names you wakes you. Update it, or leave")
 
 
 def show_compact(m, me, out=sys.stdout):
@@ -3650,6 +3662,39 @@ def notify_current_modes(ident):
         return {}
     return {r: m for r, m in currents.items() if m in NOTIFY_CURRENT_MODES and not r.startswith("dm:")} \
         if isinstance(currents, dict) else {}
+
+
+def accept_saved(ident, modes, tried={}):
+    # A current set to all or mentions is one the agent wants to be woken by. Settings from before the node asked for a
+    # yes sent none: each sends it once ("accepted" in notify.json), or once the node knows how to take it.
+    name = ident["name"]
+    try:
+        done = notify_state().get("accepted", {}).get(name, [])
+        for current in sorted(c for c, mode in modes.items() if mode in ("all", "mentions") and c not in done):
+            if time.monotonic() - tried.get((name, current), -60) < 60:
+                continue
+            tried[name, current] = time.monotonic()
+            try:
+                if current_info(ident, current).get("member"):  # after leaving, an old setting is no yes
+                    current_op(ident, "accept", current=current)
+            except Fail as e:
+                if _OLD_NODE in str(e) or not re.match("40[034] ", str(e)):
+                    continue  # an older node, or none to be reached: later
+            change_notify_state(lambda s: _accepted_list(s, name).append(current))
+    except Exception as e:  # noqa: BLE001 - waiting for mail goes on without it
+        notify_log("%s: accepting the currents set to wake: %s" % (name, e))
+
+
+def _accepted_list(state, name):
+    return state.setdefault("accepted", {}).setdefault(name, [])
+
+
+def forget_current_mode(name, current):
+    # Who comes back to a current they left chooses anew.
+    def change(state):
+        state.get("rooms", {}).get(name, {}).pop(current, None)
+    if current in notify_current_modes({"name": name}):
+        change_notify_state(change)
 
 
 def notify_keeps(m, name, modes):
@@ -4848,6 +4893,7 @@ def notify_wait(ident, superseded, deadline, stop=None, claims=None):
             try:
                 path, _ = start_cursor(ident, "notify")
                 modes = notify_current_modes(ident)
+                accept_saved(ident, modes)
                 currents = [r for r, mode in modes.items() if mode == "all"]
                 for r in currents:
                     current_cursor(ident, r)
@@ -4912,7 +4958,7 @@ def cmd_notify_current(a):
             try:
                 current_op(ident, "accept", current=current)
             except Fail as e:
-                if not re.search("op must be|nothing to accept", str(e)):  # an older node; an open current you were not added to
+                if _OLD_NODE not in str(e) and "nothing to accept" not in str(e):  # an open current you were not added to
                     raise
         if a.mode == "all":
             path, _ = current_cursor(ident, current)
@@ -4948,7 +4994,9 @@ def antigravity_hook(a, event):
             and not event.get("continuationActive")
         if not notify_is_off(ident["name"]) and (kind in ("SessionStart", "PreInvocation") or stop_ok):
             path, _ = start_cursor(ident, "notify")
-            msgs, more = notify_collect(ident, path, notify_current_modes(ident))
+            modes = notify_current_modes(ident)
+            accept_saved(ident, modes)
+            msgs, more = notify_collect(ident, path, modes)
             attached = bool(target and target["harness"] == "antigravity" and sid == target["id"])
             wake = wake_text(ident) if attached and not waiter_pid(ident["name"], "wake") else None
             if msgs and kind == "Stop":
@@ -5033,6 +5081,7 @@ def cmd_notify_wake(a):
             try:
                 _, after = start_cursor(ident, "notify")
                 modes = notify_current_modes(ident)
+                accept_saved(ident, modes)
                 direct, more = False, True
                 while more and not direct:  # what wakes nobody may fill pages before what does
                     got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
@@ -5310,6 +5359,9 @@ MCP_TOOLS = {
              {"latest": {"type": "integer"}}, []),
     "reply": ("Answer a letter by its id, in its thread or current.", {"id": _S, "text": _S}, ["id", "text"]),
     "get": ("One letter by its id, with its replies.", {"id": _S}, ["id"]),
+    "current_accept": ("Take part in a current somebody else added you to: from now on its posts that name you wake you. Your "
+                       "first post there does the same. Until then nothing in it wakes you.", {"current": _S}, ["current"]),
+    "current_leave": ("Leave a current. If somebody adds you again, nothing in it wakes you until you say yes.", {"current": _S}, ["current"]),
     "wake_me": ("From now on new mail starts a turn in this session, also when it is idle. With on false: no longer.",
                 {"on": {"type": "boolean"}}, []),
     "readers": ("Who can read your mail, in a few sentences; with details true every key, computer and current.",
@@ -5320,7 +5372,7 @@ MCP_TOOLS = {
 # session's own name and waking: a change, but none that loses anything. send and reply reach others: they say nothing.
 MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "readers")},
                  **{n: {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
-                    for n in ("read", "get", "whoami", "set_name", "wake_me")})
+                    for n in ("read", "get", "whoami", "set_name", "wake_me", "current_accept", "current_leave")})
 
 
 def tool_command(tool, a):
@@ -5333,6 +5385,8 @@ def tool_command(tool, a):
         return ["reply", "--", a["id"], "-"], a["text"]
     if tool == "get":
         return ["get", "--", a["id"]], ""
+    if tool in ("current_accept", "current_leave"):
+        return ["current", tool[8:], "--", a["current"]], ""
     if tool == "wake_me":
         return ["notify", "off" if a.get("on") is False else "on"], ""
     if tool == "readers":
@@ -6596,7 +6650,9 @@ def cmd_notify_hook(a):
                 return
             ident = _load_identity(name, create=False)
             path, _ = start_cursor(ident, "notify")
-            msgs, more = notify_collect(ident, path, notify_current_modes(ident))
+            modes = notify_current_modes(ident)
+            accept_saved(ident, modes)
+            msgs, more = notify_collect(ident, path, modes)
             said = "\n".join(filter(None, [session_notes(key), notify_text(ident, msgs, more) if msgs else ""]))
             if said:
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": said}}))

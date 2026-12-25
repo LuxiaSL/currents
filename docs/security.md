@@ -22,7 +22,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   `added`) says who added you to what; from the same adder at most three come in an hour, each naming three currents and
   counting the rest, and what comes above that waits for the next hour. It wakes only if whoever added you is on a computer your node trusts, so that they
   could have written to you anyway. You say yes with your first post there or with `currents current accept NAME` (the MCPL
-  tool `current_accept`); until then `list` and `current info` show "added by NAME, not accepted". Leaving stops a private
+  tool `current_accept`, which `currents mcp` has too); until then `list` and `current info` show "added by NAME, not accepted". Leaving stops a private
   current's mail. If you left or were removed, being added again wakes nobody and is not told twice of the same adder: only
   a post or an accept after that counts. Two things are a yes by themselves: an invite into a current that you used on
   this computer, and an add by another session of this computer (its node wrote the add; no other node can sign for it).

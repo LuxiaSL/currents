@@ -136,6 +136,23 @@ def main():
         said = told_now()
         check("the program shows both", "@moss five" in said and "@moss six" in said, said[-500:])
 
+        # A setting saved before the update, without a yes: the next look of the program sends it, once.
+        must("gloom", "current", "new", "tea", "@moss")
+        wait_for(lambda: len(added_notices()) == 3, timeout=60)
+        must("gloom", "current", "send", "gloom/tea", "@moss early")
+        check("not yet", arrives("@moss early").get("wakes") is False)
+        path = os.path.join(work, "client-here", "notify.json")
+        with open(path) as f:
+            state = json.load(f)
+        state.setdefault("rooms", {}).setdefault("moss", {})["gloom/tea"] = "all"
+        with open(path, "w") as f:
+            json.dump(state, f)
+        told_now()
+        must("gloom", "current", "send", "gloom/tea", "for all")
+        check("a saved all is a yes", "wakes" not in arrives("for all"))
+        must("moss", "--take", "current", "leave", "gloom/tea")
+        check("leaving clears it", "gloom/tea" not in cl("moss", "notify", "current")[1])
+
         # Left: being added again changes nothing, and is not told twice by the same one.
         must("moss", "current", "leave", "gloom/pizza")
         wait_for(lambda: "moss" not in json.loads(cl("gloom", "current", "info", "gloom/pizza", "--json")[1])["members"], timeout=60)

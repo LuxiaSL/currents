@@ -521,6 +521,38 @@ def current_wake():
     finally:
         sys.stdout = real
 
+    # settings from before the node asked for a yes: each sends one, once the node can take it; none after leaving
+    state = {"old": True, "member": True, "sent": []}
+
+    def rule_api(ident, method, path, body=None, *a, **k):
+        assert path == "/api/current-ops" and body["op"] == "accept", (path, body)
+        if state["old"]:
+            raise im.Fail("400 /api/current-ops: op must be new, add, remove, leave or vouch")
+        state["sent"].append(body["current"])
+        return {}
+    info_was, im.api = im.current_info, rule_api
+    im.current_info = lambda ident, current: {"id": current, "member": state["member"]}
+    saved = {"eve/x": "all", "eve/y": "mentions", "eve/z": "off"}
+    im.accept_saved(ident, saved, {})
+    state["old"] = False
+    tried = {}
+    im.accept_saved(ident, saved, tried)
+    im.accept_saved(ident, saved, {})
+    assert state["sent"] == ["eve/x", "eve/y"], state
+    state["member"] = False
+    im.accept_saved(ident, {"eve/left": "all"}, {})
+    state["member"] = True
+    im.accept_saved(ident, {"eve/left": "all"}, {})
+    assert len(state["sent"]) == 2, "left before the update, added again later: that needs a new yes"
+    im.api, im.current_info = fake_api, info_was
+    kept = im.notify_current_modes(ident)
+    im.change_notify_state(lambda s: s["rooms"]["alice"].update({"eve/x": "all"}))
+    im.forget_current_mode("alice", "eve/x")
+    assert im.notify_current_modes(ident) == kept, "leaving clears that setting alone"
+    old, new = im.not_accepted({"added_by": "eve"}), im.not_accepted({"added_by": "eve", "wakes": False})
+    assert "nothing here wakes you" in new and "nothing here" not in old and "from before 0.5.3" in old, (old, new)
+    assert im.tool_command("current_accept", {"current": "eve/x"}) == (["current", "accept", "--", "eve/x"], "")
+
     # what "off" lets through: direct names, replies, DMs; not a whole-current call, not plain chatter
     modes = {"dana/chat": "off"}
     keeps = lambda m: im.notify_keeps(m, "alice", modes)
