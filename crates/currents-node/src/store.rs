@@ -2346,10 +2346,11 @@ impl Store {
         Ok((last, first))
     }
 
-    /// Whether the agent `sub` has a message in `thread` that everyone may read.
+    /// Whether the agent `sub` has written something in `thread` that everyone may read. What its node posts in its name when
+    /// it adds somebody (the event, and the grant of older events) isn't that.
     pub fn wrote_openly(&self, thread: &str, sub: &str) -> Result<bool> {
         Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members'
-                                  AND kind != 'event')",
+                                  AND kind IN ('mail', 'post'))",
                                  [thread, sub], |r| r.get(0))?)
     }
 
