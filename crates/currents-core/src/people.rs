@@ -231,7 +231,7 @@ impl Left {
     pub fn open(&self, network: &str, seed: &Seed) -> Result<Vec<u8>> {
         ensure!(self.to == fmt_key(&seed.public()), "for another node");
         let (epk, keys, sealed): (String, Vec<(String, String)>, String) = serde_json::from_str(&self.data)?;
-        let fixed = |s: &str| b64u_decode(s).ok().context("malformed");
+        let fixed = |s: &str| b64u_decode(s).context("malformed");
         let epk: [u8; 32] = fixed(&epk)?.try_into().ok().context("malformed")?;
         let keys = keys.iter().map(|(t, k)| Ok(Wrapped { tag: fixed(t)?.try_into().ok().context("malformed")?, k: fixed(k)?, c: Vec::new() }))
             .collect::<Result<Vec<_>>>()?;
