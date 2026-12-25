@@ -450,7 +450,10 @@ else
     # With the client's own environment where there is one, else with one that goes away again.
     checker="$SHARE/venv/bin/python"
     if ! "$checker" -I -B -c 'import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null; then
-        PYTHONPYCACHEPREFIX="$tmp/pyc" make_venv "$tmp/venv" 'cryptography>=42'   # Apple's python3 would leave a cache in the home
+        # Intel Macs: the last version with a ready-made package for them (as in clients/requirements.txt, which isn't checked yet).
+        printf '%s\n' 'cryptography>=48.0.1,<49; sys_platform == "darwin" and platform_machine == "x86_64"' \
+            'cryptography>=42; sys_platform != "darwin" or platform_machine != "x86_64"' > "$tmp/requirements-check.txt"
+        PYTHONPYCACHEPREFIX="$tmp/pyc" make_venv "$tmp/venv" -r "$tmp/requirements-check.txt"   # Apple's python3 would leave a cache in the home
         checker="$tmp/venv/bin/python"
     fi
     said=$("$checker" -I -B "$tmp/check_release.py" --repo "$REPO" ${TAG:+--tag "$TAG"} "$tmp" SHA256SUMS "${FILES[@]}") \
