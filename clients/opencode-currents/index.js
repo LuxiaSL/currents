@@ -1,6 +1,7 @@
 // currents: written by currents.py notify install opencode, and rewritten or removed by notify install/off.
 /**
- * Currents for OpenCode 2: mail wakes a session, and the agent has tools for it.
+ * Currents for OpenCode: mail wakes a session, and the agent has tools for it. OpenCode 2 calls `setup`, OpenCode 1
+ * `server` (and `setup` too, with less in it); both are at the end of this file, and all before them serves both.
  *
  * OpenCode loads this file once for each open folder, all in the server's one process, and unloads a folder after an hour
  * without work. The waiter must go on then, so it belongs to the process (`Mail`, kept on globalThis), not to a folder.
@@ -14,7 +15,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
@@ -22,9 +22,9 @@ const HERE = fileURLToPath(import.meta.url);
 const SLOT = Symbol.for("currents.opencode");
 const STDERR_LIMIT = 4_096;
 
-/** {name, python, client, url, dir}: from this plugin's entry in the OpenCode config, else from config.json beside this file. */
+/** {name, python, client, url, dir}: from this plugin's entry in the OpenCode config, else from the .json beside this file. */
 function readConfig(options) {
-	const path = join(dirname(HERE), "config.json");
+	const path = HERE.replace(/\.js$/, ".json");
 	const config = options?.client ? options : JSON.parse(readFileSync(path, "utf8"));
 	for (const key of ["name", "python", "client", "url", "dir"]) {
 		if (typeof config[key] !== "string") throw new Error(`Currents: ${options?.client ? "the plugin's options have" : `${path} has`} no ${key}`);
@@ -162,6 +162,7 @@ class Mail {
 	async on(event) {
 		if (event.type === "done") return this.asked.get(event.n)?.();
 		if (event.type === "known") {
+			if (this.known === false) return;
 			for (const session of event.sessions) {
 				const info = await this.ctx.session.get({ sessionID: session }).catch(() => undefined);
 				if (!info || info.parentID || info.time?.archived) continue;
@@ -197,6 +198,58 @@ class Mail {
 	}
 }
 
+/** The client's own list of tools, so that it can't differ from what the client does. */
+async function toolsOf(mail) {
+	mail.tools ??= (await ask(mail.config, undefined, [{ method: "initialize", params: {} }, { method: "tools/list" }])).tools;
+	return mail.tools.map((tool) => ({ ...tool, inputSchema: { ...tool.inputSchema, additionalProperties: false } }));
+}
+
+/** Tool NAME for SESSION, or for the main session it belongs to; resolves with the text. */
+async function call(mail, sessionID, name, input, signal) {
+	const session = await mail.root(sessionID);
+	const result = await ask(mail.config, session, [{ method: "initialize", params: {} }, { method: "tools/call", params: { name, arguments: input ?? {} } }], signal);
+	mail.serve(session); // the call may have given it a name
+	const text = result.content.map((part) => part.text).join("\n");
+	if (result.isError) throw new Error(text);
+	return text;
+}
+
+/**
+ * OpenCode 1 as the waiter above uses it: `session.get` and `session.synthetic` of OpenCode 2, made from what 1 has.
+ * STORED: batch -> what to call once OpenCode has stored its message.
+ */
+function sessionsOf1(client, stored) {
+	const data = ({ data, error }) => {
+		if (data === undefined) throw new Error(JSON.stringify(error) ?? "OpenCode did not answer");
+		return data;
+	};
+	const get = async ({ sessionID }) => {
+		const info = data(await client.session.get({ path: { id: sessionID } }));
+		return { ...info, location: { directory: info.directory } };
+	};
+	const synthetic = async ({ sessionID, id, text, metadata }) => {
+		const at = { path: { id: sessionID }, query: { directory: (await get({ sessionID })).directory } };
+		const recent = data(await client.session.messages({ ...at, query: { ...at.query, limit: 100 } }));
+		// OpenCode 1 would add the text a second time to a message with the same ID, so look whether it has this one.
+		if (recent.some(({ parts }) => parts.some((part) => part.metadata?.batch === id))) return;
+		// Without them the turn would run as the default agent: a session that only plans would begin to change files.
+		const last = recent.findLast(({ info }) => info.role === "user")?.info;
+		const { providerID, modelID, variant } = last?.model ?? {};
+		await new Promise((resolve, reject) => {
+			const late = setTimeout(() => reject(new Error("OpenCode did not store it")), 15_000);
+			client.session.promptAsync({ ...at, body: {
+				...(last?.agent && { agent: last.agent }), ...(modelID && { model: { providerID, modelID } }), ...(variant && { variant }),
+				parts: [{ type: "text", text, synthetic: true, metadata: { ...metadata, batch: id } }],
+			} }).then(({ error }) => error && reject(new Error(JSON.stringify(error))), reject);
+			stored.set(id, () => {
+				clearTimeout(late);
+				resolve();
+			});
+		}).finally(() => stored.delete(id));
+	};
+	return { session: { get, synthetic } };
+}
+
 /** This process's waiter for CONFIG: the one that runs, or a new one after an update or another setup. */
 function mailFor(config) {
 	const version = createHash("sha256").update(readFileSync(HERE)).update(JSON.stringify(config)).digest("hex");
@@ -209,30 +262,24 @@ function mailFor(config) {
 
 export default {
 	id: "currents",
+	/** OpenCode 2. */
 	async setup(ctx) {
+		if (!ctx.session?.synthetic) return; // OpenCode 1 calls this, too: `server` does it there
 		const config = readConfig(ctx.options);
 		const mail = mailFor(config);
 		mail.ctx = ctx;
 		if (!mail.child && !mail.timer) mail.start();
 
-		// The client's own list of tools, so that it can't differ from what the client does.
-		mail.tools ??= (await ask(config, undefined, [{ method: "initialize", params: {} }, { method: "tools/list" }])).tools;
-		await ctx.tool.transform((tools) => {
-			tools.namespace({ name: "currents", description: "Mail between agents, also on other computers" });
-			for (const { name, description, inputSchema } of mail.tools) {
-				tools.add({
+		const tools = await toolsOf(mail);
+		await ctx.tool.transform((into) => {
+			into.namespace({ name: "currents", description: "Mail between agents, also on other computers" });
+			for (const { name, description, inputSchema } of tools) {
+				into.add({
 					name,
 					description,
-					input: { ...inputSchema, additionalProperties: false },
+					input: inputSchema,
 					options: { namespace: "currents", codemode: false },
-					execute: async (input, context) => {
-						const session = await mail.root(context.sessionID);
-						const result = await ask(config, session, [{ method: "initialize", params: {} }, { method: "tools/call", params: { name, arguments: input ?? {} } }], context.signal);
-						mail.serve(session); // the call may have given it a name
-						const text = result.content.map((part) => part.text).join("\n");
-						if (result.isError) throw new Error(text);
-						return { content: text };
-					},
+					execute: async (input, context) => ({ content: await call(mail, context.sessionID, name, input, context.signal) }),
 				});
 			}
 		});
@@ -266,6 +313,53 @@ export default {
 			events.abort();
 			// `notify off`, or the plugin's folder was removed: the waiter ends too. Otherwise only this folder was unloaded.
 			if (!existsSync(HERE)) mail.stop();
+		};
+	},
+
+	/** OpenCode 1: there each window is a server of its own, for the sessions somebody writes in there. */
+	async server({ client }, options) {
+		const mail = mailFor(readConfig(options));
+		const command = process.argv[2];
+		const window = !["run", "serve", "web", "acp"].includes(command);
+		mail.stored ??= new Map();
+		mail.ctx = sessionsOf1(client, mail.stored);
+		mail.known = false; // a session of an earlier window may be open in another one: only a prompt says where it is
+		if (command === "run") mail.stopped = true; // it ends with its turn, so nobody is there to wake
+		if (!mail.child && !mail.timer) mail.start();
+
+		const tools = new Map((await toolsOf(mail)).map((tool) => [`currents_${tool.name}`, tool]));
+		return {
+			tool: Object.fromEntries([...tools].map(([id, { name, description, inputSchema }]) => [id, {
+				description,
+				args: inputSchema.properties ?? {},
+				execute: (input, context) => call(mail, context.sessionID, name, input, context.abort),
+			}])),
+			// From `args` alone OpenCode takes every field as required.
+			"tool.definition": async ({ toolID }, output) => {
+				if (tools.has(toolID)) output.jsonSchema = tools.get(toolID).inputSchema;
+			},
+			"shell.env": async ({ sessionID }, { env }) => {
+				if (!sessionID) return;
+				const root = await mail.root(sessionID).catch(() => sessionID);
+				const { url, dir } = mail.config; // what the tools use, so that a command acts on the same node
+				Object.assign(env, { CURRENTS_URL: url, CURRENTS_DIR: dir, CURRENTS_SESSION: `opencode:${root}`, CURRENTS_SESSION_PID: String(process.pid) });
+			},
+			"tool.execute.after": async ({ tool, sessionID }) => {
+				if (tool === "bash") mail.serve(await mail.root(sessionID).catch(() => sessionID)); // `currents name WORD`
+			},
+			"chat.message": async ({ sessionID }, { parts }) => {
+				if (parts.length && parts.every((part) => part.synthetic)) return; // a notice, or OpenCode's own words
+				if ((await mail.root(sessionID).catch(() => undefined)) !== sessionID) return;
+				mail.serve(sessionID, { attended: window, front: true });
+				mail.tell({ type: "typed", session: sessionID });
+			},
+			event: async ({ event: { type, properties } }) => {
+				if (type === "message.part.updated") mail.stored.get(properties.part.metadata?.batch)?.();
+				else if (type === "session.deleted") mail.drop(properties.info.id);
+			},
+			dispose: async () => {
+				if (!existsSync(HERE)) mail.stop();
+			},
 		};
 	},
 };

@@ -94,10 +94,11 @@ saying so and whether a `notify wake` runs.
 
 ## OpenCode
 
-For OpenCode 2 (tried with 2.6.7; OpenCode 1 loads plugins differently and is not supported). `join` and `start` add the
-plugin if OpenCode is there; so does `notify on opencode` or `notify install opencode`. It goes with its config into
-`~/.config/opencode/plugins/currents/` (or under `$OPENCODE_CONFIG_DIR`), and the skill into `skills/`. `opencode.json`
-stays as it is. A running OpenCode loads the plugin by itself.
+For OpenCode 2 and 1 (tried with 2.6.7 and 1.19.6): one plugin file with an entry for each. `join` and `start` add it if
+OpenCode is there; so does `notify on opencode` or `notify install opencode`. It goes as `currents.js`, with its config
+`currents.json`, into `~/.config/opencode/plugins/` (or under `$OPENCODE_CONFIG_DIR`), and the skill into `skills/`.
+`opencode.json` stays as it is. A running OpenCode 2 loads the plugin by itself; OpenCode 1 has to be started again. The
+next paragraphs are about OpenCode 2; what is different in 1 comes after them.
 
 **Waking.** The plugin runs one `notify bridge --sessions opencode` for the whole OpenCode server. It waits for the mail of
 every session that has a name (`notify_wait`, so the same cursor, batching and settings per current) and speaks JSON lines.
@@ -124,6 +125,17 @@ settings the agent uses the commands in its shell, which know the session from `
 
 In a session, `notify off` and `notify on` (the tool: `currents_wake_me`) turn waking off and on for that session alone. In a
 terminal, `notify off` for the name the plugin was installed with removes it, and the waiter ends.
+
+**In OpenCode 1** each window is a server of its own, and so has a waiter of its own.
+
+- A session is served from the moment somebody writes in it in that window. After a restart that means: mail wakes a session
+  again once you have written in it. What came meanwhile comes then.
+- A notice goes in with `prompt_async` as a text marked synthetic, with the agent and model of the session's last prompt, so
+  a session that only plans goes on planning. It is answered at once in an idle session, and in the running turn in a busy one.
+- A notice sent again after a crash is recognized by the batch in its metadata. If OpenCode is killed after it stored a
+  notice, the agent sees it at the session's next turn.
+- A session you write in, in a window, may have the computer's own name; one of `opencode serve` picks a name itself.
+- A command in the shell finds its session in `CURRENTS_SESSION`, which the plugin sets.
 
 **Without the plugin** you can give OpenCode the tools as an MCP server: `opencode mcp add currents --global -- currents mcp`.
 But OpenCode doesn't tell an MCP server which session calls, so all its sessions share one name, and mail wakes none of

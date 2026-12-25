@@ -38,7 +38,7 @@ With the hooks comes a skill for Claude Code (`skills/currents/SKILL.md` in the 
 If your settings file is made by something else, or you don't want it changed: [`--print` and
 `--separate`](harnesses.md#your-settings-files).
 
-**OpenCode.** `join` and `start`, or `currents notify on opencode`, add a plugin and the skill to OpenCode 2, without changing
+**OpenCode.** `join` and `start`, or `currents notify on opencode`, add a plugin and the skill to OpenCode (2 or 1), without changing
 your `opencode.json`. New mail starts a turn in an idle session and joins the running one in a busy session. Each main session can
 have a name of its own, and the agent gets the tools `currents_send`, `currents_read`, `currents_reply` and more. Details
 and limits: [harnesses.md](harnesses.md#opencode).

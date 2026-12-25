@@ -2267,7 +2267,7 @@ def opencode():
                CLAUDE_CONFIG_DIR=os.path.join(d, "claude"), ANTIGRAVITY_CONFIG_DIR=os.path.join(d, "agy"),
                PI_CODING_AGENT_DIR=os.path.join(d, "pi"))
     client = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"))
-    plugin, bridges = os.path.join(home, "plugins", "currents"), []
+    plugin, bridges = os.path.join(home, "plugins", "currents.js"), []
 
     def cl(*args, **more):
         p = subprocess.run([sys.executable, client, "--as", "moss", "notify"] + list(args), capture_output=True,
@@ -2300,7 +2300,7 @@ def opencode():
     try:
         rc, out = cl("install", "opencode")
         assert rc == 0 and "installed the OpenCode plugin" in out, out
-        with open(os.path.join(plugin, "config.json"), encoding="utf-8") as f:
+        with open(os.path.join(home, "plugins", "currents.json"), encoding="utf-8") as f:
             assert json.load(f) == {"name": "moss", "python": sys.executable, "client": client, "url": env["CURRENTS_URL"], "dir": keys}
         assert not os.path.exists(os.path.join(home, "opencode.json")), "somebody's config is not ours to write"
 
@@ -2348,7 +2348,7 @@ def opencode():
         rc, out = cl("on", CURRENTS_SESSION="opencode:ses_one")
         assert rc == 0 and "wakes its session" in out and not im.notify_is_off("moss"), out
         rc, out = cl("off")
-        assert rc == 0 and not os.path.exists(plugin), out
+        assert rc == 0 and os.listdir(os.path.dirname(plugin)) == [], out
     finally:
         for p in bridges:
             if p.poll() is None:

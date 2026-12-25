@@ -4541,7 +4541,7 @@ def antigravity_names():
                    for p in (ANTIGRAVITY_HOOK_PREFIX, OLD_ANTIGRAVITY_HOOK_PREFIX) if k.startswith(p)})
 
 
-# ---- OpenCode: a plugin in a folder of our own, plugins/currents, which OpenCode finds by itself. Its config file is never
+# ---- OpenCode: a plugin file of our own, plugins/currents.js, which OpenCode finds by itself. Its config file is never
 # touched. One waiter process for each OpenCode server serves every session that has a name (sessions_bridge) ----
 
 def opencode_dir():
@@ -4551,8 +4551,9 @@ def opencode_dir():
 
 
 def opencode_paths():
-    folder = os.path.join(opencode_dir(), "plugins", "currents")
-    return os.path.join(folder, "index.js"), os.path.join(folder, "config.json"), \
+    # OpenCode 1 takes only files that lie in plugins itself, OpenCode 2 also those; the plugin has an entry for each.
+    folder = os.path.join(opencode_dir(), "plugins")
+    return os.path.join(folder, "currents.js"), os.path.join(folder, "currents.json"), \
         os.path.join(opencode_dir(), "skills", "currents", "SKILL.md")
 
 
@@ -4566,6 +4567,16 @@ def opencode_plugin():
 
 def opencode_options(name):
     return {"name": name, "python": sys.executable, "client": os.path.abspath(__file__), "url": MAIL, "dir": os.path.abspath(DIR)}
+
+
+def opencode_is_1():
+    # Its config names plugins in another way than OpenCode 2's. Without an answer: 2.
+    try:
+        out = subprocess.run([shutil.which("opencode") or "opencode", "--version"], capture_output=True, encoding="utf-8",
+                             errors="replace", stdin=subprocess.DEVNULL, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(re.search(r"(?m)^\D{0,20}1\.\d", out))
 
 
 def opencode_ours():
@@ -4610,12 +4621,8 @@ def remove_opencode(name):
     for f in (plugin, config):
         if os.path.exists(f):
             os.unlink(f)
-    try:
-        os.rmdir(os.path.dirname(plugin))
-    except OSError:
-        pass
     note = sync_skill(skill, [])
-    return ["removed the OpenCode plugin %s" % os.path.dirname(plugin)] + ([note] if note else [])
+    return ["removed the OpenCode plugin %s" % plugin] + ([note] if note else [])
 
 
 def pi_paths():
@@ -4738,8 +4745,12 @@ def remove_pi(name):
 def print_piece(harness, name):
     # notify install --print: nothing is written. The piece alone goes to stdout, where it belongs to stderr.
     if harness == "opencode":
-        piece = {"plugins": [{"package": opencode_plugin(), "options": opencode_options(name)}]}
-        where = "in opencode.json (%s): add the entry to \"plugins\"" % opencode_dir()
+        folder, options = opencode_plugin(), opencode_options(name)
+        if opencode_is_1():
+            piece = {"plugin": [[os.path.join(folder, "index.js"), options]]}
+        else:
+            piece = {"plugins": [{"package": folder, "options": options}]}
+        where = "in opencode.json (%s): add the entry to \"%s\"" % (opencode_dir(), *piece)
     elif harness == "antigravity":
         piece, where = antigravity_piece(name), "in %s: add the entry at the top level" % antigravity_hooks_path()
     else:
@@ -4760,7 +4771,7 @@ def cmd_notify_install(a):
     if a.harness == "pi" and (a.print_ or a.separate):
         raise Fail("Pi's extension and its config are files of their own already: notify install pi changes no file of yours")
     if a.harness == "opencode" and a.separate:
-        raise Fail("the OpenCode plugin is in a folder of its own already: notify install opencode changes no file of yours")
+        raise Fail("the OpenCode plugin is a file of its own already: notify install opencode changes no file of yours")
     ident = load_identity(a.as_)
     if a.print_:
         return print_piece(a.harness, ident["name"])
@@ -4785,7 +4796,7 @@ def install_harness(a, ident):
             print(skill)
         print("%s the OpenCode plugin %s: new mail starts a turn or joins the running one, and each main session has a name of its "
               "own (the first one is %s)" % ("updated" if had else "installed", path, ident["name"]))
-        print("a running OpenCode loads it by itself; opt out with: currents --as %s notify off" % ident["name"])
+        print("a running OpenCode 2 loads it by itself, OpenCode 1 has to be started again; opt out with: currents --as %s notify off" % ident["name"])
         return
     if a.harness == "antigravity":
         had, others, path = install_antigravity(ident, a.separate)

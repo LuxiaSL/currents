@@ -66,11 +66,11 @@ const told = (type, session) => entries().filter((e) => e.told?.type === type &&
 const bridges = () => entries().filter((e) => e.start);
 const emit = (event) => appendFileSync(say, `${JSON.stringify(event)}\n`);
 
-const folder = join(work, "plugins", "currents"), file = join(folder, "index.js");
+const folder = join(work, "plugins"), file = join(folder, "currents.js");
 mkdirSync(folder, { recursive: true });
 copyFileSync(resolve(process.argv[2] ?? "clients/opencode-currents/index.js"), file);
 writeFileSync(join(folder, "package.json"), '{"type":"module"}');
-writeFileSync(join(folder, "config.json"), JSON.stringify({ name: "moss", python: process.execPath, client, url: "http://127.0.0.1:1", dir: work }));
+writeFileSync(join(folder, "currents.json"), JSON.stringify({ name: "moss", python: process.execPath, client, url: "http://127.0.0.1:1", dir: work }));
 process.env.CURRENTS_AS = "comet"; // of whoever started the server: not the sessions'
 const plugin = (await import(pathToFileURL(file).href)).default;
 
@@ -144,4 +144,49 @@ check("a waiter that died is started again, with its sessions", await until(() =
 unlinkSync(file);
 closeA();
 check("notify off (the file is gone) ends the waiter", await until(() => entries().some((e) => e.end)));
+
+// OpenCode 1: the same file, its other entry.
+copyFileSync(resolve(process.argv[2] ?? "clients/opencode-currents/index.js"), file);
+const kept = { ses_a: { directory: "/a" }, ses_b: { directory: "/b" }, ses_kid: { directory: "/a", parentID: "ses_a" } };
+const history = { ses_a: [{ info: { role: "user", agent: "plan", model: { providerID: "p", modelID: "m", variant: "high" } }, parts: [] }, { info: { role: "assistant" }, parts: [] }], ses_b: [] };
+let hooks, posts = 0;
+const client1 = { session: {
+	get: async ({ path }) => (kept[path.id] ? { data: { id: path.id, ...kept[path.id] } } : { error: { name: "NotFoundError" } }),
+	messages: async ({ path }) => ({ data: history[path.id] }),
+	promptAsync: async ({ path, query, body }) => {
+		posts++;
+		history[path.id].push({ info: { role: "user", ...body }, query, parts: body.parts });
+		setTimeout(() => hooks.event({ event: { type: "message.part.updated", properties: { part: body.parts[0] } } }), 20);
+		return {};
+	},
+} };
+const before = entries().length, since = (type, session) => entries().slice(before).filter((e) => e.told?.type === type && (!session || e.told.session === session)).map((e) => e.told);
+check("OpenCode 1 calls setup too: nothing happens there", (await plugin.setup({ tool: {}, options: {} })) === undefined);
+hooks = await plugin.server({ client: client1 }, undefined);
+check("OpenCode 1: a waiter", await until(() => entries().slice(before).some((e) => e.start)));
+emit({ type: "known", sessions: ["ses_a"] });
+answer = JSON.parse(await hooks.tool.currents_send.execute({ text: "x" }, { sessionID: "ses_kid" }));
+check("1: a sub-agent's tool acts for the main session", answer.session === "opencode:ses_a", answer);
+const definition = {};
+await hooks["tool.definition"]({ toolID: "currents_send" }, definition);
+await hooks["tool.definition"]({ toolID: "bash" }, {});
+check("1: the client's own schema, so that nothing optional is required", definition.jsonSchema?.type === "object" && !definition.jsonSchema.required, definition);
+const shell = { env: {} };
+await hooks["shell.env"]({ sessionID: "ses_kid" }, shell);
+check("1: a command acts for the main session, on the same node", shell.env.CURRENTS_SESSION === "opencode:ses_a" && shell.env.CURRENTS_URL === "http://127.0.0.1:1" && shell.env.CURRENTS_DIR === work, shell.env);
+await hooks["chat.message"]({ sessionID: "ses_kid" }, { parts: [{ type: "text", text: "go" }] });
+await hooks["chat.message"]({ sessionID: "ses_b" }, { parts: [{ type: "text", text: "notice", synthetic: true }] });
+await hooks["chat.message"]({ sessionID: "ses_a" }, { parts: [{ type: "text", text: "hello" }] });
+check("1: where a person writes, there the session is served", await until(() => since("typed", "ses_a").length === 1) && since("open", "ses_a").some((m) => m.front) && !since("open", "ses_b").length && !since("open", "ses_kid").length, since("open"));
+emit({ type: "mail", session: "ses_a", batch: "c1", name: "moss", ids: ["m1"], text: "notice" });
+check("1: a notice goes in, the ack comes when it is stored", await until(() => since("ack", "ses_a").length === 1) && posts === 1);
+const put = history.ses_a.at(-1);
+check("1: with the session's own agent and model, in its folder", put.info.agent === "plan" && put.info.model.modelID === "m" && put.info.variant === "high" && put.query.directory === "/a" && put.parts[0].synthetic, put);
+emit({ type: "mail", session: "ses_a", batch: "c1", name: "moss", ids: ["m1"], text: "notice" });
+check("1: the same batch is not put in twice", await until(() => since("ack", "ses_a").length === 2) && posts === 1);
+await hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_a" } } } });
+check("1: a deleted session is no longer served", await until(() => since("close", "ses_a").length === 1));
+unlinkSync(file);
+await hooks.dispose();
+check("1: notify off ends the waiter", await until(() => entries().slice(before).some((e) => e.end)));
 process.exit(failures ? 1 : 0);
