@@ -689,6 +689,38 @@ mod vouched_tests {
         }
     }
 
+    /// A membership event has a text of its writer's choice: who blocks the writer doesn't see it, nor hears of an add,
+    /// while the event itself counts, for everybody.
+    #[test]
+    fn a_block_holds_for_membership_events_too() {
+        for by_computer in [false, true] {
+            let n = net();
+            assert!(!n.letter());
+            n.pod.new_current(&n.dana, "x", &["h.bob".into()], "", false).unwrap();
+            sync(&n.pod, &n.mac);
+            let topic = |text: &str| craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "dana/x",
+                                           &format!(r#"{{"event":{{"op":"topic","topic":"{text}"}},"room":"dana/x"}}"#), text, &[&n.bob.key]);
+            let e = topic("before");
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(n.sees(&n.bob, &id));
+            let whom = if by_computer { n.mac.host_name(&fmt_key(&n.pod.me())) } else { "dana".into() };
+            n.mac.rules_change(&n.bob, &json!({ "do": "block", "name": whom, "computer": by_computer })).unwrap();
+            let e = topic("read this");
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap();
+            assert!(!n.sees(&n.bob, &id), "by computer: {by_computer}");
+            assert_eq!(n.mac.current_state("dana/x").unwrap().unwrap().topic, "read this", "it counts all the same");
+
+            n.pod.new_current(&n.dana, "y", &["h.bob".into()], "", false).unwrap();
+            sync(&n.pod, &n.mac);
+            assert!(n.mac.current_state("dana/y").unwrap().unwrap().is_member("h.bob"));
+            n.mac.check_audience();
+            let told = n.mac.store.notices(crate::wake::ADDED_THREAD).unwrap();
+            assert!(told.iter().all(|t| !t.1.contains("dana/y")), "{told:?}");
+        }
+    }
+
     /// ops.eve's node is a guest as well, invited to `share`. Everybody here knows its keys.
     fn eve(n: &N, ops: &Node, share: &str) -> Seed {
         let eve = Seed::generate();
