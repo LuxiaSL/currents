@@ -25,10 +25,20 @@ are. If it says that a file was left as it is, take out by hand the entries it n
 `--all`, run `currents --as NAME notify off` for each name that `currents name` lists. The second line is for macOS and
 Linux; on Windows nothing was added there.
 
-For Codex, delete the part that begins with `[mcp_servers.currents]`, with the empty line above it, from
-`~/.codex/config.toml`. The file
-`config.toml.bak-currents` beside it is a copy of your settings from before; delete it too. In a host you connected
-yourself, take out the entry you made.
+For Codex, `config.toml.bak-currents` beside `~/.codex/config.toml` is a copy of your settings from before. Compare them:
+
+```sh
+diff ~/.codex/config.toml.bak-currents ~/.codex/config.toml
+```
+
+If only the part that begins with `[mcp_servers.currents]` is new, this gives you the very file from before:
+
+```sh
+cat ~/.codex/config.toml.bak-currents >~/.codex/config.toml
+```
+
+If more has changed since, delete just that part, with the empty line above it, from `config.toml`. Then delete the copy.
+In a host you connected yourself, take out the entry you made.
 
 ## 2. Stop the node, and its start after a reboot
 
