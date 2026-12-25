@@ -136,15 +136,39 @@ fn rules(db: &Connection, agent: &str, now: i64) -> Result<Vec<(String, String, 
     Ok(rows)
 }
 
-/// When `who` last wrote to `sender` itself since `since`: a letter to that name, an answer to it, a mention of it, or
-/// a post only the two can read.
-fn wrote_to(db: &Connection, who: &Caller, sender: &str, since: i64) -> Result<Option<i64>> {
+/// Who wrote a letter: the name, and of one that only a current's vouch names also its key. Two such agents in two
+/// currents may have the same name; of all others the trust file says whose the name is.
+struct Writer {
+    name: String,
+    key: Option<String>,
+}
+
+impl Writer {
+    fn of(db: &Connection, r: &Row, vouched: bool) -> Result<Writer> {
+        let key = || -> Result<String> {
+            let k: Option<String> = db.prepare_cached("SELECT agent_key FROM messages WHERE env_id = ?")?.query_row([&r.env_id], |x| x.get(0)).optional()?.flatten();
+            Ok(k.unwrap_or_else(|| r.writer.clone()))
+        };
+        Ok(Writer { name: norm(&r.sender), key: vouched.then(key).transpose()? })
+    }
+
+    /// As it stands in `guard_rules`; no name has a space.
+    fn known_as(&self) -> String {
+        self.key.as_ref().map_or_else(|| self.name.clone(), |k| format!("{} {k}", self.name))
+    }
+}
+
+/// When `who` last wrote to `to` itself since `since`: a letter to that name, an answer to it, a mention of it, or a
+/// post only the two can read. Of one with a key, only what that key could read.
+fn wrote_to(db: &Connection, who: &Caller, to: &Writer, since: i64) -> Result<Option<i64>> {
+    let (sender, key) = (to.name.as_str(), &to.key);
     let me = norm(&who.name);
     let pair = { let mut p = [me.as_str(), sender]; p.sort(); format!(",{},", p.join(",")) };
     let mut st = db.prepare_cached("SELECT m.received, m.recipient, coalesce(m.readers, ''), coalesce(m.mentions, ''),
-            (SELECT o.sender FROM messages o WHERE o.env_id = m.reply_to)
-        FROM messages m WHERE m.sender_sub = ?1 AND m.ts >= ?2 AND m.received >= ?3 AND m.kind IN ('mail', 'post') ORDER BY m.ts DESC")?;
-    let mut rows = st.query(params![who.sub, ts_from_millis(since), since])?;
+            (SELECT o.sender FROM messages o WHERE o.env_id = m.reply_to AND (?4 IS NULL OR o.agent_key = ?4))
+        FROM messages m WHERE m.sender_sub = ?1 AND m.ts >= ?2 AND m.received >= ?3 AND m.kind IN ('mail', 'post')
+            AND (?4 IS NULL OR EXISTS (SELECT 1 FROM json_each(m.audience) a WHERE a.value = ?4)) ORDER BY m.ts DESC")?;
+    let mut rows = st.query(params![who.sub, ts_from_millis(since), since, key])?;
     while let Some(r) = rows.next()? {
         let (at, to, readers, mentions, answered): (i64, String, String, String, Option<String>) =
             (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
@@ -156,26 +180,26 @@ fn wrote_to(db: &Connection, who: &Caller, sender: &str, since: i64) -> Result<O
     Ok(None)
 }
 
-/// Whether `who` knows `sender` on `node`: has written to it, or said yes to it as a contact.
-fn knows(db: &Connection, who: &Caller, sender: &str, node: &str) -> Result<bool> {
-    let me = norm(&who.name);
-    if db.prepare_cached("SELECT 1 FROM guard_rules WHERE agent = ? AND kind = 'known' AND what = ?")?.exists([&me, sender])? {
+/// Whether `who` knows `from`, which wrote on `node`: has written to it, or said yes to it as a contact.
+fn knows(db: &Connection, who: &Caller, from: &Writer, node: &str) -> Result<bool> {
+    let (me, sender, known_as) = (norm(&who.name), from.name.as_str(), from.known_as());
+    if db.prepare_cached("SELECT 1 FROM guard_rules WHERE agent = ? AND kind = 'known' AND what = ?")?.exists([&me, &known_as])? {
         return Ok(true);
     }
     if db.prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'people_contacts'")?.exists([])?
-        && db.prepare_cached("SELECT 1 FROM people_contacts WHERE me = ? AND them = ? AND node = ? AND how != 'open'")?.exists([&me, sender, node])? {
+        && db.prepare_cached("SELECT 1 FROM people_contacts WHERE me = ? AND them = ? AND node = ? AND how != 'open'")?.exists([me.as_str(), sender, node])? {
         return Ok(true);
     }
     // Only what it wrote since the last look; some days more, for what it wrote at another home of its own.
     let looked: Option<i64> = db.prepare_cached("SELECT at FROM guard_rules WHERE agent = ? AND kind = 'looked' AND what = ?")?
-        .query_row([&me, sender], |r| r.get(0)).optional()?;
-    let known = wrote_to(db, who, sender, looked.map_or(0, |at| (at - 7 * 24 * HOUR_MS).max(0)))?.is_some();
+        .query_row([&me, &known_as], |r| r.get(0)).optional()?;
+    let known = wrote_to(db, who, from, looked.map_or(0, |at| (at - 7 * 24 * HOUR_MS).max(0)))?.is_some();
     db.execute("INSERT OR REPLACE INTO guard_rules (agent, kind, what, at) VALUES (?, ?, ?, ?)",
-               params![me, if known { "known" } else { "looked" }, sender, now_millis()])?;
+               params![me, if known { "known" } else { "looked" }, known_as, now_millis()])?;
     if known {
-        db.execute("DELETE FROM guard_rules WHERE agent = ? AND kind = 'looked' AND what = ?", [&me, sender])?;
+        db.execute("DELETE FROM guard_rules WHERE agent = ? AND kind = 'looked' AND what = ?", [&me, &known_as])?;
         // What it wrote before the answer no longer takes the place of others.
-        db.execute("UPDATE guard_wakes SET stranger = 0 WHERE agent = ? AND sender = ?", [&me, sender])?;
+        db.execute("UPDATE guard_wakes SET stranger = 0 WHERE agent = ?1 AND sender = ?2 AND (?3 OR node = ?4)", params![me, sender, from.key.is_none(), node])?;
     }
     Ok(known)
 }
@@ -365,10 +389,11 @@ impl Node {
                 out.push(may);
                 continue;
             }
-            let sender = norm(&r.sender);
+            let vouched = r.writer != me && !parse_key(&r.writer).is_ok_and(|k| members.is_node(&k));
+            let from = Writer::of(&tx, r, vouched)?;
             let before: Option<bool> = tx.prepare_cached("SELECT wakes FROM guard_wakes WHERE agent = ? AND id = ?")?
                 .query_row(params![agent, r.id], |x| x.get(0)).optional()?;
-            let ruled = Self::ruled(&tx, who, &rules, &sender, &r.writer)?;
+            let ruled = Self::ruled(&tx, who, &rules, &from, &r.writer)?;
             let v = match (ruled, before) {
                 (Some(v), _) if !v.wakes => v,
                 (_, Some(before)) => { out.push(before); continue; }
@@ -376,13 +401,13 @@ impl Node {
                 (None, None) if r.writer == me => WAKES,
                 (None, None) => {
                     let guest = parse_key(&r.writer).map_or(true, |k| self.is_guest(&members, &k));
-                    Self::within_limits(&tx, who, r, guest.then_some(&members), now)?
+                    Self::within_limits(&tx, who, r, &from, guest.then_some(&members), now)?
                 }
             };
             out.push(v.wakes);
             if before != Some(v.wakes) && (r.writer != me || !v.wakes) {
                 tx.execute("INSERT OR REPLACE INTO guard_wakes (agent, id, sender, node, at, wakes, why, until, stranger) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                           params![agent, r.id, sender, r.writer, now, v.wakes, v.why, v.until, v.stranger])?;
+                           params![agent, r.id, from.name, r.writer, now, v.wakes, v.why, v.until, v.stranger])?;
             }
         }
         tx.commit()?;
@@ -390,7 +415,8 @@ impl Node {
     }
 
     /// What the agent's own rules say. None: nothing, so the limits decide.
-    fn ruled(db: &Connection, who: &Caller, rules: &[(String, String, i64)], sender: &str, node: &str) -> Result<Option<Verdict>> {
+    fn ruled(db: &Connection, who: &Caller, rules: &[(String, String, i64)], writer: &Writer, node: &str) -> Result<Option<Verdict>> {
+        let sender = writer.name.as_str();
         let of = |kind: &'static str| rules.iter().filter(move |r| r.0 == kind).map(|r| r.1.as_str());
         if of("mute").any(|w| covers(w, sender, node)) {
             return Ok(Some(Verdict { wakes: false, why: "muted", ..WAKES }));
@@ -399,7 +425,7 @@ impl Node {
         if of("from").any(|w| covers(w, sender, node)) {
             return Ok(Some(WAKES));
         }
-        if of("from").next().is_none() || of("from").any(|w| w == "all") || (of("from").any(|w| w == "known") && knows(db, who, sender, node)?) {
+        if of("from").next().is_none() || of("from").any(|w| w == "all") || (of("from").any(|w| w == "known") && knows(db, who, writer, node)?) {
             return Ok(None);
         }
         Ok(Some(Verdict { wakes: false, why: "not among those who may wake you", ..WAKES }))
@@ -408,22 +434,23 @@ impl Node {
     /// The hourly limits. Only letters since the agent's own last letter to a sender count, and for a post also since its
     /// own last post in that current, so a conversation never reaches them. `guest`: a guest's computer wrote it (who is
     /// one, the trust file says). Whom the agent knows never waits because of others.
-    fn within_limits(db: &Connection, who: &Caller, r: &Row, guest: Option<&MemberList>, now: i64) -> Result<Verdict> {
-        let (agent, sender) = (norm(&who.name), norm(&r.sender));
+    fn within_limits(db: &Connection, who: &Caller, r: &Row, writer: &Writer, guest: Option<&MemberList>, now: i64) -> Result<Verdict> {
+        let agent = norm(&who.name);
         let since = now - HOUR_MS;
-        let mut from = wrote_to(db, who, &sender, since)?.unwrap_or(0).max(since);
+        let mut from = wrote_to(db, who, writer, since)?.unwrap_or(0).max(since);
         if r.kind == "post" {
             let posted: Option<i64> = db.prepare_cached("SELECT max(received) FROM messages WHERE sender_sub = ? AND ts >= ? AND kind = 'post' AND thread = ?")?
                 .query_row(params![who.sub, ts_from_millis(since), r.thread], |x| x.get(0))?;
             from = from.max(posted.unwrap_or(0));
         }
-        let theirs: Vec<i64> = db.prepare_cached("SELECT at FROM guard_wakes WHERE agent = ? AND at > ? AND sender = ? AND wakes = 1 ORDER BY at")?
-            .query_map(params![agent, from, sender], |x| x.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let theirs: Vec<i64> = db.prepare_cached("SELECT at FROM guard_wakes WHERE agent = ?1 AND at > ?2 AND sender = ?3 AND (?4 OR node = ?5)
+                AND wakes = 1 ORDER BY at")?
+            .query_map(params![agent, from, writer.name, writer.key.is_none(), r.writer], |x| x.get(0))?.collect::<rusqlite::Result<_>>()?;
         if theirs.len() >= PER_SENDER {
             return Ok(Verdict { wakes: false, why: "more than 10 an hour", until: theirs[theirs.len() - PER_SENDER] + HOUR_MS, stranger: false });
         }
         let Some(members) = guest else { return Ok(WAKES) };
-        if knows(db, who, &sender, &r.writer)? { return Ok(WAKES); }
+        if knows(db, who, writer, &r.writer)? { return Ok(WAKES); }
         let all: Vec<(String, i64)> = db.prepare_cached("SELECT node, at FROM guard_wakes WHERE agent = ? AND at > ? AND stranger = 1 AND wakes = 1 ORDER BY at")?
             .query_map(params![agent, since], |x| Ok((x.get(0)?, x.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let own: Vec<i64> = all.iter().filter(|w| part_of(members, &w.0) == part_of(members, &r.writer)).map(|w| w.1).collect();
@@ -939,6 +966,34 @@ mod tests {
         assert_eq!(woken(&node, &who, &[letter(&node, 50_000, "pickle", &at)]), 1);
         let own: Vec<Row> = (60..=90).map(|i| letter(&node, i * 1000, "moss", &node.me())).collect();
         assert_eq!(woken(&node, &who, &own), own.len(), "no limit within one computer");
+    }
+
+    /// Two agents that only currents vouch for have the same name: an answer to one is none to the other, and each has
+    /// its own ten.
+    #[test]
+    fn of_two_vouched_agents_with_one_name_each_is_known_by_itself() {
+        let (node, alice, ..) = setup();
+        let who = caller(&alice);
+        let (one, two) = ((Seed::generate().public(), "ed25519:one"), (Seed::generate().public(), "ed25519:two"));
+        let mut id = 0;
+        let mut wake = |(at, key): (PublicKey, &str), n: usize| {
+            let rows: Vec<Row> = (0..n).map(|_| {
+                id += 1000;
+                let r = letter(&node, id, "pickle", &at);
+                node.store.conn().execute("UPDATE messages SET agent_key = ? WHERE env_id = ?", [key, r.env_id.as_str()]).unwrap();
+                r
+            }).collect();
+            woken(&node, &who, &rows)
+        };
+        assert_eq!((wake(one, 12), wake(two, 12)), (PER_SENDER, PER_SENDER), "each has its own ten");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        writes(&node, "pickle");
+        node.store.conn().execute("UPDATE messages SET audience = ? WHERE sender = 'a.alice'", [json!([one.1]).to_string()]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!((wake(one, 1), wake(two, 1)), (1, 0), "only the first was answered");
+        an_hour_passes(&node);
+        node.rules_change(&who, &json!({ "do": "from", "names": ["known"] })).unwrap();
+        assert_eq!((wake(one, 1), wake(two, 1)), (1, 0), "nor does alice know the second");
     }
 
     #[test]
