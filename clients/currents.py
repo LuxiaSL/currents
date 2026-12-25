@@ -4593,10 +4593,37 @@ def opencode_here():
     return bool(opencode_ours() or env_var("SESSION_PID") or any(waiter_pid(n, "opencode") for n in identities_here()))
 
 
+def opencode_changed(plugin, config):
+    # Somebody's changes to our plugin file aren't lost when it is rewritten or removed: they stay beside it, under a name that
+    # OpenCode doesn't load. Returns a line that says so, or None. Its config has the hash of what we wrote.
+    if os.path.islink(plugin):
+        return None  # only the link goes
+    with open(plugin, "rb") as f:
+        code = f.read()
+    try:
+        wrote = read_settings(config, need_hooks=False).get("sha256")
+    except (Fail, OSError):
+        wrote = None
+    if not wrote:
+        try:
+            with open(os.path.join(opencode_plugin(), "index.js"), "rb") as f:
+                wrote = hashlib.sha256(f.read()).hexdigest()
+        except (Fail, OSError):
+            pass
+    if hashlib.sha256(code).hexdigest() == wrote:
+        return None
+    n, kept = 1, plugin + ".changed"
+    while os.path.lexists(kept):
+        n, kept = n + 1, "%s.changed-%d" % (plugin, n + 1)
+    with open(kept, "xb") as f:
+        f.write(code)
+    return "%s had been changed since currents wrote it; that version is kept as %s" % (plugin, kept)
+
+
 def install_opencode(ident):
     name = ident["name"]
     plugin, config, skill = opencode_paths()
-    with open(os.path.join(opencode_plugin(), "index.js"), encoding="utf-8") as f:
+    with open(os.path.join(opencode_plugin(), "index.js"), encoding="utf-8", newline="") as f:
         code = f.read()
     had = opencode_ours()
     if had is False:
@@ -4610,8 +4637,11 @@ def install_opencode(ident):
         if not ours:
             raise Fail("%s is there already and not the one currents wrote; move it away, then run it again" % config)
     # The config first: OpenCode loads the plugin as soon as it sees the file.
-    write_text(config, json.dumps(opencode_options(name), indent=2) + "\n")
-    write_text(plugin, code)
+    kept = opencode_changed(plugin, config) if had else None
+    if kept:
+        sys.stderr.write("currents: %s\n" % kept)
+    write_text(config, json.dumps(dict(opencode_options(name), sha256=hashlib.sha256(code.encode()).hexdigest()), indent=2) + "\n")
+    write_text(plugin, code, newline="")
     no_longer_off(name)
     try:
         start_cursor(ident, "notify")
@@ -4632,11 +4662,12 @@ def remove_opencode(name):
     plugin, config, skill = opencode_paths()
     if not opencode_ours() or name and read_settings(config, need_hooks=False).get("name") != name:
         return []
+    kept = opencode_changed(plugin, config)
     for f in (plugin, config):
         if os.path.lexists(f):
             os.unlink(f)
     note = sync_skill(skill, [])
-    return ["removed the OpenCode plugin %s" % plugin] + ([note] if note else [])
+    return ["removed the OpenCode plugin %s" % plugin] + [x for x in (kept, note) if x]
 
 
 def pi_paths():

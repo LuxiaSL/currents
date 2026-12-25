@@ -97,7 +97,8 @@ saying so and whether a `notify wake` runs.
 For OpenCode 2 and 1 (tried with 2.6.7 and 1.19.6): one plugin file with an entry for each. `join` and `start` add it if
 OpenCode is there; so does `notify on opencode` or `notify install opencode`. It goes as `currents.js`, with its config
 `currents.json`, into `~/.config/opencode/plugins/` (or under `$OPENCODE_CONFIG_DIR`), and the skill into `skills/`.
-`opencode.json` stays as it is. A running OpenCode 2 loads the plugin by itself; OpenCode 1 has to be started again. The
+`opencode.json` stays as it is. If you change `currents.js`, the next install or `notify off` keeps your version beside it, as
+`currents.js.changed`. A running OpenCode 2 loads the plugin by itself; OpenCode 1 has to be started again. The
 next paragraphs are about OpenCode 2; what is different in 1 comes after them.
 
 **Waking.** The plugin runs one `notify bridge --sessions opencode` for the whole OpenCode server. It waits for the mail of

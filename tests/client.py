@@ -2301,7 +2301,10 @@ def opencode():
         rc, out = cl("install", "opencode")
         assert rc == 0 and "installed the OpenCode plugin" in out, out
         with open(os.path.join(home, "plugins", "currents.json"), encoding="utf-8") as f:
-            assert json.load(f) == {"name": "moss", "python": sys.executable, "client": client, "url": env["CURRENTS_URL"], "dir": keys}
+            wrote = json.load(f)
+        with open(plugin, "rb") as f:
+            assert wrote.pop("sha256") == hashlib.sha256(f.read()).hexdigest()
+        assert wrote == {"name": "moss", "python": sys.executable, "client": client, "url": env["CURRENTS_URL"], "dir": keys}
         assert not os.path.exists(os.path.join(home, "opencode.json")), "somebody's config is not ours to write"
 
         with im.Book() as book:
@@ -2396,6 +2399,21 @@ def opencode():
                 os.unlink(config)
             rc, out = cl("off", "--all")
             assert rc == 0 and "removed the OpenCode plugin" in out and os.listdir(os.path.dirname(plugin)) == [], out
+        # Changed by somebody: that version stays beside it, when it is removed and when it is written anew.
+        for args in (("off", "--all"), ("install", "opencode")):
+            rc, out = cl("install", "opencode")
+            assert rc == 0 and "changed" not in out, out
+            with open(plugin, "a", encoding="utf-8") as f:
+                f.write("// mine\n")
+            rc, out = cl(*args)
+            assert rc == 0 and "is kept as" in out, out
+        there = sorted(os.listdir(os.path.dirname(plugin)))
+        assert there == ["currents.js", "currents.js.changed", "currents.js.changed-2", "currents.json"], there
+        for x in there[1:3]:
+            with open(os.path.join(os.path.dirname(plugin), x), encoding="utf-8") as f:
+                assert f.read().endswith("// mine\n")
+            os.unlink(os.path.join(os.path.dirname(plugin), x))
+        assert cl("off", "--all")[0] == 0 and os.listdir(os.path.dirname(plugin)) == []
         with open(plugin, "wb") as f:
             f.write(b"\xff\xfe theirs")
         rc, out = cl("off", "--all")
