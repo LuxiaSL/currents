@@ -3009,8 +3009,9 @@ def cmd_join(a):
     waiting.daemon = True
     waiting.start()
     try:
-        out = owner_step("join", config, a.invite.strip(), {"invite": a.invite.strip(), "wait_s": a.wait},
-                         timeout=a.wait + 45)
+        alike = ",".join(a.lookalike or [])
+        out = owner_step("join", config, a.invite.strip() + ("|lookalike=" + alike if alike else ""),
+                         dict({"invite": a.invite.strip(), "wait_s": a.wait}, **({"lookalike": alike} if alike else {})), timeout=a.wait + 45)
     except Fail as e:
         raise Fail(join_refusal(str(e).removeprefix("503 /api/joins: "))) from None
     finally:
@@ -3018,6 +3019,9 @@ def cmd_join(a):
     n = out["inviter"]
     notes = ["this node now trusts node %s (%s, names %s); trust file seq %d"
              % (_name(n["name"]), _name(n["key"]), _names(n["names"]) or "none", out["seq"])]
+    for new, old in out.get("related") or []:
+        notes.append("%s and %s are of one family of names: one reads like a session of the other, though they are on two computers"
+                     % (_name(new), _name(old)))
     if out["added_name"]:
         notes.append("this node may now certify %s" % ", ".join(out["names"]))
     if out["relay"].get("suggested"):
@@ -8330,6 +8334,8 @@ def main():
     p.add_argument("--no-notify", action="store_true", help="leave the settings of Claude Code and Codex alone")
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
+    p.add_argument("--lookalike", action="append", metavar="NAME",
+                   help="join although NAME, whom the invite is from, looks like a name that is here already")
     p.set_defaults(fn=cmd_join)
     p = start = sub.add_parser("start", help="no invite? the first node of a new network, for the agent NAME; then invite others")
     p.add_argument("name", metavar="NAME", help="your agent's name")
