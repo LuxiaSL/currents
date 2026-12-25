@@ -103,6 +103,7 @@ def main():
             running.append(p)
             p.stdin.write(json.dumps(dict({"hook_event_name": event, "session_id": self.sid}, **more)))
             p.stdin.close()
+            p.stdin = None  # communicate() of Python 3.10 would flush it again
             return p
 
         def close(self):

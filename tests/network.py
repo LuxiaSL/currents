@@ -107,10 +107,10 @@ def main():
 
         # Outside the host's names: refused, and the uncertified key is dropped.
         rc, out = cl("ops", "--as", "s.mallory", "send", "--open", "--to", "alice", "spoof")
-        check("a name outside the host's names is refused", rc != 0 and "403" in out, out[-160:])
+        check("a name outside the host's names is refused", rc != 0 and "s.mallory" in out and "To get one: currents name" in out, out)
         check("the refused key is not kept", not os.path.exists(ident("ops", "s.mallory")))
         rc, out = cl("pod", "--as", "s.other", "whoami")
-        check("the pod may not certify the mac's other names", rc != 0 and "403" in out, out[-160:])
+        check("the pod may not certify the mac's other names", rc != 0 and "s.other" in out and "To get one: currents name" in out, out)
 
         # Two homes: alice's key on the pod too. Its first use there gets the pod's certificate.
         with open(ident("mac", "alice")) as f:
