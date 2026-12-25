@@ -745,8 +745,10 @@ fn add_contact(node: &Node, c: &Contact) -> Result<(), ApiError> {
     let (them, mine) = (norm(c.them), norm(c.me));
     edit_trust(node, |list, _, db| {
         if let Some(h) = held(list, &agents, &them, c.node).filter(|h| h.same || !c.meant) {
+            // After an ask of one's own there may be none of theirs here to say yes to.
+            let how = if c.how == "asked" { format!("ask again: currents people ask {them} \"...\" --lookalike") } else { format!("say so: currents people yes {them} --lookalike") };
             return Err(bad(409, if h.same { h.why(&them) } else {
-                format!("{}. If you mean this one all the same, say so: currents people yes {them} --lookalike, or ask them with --lookalike (the tool people: lookalike true)", h.why(&them))
+                format!("{}. If you mean this one all the same, {how} (the tool people: lookalike true)", h.why(&them))
             }));
         }
         match list.nodes.iter().position(|n| n.key == c.node) {
@@ -2683,6 +2685,32 @@ mod tests {
         assert_eq!(yes(), "yes");
         other(&p, "biscu1t");
         assert!(yes() == "yes" && trusts(&p, &b));
+    }
+
+    /// The look-alike came after the ask: what pickle is told to do then works, whether biscuit asked too or said yes.
+    #[test]
+    fn a_look_alike_that_comes_after_the_ask_names_a_way_that_works() {
+        for crossed in [true, false] {
+            let (_, p, b, _) = tidepool();
+            let ask = |meant| new_ask(&p, &who(&p, "pickle"), "biscuit", "shall we?", "", meant).unwrap().unwrap();
+            ask(false);
+            edit_trust(&p, |list, _, _| {
+                list.nodes.push(NodeEntry { name: "o".into(), key: fmt_key(&Seed::generate().public()), addrs: vec![], names: vec!["b1scuit".into()] });
+                Ok(())
+            }).unwrap();
+            if crossed { new_ask(&b, &who(&b, "biscuit"), "pickle", "shall we?", "", false).unwrap().unwrap(); }
+            let hears = || if crossed { ask_to(&p, &b, Some(pass(&b)), "biscuit", "pickle") } else {
+                say_to(&p, &b, None, What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true, keys: None })
+            };
+            hears();
+            assert!(!trusts(&p, &b));
+            let t = told(&p, "pickle");
+            assert!(t.iter().any(|t| t.contains("biscuit looks like b1scuit") && t.contains("currents people ask biscuit \"...\" --lookalike")), "{t:?}");
+            assert!(!t.iter().any(|t| t.contains("people yes biscuit")), "{t:?}");
+            ask(true);
+            assert_eq!(state(&hears()), "yes", "crossed: {crossed}");
+            assert!(trusts(&p, &b));
+        }
     }
 
     #[test]
