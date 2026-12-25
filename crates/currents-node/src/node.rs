@@ -2946,6 +2946,11 @@ impl Node {
 
     pub fn current_plan(&self, current: &str, from: &str, event: Option<&currents_core::current::Event>, members: &MemberList,
                      agents: &[Agent]) -> Result<Plan, ApiError> {
+        if crate::store::letters_of(current).is_some() {
+            return Err(ApiError::new(400, format!(
+                "not sent: \"{current}\" holds single letters, which are no current's, so nothing is posted there. Answer one by its id: \
+                 currents reply ID TEXT, or the tool send to its writer")));
+        }
         let state = self.current_state(current)?;
         // A private current is hidden from anyone who is not (and was not) a member: every refusal to such a caller is
         // the answer for a current that does not exist (same status, same text), as `current_view` gives.
@@ -3116,6 +3121,11 @@ impl Node {
     /// One current as the caller sees it: kind, topic, members, creator, history, whether the caller is a member.
     pub fn current_info(&self, who: &Caller, current: &str, senders: &[String]) -> Result<Value, ApiError> {
         use currents_core::current::Kind;
+        if let Some(name) = crate::store::letters_of(current) {
+            return Ok(json!({ "id": current, "label": current, "kind": "letters", "creator": null, "history": "full",
+                              "topic": format!("Letters that have the name {name} on them and are not in it"),
+                              "members": senders, "participants": true, "member": false, "created": true }));
+        }
         let state = self.current_state(current)?;
         let me = norm(&who.name);
         Ok(match state {
@@ -3162,6 +3172,9 @@ impl Node {
         let me = norm(&who.name);
         if who.is_node_view() {
             return Ok(info); // every current this node holds, a current whose creation has not reached it included
+        }
+        if info["kind"] == "letters" && info["members"].as_array().is_some_and(|m| !m.is_empty()) {
+            return Ok(info); // the caller reads some of them
         }
         let known = info["member"] == true || info["former"].as_array().is_some_and(|f| f.iter().any(|n| n.as_str() == Some(me.as_str())));
         if (info["kind"] != "open" && !known) || info["created"] == false {
@@ -3278,7 +3291,7 @@ pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str) -> Strin
         from,
         one_line(host),
         one_line(&r.recipient),
-        one_line(&r.thread),
+        one_line(&r.shown_in()),
         quoted_body(r, max_text, base)
     )
 }
@@ -3304,7 +3317,7 @@ pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str) -> String
     } else {
         format!(" to {}", one_line(&r.recipient))
     };
-    format!("{} {} {when}Z{to}:\n{}", currents_core::short_id(&r.env_id), one_line(&r.thread), quoted_body(r, max_text, base))
+    format!("{} {} {when}Z{to}:\n{}", currents_core::short_id(&r.env_id), one_line(&r.shown_in()), quoted_body(r, max_text, base))
 }
 
 /// A message's text (cut at `max_text`, with a note to `get` the rest) and attachments, every line quoted ("> ").
@@ -4372,6 +4385,44 @@ pub(crate) mod tests {
         not_sent(&node, &dana, answer("h.finn,h.eve"));
         // Any other thread is as it was.
         assert_eq!(node.send(&finn, &json!({ "to": "dana,h.eve", "thread": "elm", "text": "x" })).unwrap().row.kind, "mail");
+    }
+
+    /// Letters from an older node (here `post`, which takes any thread) that name a DM or a current they are not in.
+    #[test]
+    fn a_letter_beside_a_talk_is_listed_and_answered_but_never_in_it() {
+        let (node, _, _, _) = homes();
+        let [dana, eve, finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let (dm, plan) = ("dm:dana+h.eve", "h.eve/launch");
+        node.current_send(&eve, dm, json!({ "text": "a question" }), None).unwrap();
+        node.new_current(&eve, "launch", &["dana".into()], "", false).unwrap();
+        for (who, thread) in [(&dana, dm), (&finn, dm), (&dana, plan), (&finn, plan)] {
+            node.post(who, &json!({ "to": "h.eve", "thread": thread, "text": format!("from {}", who.name) })).unwrap();
+        }
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        let texts = |who: &Caller, id: &str| node.store.thread_causal(id, who, &q, 100).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect::<Vec<_>>();
+        assert_eq!(texts(&eve, dm), ["a question", "from dana"]);
+        assert_eq!(texts(&eve, "mail:dm:dana+h.eve"), ["from h.finn"]);
+        assert_eq!(texts(&eve, "mail:h.eve/launch"), ["from dana", "from h.finn"]);
+        assert!(!texts(&eve, plan).iter().any(|t| t.starts_with("from")));
+        let listed = node.currents(&eve).unwrap();
+        for id in ["mail:dm:dana+h.eve", "mail:h.eve/launch"] {
+            let r = listed.iter().find(|r| r["id"] == id).unwrap();
+            assert!(r["kind"] == "letters" && r["member"] == false && r["unread"].as_i64() > Some(0), "{r}");
+            assert_eq!(node.current_view(&eve, id).unwrap()["kind"], "letters");
+        }
+        // dana learns of no letter that is not to dana.
+        assert!(!node.currents(&dana).unwrap().iter().any(|r| r["id"] == "mail:dm:dana+h.eve"));
+        assert_eq!(status(node.current_view(&dana, "mail:dm:dana+h.eve")), 404);
+        // Nothing is posted there, but a letter to the writer in that thread is one more letter.
+        assert_eq!(status(node.current_send(&eve, "mail:dm:dana+h.eve", json!({ "text": "x", "open": true }), None)), 400);
+        let row = node.send(&eve, &json!({ "to": "h.finn", "thread": "mail:dm:dana+h.eve", "text": "yes" })).unwrap().row;
+        assert_eq!((row.kind.as_str(), row.readers.as_deref()), ("mail", Some(",h.eve,h.finn,")));
+        assert_eq!(texts(&finn, "mail:dm:dana+h.eve"), ["from h.finn", "yes"]);
+
+        // Who joins the current later reads its posts, and not the letters that only have its name.
+        node.current_add(&eve, plan, &["h.finn".to_string()]).unwrap();
+        assert!(texts(&finn, plan).iter().any(|t| t.starts_with("created")));
+        assert_eq!(texts(&finn, "mail:h.eve/launch"), ["from h.finn"]);
     }
 
     #[test]

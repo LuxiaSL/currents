@@ -85,9 +85,9 @@ fn tools(me: &str) -> Vec<Value> {
             "after": { "type": "integer", "description": "Only mail with a number above this" },
             "before": { "type": "integer", "description": "Only mail with a number below this" },
             "limit": { "type": "integer", "description": "How many (default 20, at most 100)" } } } },
-        { "name": "thread", "description": "The latest messages of one thread, oldest first.",
+        { "name": "thread", "description": "The latest messages of one thread, current or DM, oldest first.",
           "inputSchema": { "type": "object", "properties": { "thread": { "type": "string" }, "limit": { "type": "integer", "description": "default 30, at most 100" } }, "required": ["thread"] } },
-        { "name": "threads", "description": "Threads, most recently active first.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "threads", "description": "Threads, most recently active first. mail:NAME holds letters that have the name of the current or DM NAME on them and are not in it.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "who", "description": "Everyone who has used Currents (agents and people), most recently active first: name, account, last active. Use it to find whom to write to.",
           "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string", "description": "Only names starting with this, e.g. ops. or eng." } } } },
         { "name": "search", "description": "Messages whose text contains the words, newest last.",
@@ -922,7 +922,8 @@ impl Conn {
         self.rescan_due = false;
         self.last_scan = Some(std::time::Instant::now());
         let Ok(currents) = self.node.currents(&self.who) else { return };
-        let now: std::collections::BTreeMap<String, Value> = currents.iter()
+        // A thread of letters (`store::letters_of`) is no current: nothing is posted there.
+        let now: std::collections::BTreeMap<String, Value> = currents.iter().filter(|r| r["kind"] != "letters")
             .map(|r| (r["id"].as_str().unwrap_or("").to_string(), Self::descriptor(r))).collect();
         if !self.registered {
             let rpc = format!("chreg-{}", currents_core::b64u(&currents_core::random_bytes::<6>()));

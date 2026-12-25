@@ -2,6 +2,7 @@
 //! can read it, a local integer id per envelope (the HTTP API's message number), and the API's bookkeeping
 //! (names seen, MCPL push cursors).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{mpsc, Mutex};
@@ -313,9 +314,14 @@ pub fn public_files(files: &str) -> serde_json::Value {
 }
 
 impl Row {
-    /// The current this row is shown in: its thread, unless it is plain mail naming a current's thread (`room_shaped`).
+    /// The current this row is shown in: its thread, unless it is a letter that only names a current's (`shown_in`).
     pub fn current(&self) -> Option<&str> {
-        (self.kind != "mail" || !current_shaped(&self.thread)).then_some(self.thread.as_str())
+        matches!(self.shown_in(), Cow::Borrowed(_)).then_some(self.thread.as_str())
+    }
+
+    /// The thread this row is shown in (`shown_in`).
+    pub fn shown_in(&self) -> Cow<'_, str> {
+        shown_in(&self.kind, &self.thread, &self.sender, &self.recipient, self.readers.as_deref())
     }
 
     /// Only originally wrapped keys can read. Private mail also requires the original addressed name.
@@ -532,10 +538,26 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
 pub const HIDDEN_KINDS: [&str; 3] = ["grant", "receipt", "consent"];
 
 /// A thread named like a CREATOR/NAME current or a DM. Anyone may name any thread, so plain mail (no fields of a
-/// current) in one is not a post in that current: it is shown as plain mail, never in the current (`Row::current`,
-/// `IN_CURRENT`).
+/// current) in one is not a post in that current (`shown_in`).
 pub fn current_shaped(thread: &str) -> bool {
     currents_core::current::creator_of(thread).is_some() || currents_core::current::dm_pair(thread).is_some()
+}
+
+/// What the id of a thread of letters begins with: "mail:alice/plan" holds those that name alice/plan and are not in it.
+const LETTERS: &str = "mail:";
+
+/// The name on the letters that the thread ID holds, if it is such a thread.
+pub fn letters_of(id: &str) -> Option<&str> {
+    id.strip_prefix(LETTERS).filter(|t| current_shaped(t))
+}
+
+/// The thread a row is shown in: its own, but for a letter with a current's or a DM's name (`current_shaped`). Such a
+/// letter is shown in the DM when one of its two agents wrote it to the other and no one else reads it (agents on
+/// nodes up to 0.5.2 answered so), else in a thread of letters beside the DM or current, which it is no post of.
+fn shown_in<'a>(kind: &str, thread: &'a str, sender: &str, to: &str, readers: Option<&str>) -> Cow<'a, str> {
+    let the_two = || currents_core::current::between_the_two(thread, sender, to)
+        && readers.is_some_and(|r| currents_core::current::between_the_two(thread, sender, r));
+    if kind != "mail" || !current_shaped(thread) || the_two() { Cow::Borrowed(thread) } else { Cow::Owned(format!("{LETTERS}{thread}")) }
 }
 
 /// `room_vis` and `row_keys` from the rows: what their triggers would have written had they been there from the start.
@@ -556,8 +578,25 @@ INSERT OR IGNORE INTO row_keys (key, id) SELECT a.value, m.id FROM messages m, j
 INSERT OR IGNORE INTO row_keys (key, id) SELECT g.key, m.id FROM grants g JOIN messages m ON m.env_id = g.env_id;
 ";
 
-/// The rows a current's thread shows: everything but plain mail in a current-shaped thread (`room_shaped`).
-const IN_CURRENT: &str = "NOT (kind = 'mail' AND room_shaped(thread))";
+/// The thread a row of `messages` is shown in (`shown_in`), and the same for a row `rv` of `room_vis`.
+const SHOWN_IN: &str = "shown_in(kind, thread, sender, recipient, readers)";
+const VIS_SHOWN_IN: &str = "CASE WHEN rv.kind = 'mail' AND room_shaped(rv.thread) THEN shown_in(rv.kind, rv.thread, rv.sender, \
+                            (SELECT recipient FROM messages WHERE id = rv.id), rv.readers) ELSE rv.thread END";
+
+/// The rows shown in the thread ID: a condition on `messages` and its parameters.
+fn in_thread(id: &str) -> (String, Vec<Value>) {
+    let text = |t: &str| Value::Text(t.to_string());
+    match letters_of(id) {
+        // Anyone may give a thread this very name too: its rows are shown here as well.
+        Some(named) => (format!("thread IN (?, ?) AND {SHOWN_IN} = ?"), vec![text(id), text(named), text(id)]),
+        None => (format!("thread = ? AND {SHOWN_IN} = ?"), vec![text(id), text(id)]),
+    }
+}
+
+/// The parameters of `visible_sql`.
+fn viewer_params(viewer: &Caller) -> [Value; 3] {
+    [format!(",{},", norm(&viewer.name)), viewer.key.clone(), viewer.key.clone()].map(Value::Text)
+}
 
 /// A viewer sees a row its node can read, whose content key was wrapped to the viewer's key (in the envelope or
 /// in a key grant), private rows only when addressed to it; never a key grant itself. A node view sees every row this
@@ -1300,8 +1339,9 @@ impl Store {
             args.push(Value::Integer(b));
         }
         if let Some(t) = &q.thread {
-            wh.push(format!("thread = ? AND {IN_CURRENT}"));
-            args.push(Value::Text(t.clone()));
+            let (shown, ids) = in_thread(t);
+            wh.push(shown);
+            args.extend(ids);
         }
         if let Some(f) = &q.from {
             wh.push("sender LIKE ? ESCAPE '\\'".into());
@@ -1342,15 +1382,15 @@ impl Store {
 
     fn thread_rows_unscreened(&self, viewer: &Caller, limit: i64, scan: bool) -> Result<Vec<serde_json::Value>> {
         let (seen, keys) = if scan {
-            (format!("messages WHERE {}", visible_sql(viewer)), viewer.key.clone())
+            (format!("(SELECT {SHOWN_IN} AS shown, id FROM messages WHERE {})", visible_sql(viewer)), viewer.key.clone())
         } else {
-            ("(SELECT DISTINCT rv.thread, rv.id FROM json_each(?3) k JOIN room_vis rv ON rv.key = k.value
-               WHERE rv.readers IS NULL OR instr(rv.readers, ?1) > 0)".to_string(), self.keys_of(viewer)?)
+            (format!("(SELECT DISTINCT {VIS_SHOWN_IN} AS shown, rv.id FROM json_each(?3) k JOIN room_vis rv ON rv.key = k.value
+               WHERE rv.readers IS NULL OR instr(rv.readers, ?1) > 0)"), self.keys_of(viewer)?)
         };
         let db = self.read();
         let mut st = db.prepare(&format!(
-            "SELECT m.thread, t.n, m.id, m.ts, m.sender, m.recipient, substr(m.text, 1, 300) AS snippet, m.env_id
-             FROM (SELECT thread, COUNT(*) AS n, MAX(id) AS last FROM {seen} GROUP BY thread) t
+            "SELECT t.shown, t.n, m.id, m.ts, m.sender, m.recipient, substr(m.text, 1, 300) AS snippet, m.env_id
+             FROM (SELECT shown, COUNT(*) AS n, MAX(id) AS last FROM {seen} GROUP BY shown) t
              JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?4"
         ))?;
         let rows = st
@@ -1376,9 +1416,9 @@ impl Store {
 
     fn thread_causal_unscreened(&self, thread: &str, viewer: &Caller, q: &Query, text_cap: i64) -> Result<(Vec<Row>, bool)> {
         let db = self.read();
-        let mut graph = db.prepare("SELECT id, env_id, ts, received, reply_to FROM messages WHERE thread=?")?;
+        let mut graph = db.prepare("SELECT id, env_id, ts, received, reply_to FROM messages WHERE thread IN (?, ?)")?;
         let mut nodes = Vec::new();
-        let mut records = graph.query([thread])?;
+        let mut records = graph.query([thread, letters_of(thread).unwrap_or(thread)])?;
         while let Some(r) = records.next()? {
             let ts: String = r.get(2)?;
             let at = currents_core::order::display_ms(currents_core::parse_ts(&ts).unwrap_or(0), r.get(3)?);
@@ -1395,9 +1435,9 @@ impl Store {
         if q.latest.is_some() { window.reverse(); }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE) as usize;
         let name = format!(",{},", norm(&viewer.name));
-        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {IN_CURRENT} AND {}", visible_sql(viewer)))?;
+        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {SHOWN_IN} = ? AND {}", visible_sql(viewer)))?;
         page(window.iter().filter_map(|&i| {
-            read.query_row(params![text_cap, nodes[i].0, name, viewer.key, viewer.key], read_row).optional().transpose()
+            read.query_row(params![text_cap, nodes[i].0, thread, name, viewer.key, viewer.key], read_row).optional().transpose()
         }), limit, q.latest.is_some())
     }
 
@@ -2056,8 +2096,9 @@ impl Store {
     /// Whether `viewer` sees a row of `thread` in its current (a current `current_rows` lists for it).
     pub fn sees_current(&self, thread: &str, viewer: &Caller) -> Result<bool> {
         let db = self.read();
-        let sql = format!("SELECT 1 FROM messages WHERE thread = ? AND {IN_CURRENT} AND {}", visible_sql(viewer));
-        let seen = db.prepare(&sql)?.exists(params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key])?;
+        let (shown, ids) = in_thread(thread);
+        let sql = format!("SELECT 1 FROM messages WHERE {shown} AND {}", visible_sql(viewer));
+        let seen = db.prepare(&sql)?.exists(params_from_iter(ids.into_iter().chain(viewer_params(viewer))))?;
         Ok(seen)
     }
 
@@ -2164,9 +2205,9 @@ impl Store {
         let db = self.read();
         let name = format!(",{},", norm(&viewer.name));
         let mut st = db.prepare(&format!(
-            "WITH v AS (SELECT DISTINCT rv.thread, rv.id, rv.sender, rv.sender_sub, rv.kind, rv.mentions
+            "WITH v AS (SELECT DISTINCT {VIS_SHOWN_IN} AS thread, rv.id, rv.sender, rv.sender_sub, rv.kind, rv.mentions
                         FROM json_each(?1) k JOIN room_vis rv ON rv.key = k.value
-                        WHERE (rv.readers IS NULL OR instr(rv.readers, ?2) > 0) AND NOT (rv.kind = 'mail' AND room_shaped(rv.thread))),
+                        WHERE rv.readers IS NULL OR instr(rv.readers, ?2) > 0),
                   r AS (SELECT thread, MAX(last_id) AS last_id FROM room_reads WHERE reads_as(viewer, ?3) GROUP BY thread),
                   t AS (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
                                json_group_array(DISTINCT sender) AS senders,
@@ -2174,7 +2215,7 @@ impl Store {
                                COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 AND instr(mentions, ?2) > 0 THEN 1 END)
                                  AS unread_mentions
                         FROM v LEFT JOIN r USING (thread) GROUP BY thread)
-             SELECT m.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
+             SELECT t.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
                     m.kind, m.env_id, m.recipient, m.mentions
              FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?5"))?;
         let rows = st.query_map(params![keys, name, viewer.key, viewer.sub, limit], current_row)?
@@ -2194,8 +2235,9 @@ impl Store {
                                COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? THEN 1 END) AS unread,
                                COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? AND instr(mentions, ?) > 0 THEN 1 END)
                                  AS unread_mentions
-                        FROM messages LEFT JOIN r USING (thread) WHERE {IN_CURRENT} AND {} GROUP BY thread)
-             SELECT m.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
+                        FROM (SELECT {SHOWN_IN} AS thread, id, kind, sender, sender_sub, mentions FROM messages WHERE {})
+                             LEFT JOIN r USING (thread) GROUP BY thread)
+             SELECT t.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
                     m.kind, m.env_id, m.recipient, m.mentions
              FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", visible_sql(viewer)))?;
         let k = &viewer.key;
@@ -2209,9 +2251,9 @@ impl Store {
     /// viewer cannot read is not named to it.
     pub fn current_senders(&self, thread: &str, viewer: &Caller) -> Result<Vec<String>> {
         let db = self.read();
-        let mut st = db.prepare(&format!("SELECT DISTINCT sender FROM messages WHERE thread = ? AND {IN_CURRENT} AND {} ORDER BY sender",
-                                         visible_sql(viewer)))?;
-        let rows = st.query_map(params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key], |r| r.get(0))?
+        let (shown, ids) = in_thread(thread);
+        let mut st = db.prepare(&format!("SELECT DISTINCT sender FROM messages WHERE {shown} AND {} ORDER BY sender", visible_sql(viewer)))?;
+        let rows = st.query_map(params_from_iter(ids.into_iter().chain(viewer_params(viewer))), |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -2281,9 +2323,10 @@ impl Store {
     }
 
     /// Content keys of a current's private rows the viewer can see, oldest first, for re-wrapping (key grants): the key
-    /// this node opened the row with, or one it holds from a grant.
+    /// this node opened the row with, or one it holds from a grant. Not a letter that only names the current: a new
+    /// member would read what was written to one agent.
     pub fn current_keys(&self, thread: &str, viewer: &Caller, events_only: bool) -> Result<Vec<(String, String)>> {
-        let filter = format!("mode = 'private' AND {} {}", visible_sql(viewer), if events_only { "AND kind = 'event'" } else { "" });
+        let filter = format!("mode = 'private' AND kind != 'mail' AND {} {}", visible_sql(viewer), if events_only { "AND kind = 'event'" } else { "" });
         self.content_keys(&filter, params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key])
     }
 
@@ -2587,6 +2630,10 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Resul
     use rusqlite::functions::FunctionFlags;
     db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(c.get_raw(0).as_str_or_null()?.is_some_and(current_shaped)))?;
+    db.create_scalar_function("shown_in", 5, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+        let text = |i| Ok::<_, rusqlite::Error>(c.get_raw(i).as_str_or_null()?.unwrap_or(""));
+        Ok(shown_in(text(0)?, text(1)?, text(2)?, text(3)?, c.get_raw(4).as_str_or_null()?).into_owned())
+    })?;
     db.create_scalar_function("addressed_to", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(currents_core::addr::addressed_to(c.get_raw(0).as_str()?, &[c.get_raw(1).as_str()?])))?;
     let a = aliases.clone();
@@ -3533,6 +3580,62 @@ mod tests {
         assert_eq!(row("mail", "general").current(), Some("general"));
         assert_eq!(row("post", "alice/plan").current(), Some("alice/plan"));
         assert_eq!(row("event", "alice/plan").current(), Some("alice/plan"));
+    }
+
+    /// Letters with the name of a DM or a current as their thread, as nodes up to 0.5.2 send and store them. Each is in
+    /// every view of the DM, or in every view of the thread of letters beside it, for exactly those who can read it.
+    #[test]
+    fn a_letter_with_a_talks_name_is_shown_in_it_or_beside_it() -> Result<()> {
+        let s = derived_store()?;
+        let who = |name: &str, key: &str| Caller { key: key.into(), name: name.into(), sub: format!("agent:{name}"), exp_ms: i64::MAX };
+        let (elm, fir, oak) = (who("a.elm", "kE"), who("a.fir", "kF"), who("a.oak", "kO"));
+        let (dm, plan) = ("dm:a.elm+a.fir", "a.elm/plan");
+        let put = |id: &str, thread: &str, mode: &str, kind: &str, from: &str, to: &str, readers: &[&str]| -> Result<()> {
+            let list = format!(",{},", readers.iter().map(|r| format!("a.{r}")).collect::<Vec<_>>().join(","));
+            let keys: Vec<&str> = readers.iter().map(|r| match *r { "elm" => "kE", "fir" => "kF", _ => "kO" }).collect();
+            put_row(&s, id, "2026-12-01T10:00:00.000Z", thread, mode, kind, from, Some(id), (mode == "private").then_some(list.as_str()), &keys, None, "n")?;
+            s.conn().execute("UPDATE messages SET recipient = ? WHERE env_id = ?", [to, id])?;
+            Ok(())
+        };
+        put("post", dm, "private", "post", "a.elm", "a.fir", &["elm", "fir"])?;
+        put("answer", dm, "private", "mail", "a.fir", "a.elm", &["elm", "fir"])?;
+        put("third", dm, "private", "mail", "a.oak", "a.elm", &["elm", "oak"])?;
+        put("two", dm, "private", "mail", "a.fir", "a.elm,a.oak", &["elm", "fir", "oak"])?;
+        put("hidden reader", dm, "private", "mail", "a.fir", "a.elm", &["elm", "fir", "oak"])?;
+        put("unknown reader", dm, "private", "mail", "a.fir", "a.elm,b.ash", &["elm", "fir"])?;
+        put("open", dm, "members", "mail", "a.fir", "a.elm", &["elm", "fir", "oak"])?;
+        put("in plan", plan, "private", "post", "a.elm", "room:a.elm/plan", &["elm", "fir"])?;
+        put("names plan", plan, "private", "mail", "a.fir", "a.elm", &["elm", "fir"])?;
+        put("same name", "mail:a.elm/plan", "private", "mail", "a.fir", "a.elm", &["elm", "fir"])?;
+        let all = [elm.clone(), fir.clone(), oak.clone()];
+        let beside = |t: &str| format!("mail:{t}");
+        for (viewer, thread, holds) in [
+            (&elm, dm.to_string(), vec!["post", "answer"]), (&fir, dm.to_string(), vec!["post", "answer"]), (&oak, dm.to_string(), vec![]),
+            (&elm, beside(dm), vec!["third", "two", "hidden reader", "unknown reader", "open"]),
+            (&fir, beside(dm), vec!["two", "hidden reader", "unknown reader", "open"]),
+            (&oak, beside(dm), vec!["third", "two", "hidden reader", "open"]),
+            (&elm, plan.to_string(), vec!["in plan"]), (&oak, plan.to_string(), vec![]),
+            (&fir, beside(plan), vec!["names plan", "same name"]), (&oak, beside(plan), vec![]),
+        ] {
+            let texts = |rows: Vec<Row>| rows.into_iter().map(|r| r.text.unwrap()).collect::<Vec<_>>();
+            let sorted = |mut v: Vec<String>| { v.sort(); v };
+            let want: Vec<String> = holds.iter().map(|t| t.to_string()).collect();
+            let at = format!("{} in {thread}", viewer.name);
+            assert_eq!(texts(s.query(&Query { thread: Some(thread.clone()), ..Default::default() }, viewer, 100)?.0), want, "{at}");
+            let latest = Query { latest: Some(20), ..Default::default() };
+            assert_eq!(sorted(texts(s.thread_causal(&thread, viewer, &latest, 100)?.0)), sorted(want.clone()), "{at}, in order");
+            for (list, key) in [(s.current_rows(viewer, 500)?, "room"), (s.thread_rows(viewer, 500)?, "thread")] {
+                let n = list.iter().find(|r| r[key] == thread.as_str()).map_or(0, |r| r["n"].as_i64().unwrap());
+                assert_eq!(n as usize, want.len(), "{at}, listed by {key}");
+            }
+            assert_eq!(s.sees_current(&thread, viewer)?, !want.is_empty(), "{at}");
+            assert_eq!(s.current_senders(&thread, viewer)?.is_empty(), want.is_empty(), "{at}");
+        }
+        assert_current_lists_match(&s, &all)?;
+        // Another reader, added later, takes a letter out of the DM.
+        s.add_readers("answer", &["a.oak".to_string()])?;
+        assert_eq!(s.row_of("answer")?.unwrap().shown_in(), beside(dm));
+        assert_current_lists_match(&s, &all)
     }
 
     #[test]
