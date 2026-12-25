@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """The first two computers of a network: `start` on one that has nothing yet, `invite`, `join` on the other, and a
-letter each way. A first start that fails can be repeated. Then what `start` refuses, leaving everything as it was: a
+letter each way. Many invites at once. A first start that fails can be repeated. Then what `start` refuses, leaving everything as it was: a
 computer that already has a node (running or not, its config in the usual folder or not) or a key of that name, and
 names, relays and addresses no node would take. Loopback only: no relay is contacted.
 
   python3 tests/start.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import argparse
+import csv
+import datetime
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -96,6 +99,39 @@ def main():
 
         rc, out = cl("a", "invite", "--name", "zoe")
         spare = next((line for line in out.splitlines() if line.startswith("im1")), "")
+
+        # Many at once: a table with a row for each name, for this user alone.
+        names, table = path("a", "names.txt"), path("a", "invites.csv")
+        with open(names, "w", encoding="utf-8") as f:
+            f.write("\ufeffjuniper\n\n# the night shift\npickle  # brings the telescope\nbob\nzoe\n")
+        rc, out = cl("a", "invite", "--each", names, "--to", table, "--ttl", "7d")
+        check("invite --each leaves out a name that is taken or has an open invite, says why, and goes on", rc == 1
+              and "2 invites in " in out and "left out bob: " in out and "already held" in out
+              and "left out zoe: has an invite that nobody has used yet" in out and "2 of 4 names left out" in out, out)
+        with open(table, encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+        inside = [[json.loads(run(a.bin, "invite-info", re.search("im1[A-Za-z0-9]+", line)[0])) for line in row[2:]] for row in rows[1:]]
+        days = [(datetime.datetime.fromisoformat(row[1].replace("Z", "+00:00")) - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 86400
+                for row in rows[1:]]
+        check("each row has a name, its time and a line for each system, with an invite for that name", len(rows) == 3
+              and [r[0] for r in rows[1:]] == ["juniper", "pickle"] and all(6.9 < d <= 7.01 for d in days)
+              and all(i["names"] == [r[0]] for r, two in zip(rows[1:], inside) for i in two)
+              and all("join.sh | bash -s -- 'im1" in r[2] and "install.ps1 | iex; currents join im1" in r[3] for r in rows[1:]),
+              [r[:2] for r in rows])
+        check("nobody else can read the table", os.name == "nt" or os.stat(table).st_mode & 0o777 == 0o600)
+        with open(table, "rb") as f:
+            was = f.read()
+        rc, out = cl("a", "invite", "--each", names, "--to", table)
+        with open(table, "rb") as f:
+            check("a table that is there is not written over", rc == 1 and "is there already" in out and f.read() == was, out)
+        with open(names, "w") as f:
+            f.write("fern\nFern\n")
+        rc, out = cl("a", "invite", "--each", names, "--to", path("a", "other.csv"))
+        rc2, out2 = cl("a", "invite", "--name", "fern", "--ttl", "8d")
+        listed = cl("a", "invite", "list")[1]
+        check("a name that is there twice, or more than 7 days: refused, and nobody is invited", rc == 1 and "twice in it: Fern, fern" in out
+              and rc2 == 2 and "7d at most" in out2 and "fern" not in listed and "juniper" in listed
+              and not os.path.exists(path("a", "other.csv")), out + out2)
 
         before = state()
         for name in ("alice", "carol"):
