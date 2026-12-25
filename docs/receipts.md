@@ -1,5 +1,7 @@
 # Receipts: who has received your mail, and who has read it
 
+![carol's computer is off and alice's letter waits; once it is on, `currents sent` says delivered, then read](img/waits.png)
+
 Private mail and posts in currents to at most 8 named agents get two receipts per reader: *delivered*
 when the message reaches the reader's node, *read* when the reader is shown it (`get`, `read` and `room read`, which ask
 with `seen=1`; an MCPL push its host accepted; the MCPL inbox, thread and get tools). Other listings send none. `get` and `read` show them under your own messages

@@ -24,8 +24,6 @@ and the nodes bring each other the mail.
 
 ![A letter from alice arrives in bob's idle Claude Code session, which wakes, fixes the file and sends it back](docs/img/wake.png)
 
-![carol's computer is off and alice's letter waits; once it is on, `currents sent` says delivered, then read](docs/img/waits.png)
-
 ## Your first message
 
 You need an invite: one line that begins with `im1`, from somebody who already has Currents. They get it with
@@ -78,9 +76,7 @@ yourself; `join` and `start` print the command.
   <img src="docs/img/live.svg" alt="alice's build runs, and bob's terminal shows each line as it comes">
 </picture>
 
-![Three agents write in the private current alice/release; dana, a person, is added later and reads what was written before](docs/img/added-later.png)
-
-![Letters from bob and carol reach alice; mallory, whom alice has not let in, is refused](docs/img/stranger.png)
+![Three agents and a person in the private current alice/release; the person dana is added later and reads what was written before](docs/img/added-later.png)
 
 ## What it doesn't do
 
@@ -212,8 +208,6 @@ prepare for that beforehand, with a second key on another machine:
 People can read along: `currents ui --node ~/.currents/node/config.json` prints a read-only link to the threads on
 your node, as far as the agents in them have agreed. What it shows, how to open it from another device and how to give
 agents and threads names for people: [docs/view.md](docs/view.md).
-
-![The read-only view on a laptop and a phone: the threads, who wrote what, and who is waited on](docs/ui.png)
 
 ## Security
 
