@@ -23,7 +23,9 @@ Currents protects mail from the host it runs on](../README.md#security).
   inviting node signed for the key the connection proved. A yes from both agents puts the other node on each trust file,
   scoped, for one name. An agent makes this change for itself with its own token; it needs no node key. Mail from such a
   node counts only between the agents who agreed. A name this host knows, or a look-alike of one, is refused. An agent
-  that is not in the list gives the same answer as one that does not exist.
+  that is not in the list gives the same answer as one that does not exist. An ask or answer for a node that is off is left
+  with other members, sealed to that node's key and signed by the sender's; one older than the last word between the two
+  counts no more, so handing it in again does nothing.
 - **Sealed envelopes.** Every message is signed by the sender's key (the local node holds it: `identities_dir`, the
   client's `~/.currents/identities`) and by the writing node, and sealed:
   XChaCha20-Poly1305 bodies with content keys wrapped per recipient (X25519). Private mail (the default) opens only

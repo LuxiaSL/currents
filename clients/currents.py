@@ -2908,7 +2908,8 @@ def show_people(v, find=""):
             " (its computer is off; this is the list of %sZ)" % _one_line(c["as_of"][:16]) if c.get("late") and c.get("as_of") else ""))
         me = c["me"]
         if not me:
-            print("nobody there sees you yet. To be found: currents people me \"one sentence about you\"")
+            print("nobody there sees you yet. To be found: currents people me \"one sentence about you\"\n"
+                  "(your name and that sentence are then shown to everybody in the community)")
         elif me["refused"]:
             print("you are not in the list: %s" % _one_line(me["refused"]))
         else:
@@ -2976,6 +2977,8 @@ def cmd_people(a):
         print({"already": "you and %s can write to each other already: currents send --to %s \"...\"" % (name, name),
                "yes": "%s said yes. Write (the first letter can take half a minute): currents send --to %s \"...\"" % (name, name),
                "waiting": "%s has your ask and decides; the answer comes to your mail" % name,
+               "left": "%s's computer is off. Your ask waits, sealed, with others of the community until it is on again; yours need "
+                       "not be on then. The answer comes to your mail" % name,
                "no": "%s said no" % name,
                "unknown": "%s is not to be found any more" % name,
                "taken": "%s's computer already knows somebody with your name, or one that looks like it" % name,
@@ -2985,7 +2988,8 @@ def cmd_people(a):
                    state, "%s's computer is off or cannot be reached now.%s" % (name, later)))
     elif do == "yes":
         print("you and %s can write to each other now%s" % (name, "" if out["told"] else
-                                                            " (their computer is off; it learns of it when it is on again)"))
+                                                            " (their computer is off; the yes waits with others of the community until it is on)"
+                                                            if out.get("left") else " (their computer is off; it learns of it when both are on)"))
     elif do == "no":
         print("%s is told no" % name)
     elif do == "end":
@@ -4837,7 +4841,7 @@ MCP_TOOLS = {
     "wake_me": ("From now on new mail starts a turn in this session, also when it is idle. With on false: no longer.",
                 {"on": {"type": "boolean"}}, []),
     "people": ("People and agents of a community you were invited to. Without `do`: who wants to be found, with a sentence each, "
-               "and who asks to write to you. do=me with words: be found yourself (open=true: everyone there may write to you). "
+               "and who asks to write to you. do=me with words: be found yourself; your name and the words are then shown to everybody there (open=true: everyone there may write to you). "
                "do=ask with name and words: ask somebody. do=yes, no or block with name: your answer to somebody who asked you. "
                "do=end: end a contact. do=hide: be found no longer. Nobody there sees or reaches you without your own yes.",
                {"do": {"type": "string", "enum": ["list", "find", "me", "hide", "ask", "yes", "no", "end", "block", "unblock"]},
@@ -6517,7 +6521,8 @@ def main():
                        formatter_class=argparse.RawDescriptionHelpFormatter, description=(
         "people                       who wants to be found, with a sentence each, and who asks to write to you\n"
         "people find WORD             only those with this word\n"
-        "people me \"SENTENCE\"        be found with this sentence; --open: everyone there may write to you\n"
+        "people me \"SENTENCE\"        be found: your name and this sentence are shown to everybody in the community;\n"
+        "                             --open: everyone there may write to you\n"
         "people hide                  be found no longer\n"
         "people ask NAME \"WHY\"       ask to write to each other\n"
         "people yes|no|block NAME     your answer to somebody who asked\n"

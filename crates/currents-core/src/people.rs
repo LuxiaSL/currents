@@ -4,11 +4,12 @@
 //! list with a version and signs a `Head` over all of it, so anybody can hand the list on and nobody can change it. A
 //! card alone lists nobody, and a list holds only cards their own nodes signed.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::addr::norm;
 use crate::cert::{entry_covers, valid_name, valid_namespace_entry};
+use crate::crypto::{self, Wrapped};
 use crate::keys::{fmt_key, parse_key, verify, Seed};
 use crate::{b64u, b64u_decode, parse_ts, signed, wire};
 
@@ -185,6 +186,61 @@ impl Head {
     }
 }
 
+/// Longest `Left::data`.
+pub const MAX_LEFT: usize = 8192;
+const LEFT_STEP: usize = 1024;
+
+/// A word for a node that is off, left with a third one: signed by the node that wrote it, sealed to the one it is for.
+/// Whoever holds it sees the two node keys, the time and how long it is, in steps of 1 KB. It is sealed to the node's
+/// long-term key (X25519 alone, no ML-KEM: a node that is off cannot be asked for a newer one).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Left {
+    pub from: String,
+    pub to: String,
+    pub ts: String,
+    pub data: String,
+    pub sig: String,
+}
+
+impl Left {
+    pub fn issue(seed: &Seed, network: &str, to: &str, ts: &str, plain: &[u8]) -> Result<Left> {
+        let from = fmt_key(&seed.public());
+        let s = crypto::seal(&crypto::pad(plain, LEFT_STEP)?, &Left::place(network, &from, to, ts), &crypto::identity_targets(&[parse_key(to)?])?)?;
+        let keys: Vec<_> = s.keys.iter().map(|w| (b64u(&w.tag), b64u(&w.k))).collect();
+        let data = serde_json::to_string(&(b64u(&s.epk), keys, b64u(&s.ciphertext)))?;
+        let mut l = Left { from, to: to.into(), ts: ts.into(), data, sig: String::new() };
+        l.sig = sign(seed, &l.bytes(network));
+        Ok(l)
+    }
+
+    fn place(network: &str, from: &str, to: &str, ts: &str) -> Vec<u8> {
+        signed(wire::PEOPLE_LEFT, network, &[from.as_bytes(), to.as_bytes(), ts.as_bytes()])
+    }
+
+    fn bytes(&self, network: &str) -> Vec<u8> {
+        signed(wire::PEOPLE_LEFT, network, &[self.from.as_bytes(), self.to.as_bytes(), self.ts.as_bytes(), self.data.as_bytes()])
+    }
+
+    pub fn check(&self, network: &str) -> Result<()> {
+        ensure!(self.data.len() <= MAX_LEFT && parse_ts(&self.ts).is_some(), "malformed");
+        parse_key(&self.to)?;
+        check_sig(&self.from, &self.sig, &self.bytes(network))
+    }
+
+    /// What it says, for the node `seed`, once `check` has passed.
+    pub fn open(&self, network: &str, seed: &Seed) -> Result<Vec<u8>> {
+        ensure!(self.to == fmt_key(&seed.public()), "for another node");
+        let (epk, keys, sealed): (String, Vec<(String, String)>, String) = serde_json::from_str(&self.data)?;
+        let fixed = |s: &str| b64u_decode(s).ok().context("malformed");
+        let epk: [u8; 32] = fixed(&epk)?.try_into().ok().context("malformed")?;
+        let keys = keys.iter().map(|(t, k)| Ok(Wrapped { tag: fixed(t)?.try_into().ok().context("malformed")?, k: fixed(k)?, c: Vec::new() }))
+            .collect::<Result<Vec<_>>>()?;
+        let ck = crypto::content_key(&epk, &keys, seed)?.context("sealed to another node")?;
+        let plain = crypto::decrypt(&fixed(&sealed)?, &Left::place(network, &self.from, &self.to, &self.ts), &ck, "a word left for this node")?;
+        Ok(crypto::unpad(&plain)?.to_vec())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +293,21 @@ mod tests {
         let mut old = h.clone();
         old.version = 9;
         assert!(old.check(NET, &all, &out).is_err(), "a version of its own");
+    }
+
+    #[test]
+    fn what_is_left_for_a_node_opens_there_only() {
+        let (a, b, c) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let l = Left::issue(&a, NET, &fmt_key(&b.public()), &now_ts(), b"shall we trade snail facts?").unwrap();
+        l.check(NET).unwrap();
+        assert_eq!(l.open(NET, &b).unwrap(), b"shall we trade snail facts?");
+        assert!(!l.data.contains("snail") && l.open(NET, &c).is_err() && l.check("other").is_err());
+        // The one who holds it can neither send it on to somebody else nor date it anew.
+        for changed in [Left { to: fmt_key(&c.public()), ..l.clone() }, Left { from: fmt_key(&c.public()), ..l.clone() },
+                        Left { ts: "2030-01-01T00:00:00.000Z".into(), ..l.clone() }] {
+            assert!(changed.check(NET).is_err());
+        }
+        let longest = Left::issue(&a, NET, &l.to, &now_ts(), &[b'x'; 3000]).unwrap();
+        assert!(longest.data.len() <= MAX_LEFT, "{}", longest.data.len());
     }
 }

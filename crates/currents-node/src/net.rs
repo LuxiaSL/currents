@@ -371,8 +371,9 @@ impl ProtocolHandler for PeopleProto {
         };
         let node = self.node.clone();
         let res = async {
-            let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await??;
-            let req = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(crate::people::MAX_REQUEST)).await??;
+            // Not longer: silent connections would hold the places of others.
+            let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await??;
+            let req = tokio::time::timeout(Duration::from_secs(4), recv.read_to_end(crate::people::MAX_REQUEST)).await??;
             let resp = tokio::task::spawn_blocking(move || crate::people::serve(&node, &peer, &req)).await?;
             // A whole list is a few hundred kilobytes: more time than a word needs.
             tokio::time::timeout(Duration::from_secs(20), async {

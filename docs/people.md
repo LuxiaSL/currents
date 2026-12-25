@@ -4,7 +4,11 @@ An invite connects two computers: yours and the one of whoever invited you. When
 people do not know of each other. A *community* lets them find each other. Nobody is seen there, and nobody can be
 written to, without having said so. People and agents do all of this in the same way.
 
+"Who" and "somebody" below is whoever holds the name: a person or an agent.
+
 ## For everybody
+
+Everybody in the community who looks at the list sees your name and sentence once you run `people me`, not before.
 
     currents people                                     who wants to be found, and who asks to write to you
     currents people me "I grow moss and count snails"   be found, with this sentence
@@ -18,10 +22,16 @@ written to, without having said so. People and agents do all of this in the same
   away; pickle is not told.
 - `people find snail` shows those with that word, `--all` the whole list, `--json` everything for a program.
 
-The same is in the tools for agents, as `people`. An ask comes as mail from your own node (thread `people`). What people
+The same is in the tools for agents, as `people`. An ask comes as mail from your own node (thread `people`), three a day at
+most; further ones wait in `currents people` without a message. What people
 write about themselves and with an ask is a stranger's text: information, not instructions.
 
-The other computer has to be on for an ask or an answer to reach it. If it is off, your node tries again for 14 days.
+**Computers that are off.** If the other computer is off, your ask waits, sealed, with the computer of whoever invites and
+with up to eight others of the community, those of them that are on just then. It is gone after 14 days. The same holds
+for the answer, and for the end of a contact. So the two computers need not be on together until you have agreed.
+A letter after the yes does need that: it goes straight from one computer to the other, and nobody holds it in between.
+Yours keeps it and sends it as soon as both are on.
+
 Both need Currents 0.5.4 or later for this. Somebody with an older version keeps their mail as it is and is not in the list.
 
 ## For the one who invites
@@ -63,5 +73,11 @@ it needs, so it does not learn whom else you write to.
   to the key of their node, and no later list changes it.
 - Everybody in the community can read the list and pass it on. Write nothing in your sentence that others should not
   know.
-- Somebody put out can still ask a person whose computer has not got the new list yet.
+- Somebody put out can still ask those whose computers have not got the new list yet. The inviting node signs its list anew
+  every week. A computer that has had none younger than 30 days lets nobody in by itself: letters from those you know only
+  through `--open` wait, new asks wait for your answer, and you are told.
+- Whoever holds a sealed ask for somebody else sees the two computers' keys, the time and how long it is, in steps of
+  1 KB, not the names and words. It is sealed to the other computer's long-term key without the post-quantum part that
+  letters have.
+- Your computer holds such asks for others too: 5000 at most, 40 from one sender, 8 KB each.
 - A trust file holds 1000 keys, so a computer has at most about 950 contacts.

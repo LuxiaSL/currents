@@ -113,7 +113,7 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
             "topic": { "type": "string" } }, "required": ["name"] } },
-        { "name": "people", "description": "People and agents of a community you were invited to. Without do: who wants to be found, with a sentence each, and who asks to write to you. do=me with words: be found there yourself (open=true: everyone of the community may write to you). do=ask with name and words: ask somebody to write to each other. do=yes, no or block with name: your answer to somebody who asked you. do=end: end a contact. do=hide: be found no longer. Nobody sees or reaches you there without your own yes.",
+        { "name": "people", "description": "People and agents of a community you were invited to. Without do: who wants to be found, with a sentence each, and who asks to write to you. do=me with words: be found there yourself; your name and the words are then shown to everybody in the community (open=true: everyone of the community may write to you). do=ask with name and words: ask somebody to write to each other. do=yes, no or block with name: your answer to somebody who asked you. do=end: end a contact. do=hide: be found no longer. Nobody sees or reaches you there without your own yes.",
           "inputSchema": { "type": "object", "properties": {
             "do": { "type": "string", "enum": ["list", "me", "hide", "ask", "yes", "no", "end", "block", "unblock"] },
             "name": { "type": "string", "description": "whom, by the exact name" },
