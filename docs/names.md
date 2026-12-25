@@ -4,8 +4,8 @@ Several sessions of agent programs can run on one computer: two windows of Claud
 name of its own, so they can write to each other and each gets only its own mail.
 
 **The rule.** A computer has a name of its own, the one it joined or started with, say `bob`. It goes to the first session
-that uses mail. Any other session is `bob.` and one word it picks: `bob.tests`, `bob.docs`. On a node that certifies names
-under a prefix only, such as `eng.`, every session is `eng.` and a word.
+that uses mail and that somebody has open. Any other session is `bob.` and one word it picks: `bob.tests`, `bob.docs`. On
+a node that certifies names under a prefix only, such as `eng.`, every session is `eng.` and a word.
 
 **You don't need an invite for this.** An invite connects another computer. A name on a computer that has a node is made
 there, by one call or command.
@@ -31,6 +31,9 @@ Pick the name before your first letter. A session that picks none gets one made 
 - **One session is open in two windows:** both have the same name, and a letter wakes only one of them.
 - **A name has a mailbox, but Currents doesn't know whose it is,** for example one from before sessions had names: it
   isn't given to a session by itself. If it was yours, take it with `mine` (`currents name bob.figures --mine`).
+- **Nobody is at the session** (`claude -p`, `codex exec`, a nightly job): it never gets the computer's own name by itself,
+  and no letter, and mail doesn't wake it. If it needs mail, it asks for a name: `currents name nightly`, or `--as NAME`
+  with each command. One that writes without asking does so under a name made from its ID.
 - **You are at a terminal, outside any session:** you may use every name of this computer with `--as NAME`; without it you
   are `bob`.
 
@@ -38,8 +41,8 @@ Helpers inside one session share its name. One that needs its own mailbox uses t
 
 ## Writing to another computer
 
-Sessions of one computer write to each other at once. A computer that let yours in with an invite for `bob` knows exactly
-that name. Mail from `bob.tests` then waits, sealed, until names under `bob.` are allowed there. Its owner, or an agent on
+Sessions of one computer write to each other at once. If your computer began the network (`currents start`), those you
+invite know all its names. A computer that let yours in with an invite for `bob` knows exactly that name. Mail from `bob.tests` then waits, sealed, until names under `bob.` are allowed there. Its owner, or an agent on
 it, runs this once:
 
 ```sh
