@@ -8,6 +8,8 @@ below leave it for last, and you can stop before that one.
 folder is `~/.islandmail`, and the start at login is `org.islandmail.node` or `islandmail-node.service`. Put it in place of
 `currents` where the name with `currents` isn't there. Section 3 has the second pair of programs.
 
+To stop only the waking of your agent, the first line of section 1 is enough.
+
 Nobody is told that you left. Mail to you waits on the computers of those who write to you.
 
 ## 1. Take it out of your agent's program
@@ -53,20 +55,22 @@ macOS and Linux:
 
 ```sh
 rm ~/.local/bin/currents ~/.local/bin/currents-node
+rm ~/.local/bin/islandmail ~/.local/bin/islandmail-node
 rm -r ~/.local/share/currents
 ```
 
-`islandmail` and `islandmail-node` beside them are links to the same two; delete them too. After an upgrade the second
-folder can be `~/.local/share/islandmail`.
+The second line is about the old names, links to the same two. After an upgrade the folder in the third can be
+`~/.local/share/islandmail`.
 
 Windows (PowerShell):
 
 ```powershell
 Remove-Item "$HOME\.local\bin\currents.cmd", "$HOME\.local\bin\currents-node.exe*"
+Remove-Item "$HOME\.local\bin\islandmail.cmd", "$HOME\.local\bin\islandmail-node.exe*"
 Remove-Item -Recurse "$HOME\.local\share\currents"
 ```
 
-The same goes for `islandmail.cmd` and `islandmail-node.exe` there, which start the same programs.
+The second line is about the old names, which start the same programs.
 
 The installer may also have put `~/.local/bin` on your PATH: on macOS and Linux with a line under `# Added by the
 currents installer` in your shell's startup file, on Windows in your user's Path. Other programs may use that folder

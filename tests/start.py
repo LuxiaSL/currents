@@ -78,7 +78,7 @@ def main():
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         said = out.splitlines()  # its stdout, then its stderr
         check("start makes the first node, says how to invite and ends as join.sh does", rc == 0 and len(said) > 1
-              and "currents invite --name bob " in said[0] and said[1] == "done: you are alice", out)
+              and "currents invite --name biscuit " in said[0] and said[1] == "done: you are alice", out)
         check("--no-relay: no relay in the config or the trust file", load("a", "node", "config.json")["relay"] == []
               and load("a", "node", "members.json")["relays"] == [])
 
