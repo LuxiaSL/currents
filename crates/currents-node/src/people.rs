@@ -20,7 +20,7 @@ use currents_core::addr::{norm, skeleton};
 use currents_core::cert::{entry_covers, valid_name};
 use currents_core::current::{creator_of, dm_pair, Meta};
 use currents_core::envelope::Opened;
-use currents_core::keys::{fmt_key, parse_key, PublicKey};
+use currents_core::keys::{fmt_key, PublicKey};
 use currents_core::people::{digest, plain, valid_addrs, Card, Entry, Head, Out, Pass, MAX_LISTED, MAX_TITLE, MAX_WORDS};
 use currents_core::{now_millis, ts_from_millis, Agent, MemberList, Mode, NodeEntry, ScopedNode};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -1463,7 +1463,14 @@ mod tests {
         };
         let mut r = say_to(k, n, None, What::News { community: id.clone(), have, cards: Some(cards) });
         if let Some(p) = &r.pass { welcome(n, p).unwrap(); }
-        if let Some(p) = r.list.take() { let lost = take_page(n, &id, p).unwrap(); consequences(n, &id, &lost); }
+        if let Some(p) = r.list.take() {
+            let lost = take_page(n, &id, p).unwrap_or_else(|_| {
+                // The changes do not fit (somebody is in again): the whole list, as `news` does.
+                let all = say_to(k, n, None, What::News { community: id.clone(), have: 0, cards: None }).list.unwrap();
+                take_page(n, &id, all).unwrap()
+            });
+            consequences(n, &id, &lost);
+        }
         r
     }
 

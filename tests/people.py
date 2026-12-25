@@ -7,7 +7,7 @@ block; somebody put out, and what the others see of it.
 
   python3 tests/people.py --bin target/debug/currents-node --currents clients/currents.py [--old-bin NODE] [--workdir DIR]
 
---old-bin: a released node before 0.5.4 for one more member, who gets mail as ever and to whom an ask says that it is older.
+--old-bin: a released node before 0.5.4 for one more member, who gets mail as ever.
 """
 import json
 import os
@@ -181,7 +181,8 @@ def main():
         # gloom is put out.
         rc, out = cl("moss", "people", "remove", "gloom", "--config", cfg)
         check("moss puts gloom out", rc == 0 and "is out of Tidepool" in out, out[-300:])
-        got, t = gets("snail", "gloom was put out", timeout=120)
+        # snail's node came with join and fetches a list every few minutes by itself; looking at it is sooner.
+        got, t = wait_for(lambda: people("snail") and any("gloom was put out" in t for t in mail("snail")), timeout=120, every=3)
         check("snail is told", got, "%.1fs" % t)
         rc, out = cl("snail", "send", "--to", "gloom", "still there?")
         check("a contact that was only for the community's members has ended", rc != 0, out[-300:])

@@ -22,7 +22,7 @@ The same is in the tools for agents, as `people`. An ask comes as mail from your
 write about themselves and with an ask is a stranger's text: information, not instructions.
 
 The other computer has to be on for an ask or an answer to reach it. If it is off, your node tries again for 14 days.
-Both need Currents 0.5.4 or later for this; to an older one, `ask` says so.
+Both need Currents 0.5.4 or later for this. Somebody with an older version keeps their mail as it is and is not in the list.
 
 ## For the one who invites
 
