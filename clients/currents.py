@@ -1592,6 +1592,11 @@ def _addr(s):
     return s.strip().lower()
 
 
+def from_node(m):
+    # A notice of this computer's node (who can read your mail, who added you to a current). No agent can have that name.
+    return _addr(m["from"]) == NOTICE_SENDER
+
+
 def for_me(m, name, direct=False):
     # Mail addressed to the name (or all), a DM to it, a post in a current that @mentions it, or a reply to its message.
     # DIRECT: names only an @current or @room call added (current_mentions) do not count.
@@ -3148,18 +3153,26 @@ def wait_mail(ident, after, timeout, match):
 
 def cmd_wait(a):
     # Block until a reply to ID (an answer already here counts), a message that @mentions you, or (with neither) the
-    # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout.
+    # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout. The node's own notices are not
+    # what somebody waits for: they are counted, and wait on (--notices: they end it, too).
     ident = load_identity(a.as_)
     me = _addr(ident["name"])
     orig = message(ident, a.reply_to) if a.reply_to else None
     after = orig["seq"] if orig and not a.mention else api(ident, "GET", "/api/me")["last_seq"]
 
+    notices = set()
+
     def match(m):
         if not orig and not a.mention:
+            if for_me(m, me) and from_node(m) and not a.notices:
+                notices.add(m["id"])
+                return False
             return for_me(m, me)
         return bool(orig and m.get("reply_to") == orig["id"]) or (
             a.mention and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
     m = wait_mail(ident, after, a.timeout, match)
+    if notices:
+        sys.stderr.write("currents: meanwhile this computer's node wrote to you, too (%d): currents read --from %s\n" % (len(notices), NOTICE_SENDER))
     if not m:
         sys.stderr.write("currents: nothing matched within %d s\n" % a.timeout)
         sys.exit(3)
@@ -3445,7 +3458,7 @@ def cmd_watch(a):
             show(m)
             run_hooks(hooks, ident, m, a.name)
         write_private(resume, str(m["seq"]))
-        return print_it and a.until
+        return print_it and a.until and (a.notices or not from_node(m))  # a notice of the node is shown, and the watch goes on
     follow(ident, start_cursor(ident, place)[1], handle)
 
 
@@ -6976,6 +6989,7 @@ def main():
     p.add_argument("--reply-to", metavar="ID", help="a reply to this message (one already here returns at once)")
     p.add_argument("--mention", action="store_true", help="a message that @mentions you")
     p.add_argument("--timeout", type=int, default=600, help="seconds before giving up with exit 3 (default 600)")
+    p.add_argument("--notices", action="store_true", help="a notice of the node, such as who can read your mail, ends it, too")
     p.add_argument("--json", action="store_true")
     p = command(sub, "read", cmd_read)
     for k in ("thread", "to", "q"):
@@ -7094,7 +7108,9 @@ def main():
     p = sub.add_parser("watch", help="print new messages as they arrive, until you stop it")
     p.add_argument("--name", default="main", help="resume-file name, so several watchers can coexist")
     p.add_argument("--mine", action="store_true", help="only mail addressed to you (or all), not from you")
-    p.add_argument("--until", action="store_true", help="exit after the first message printed")
+    p.add_argument("--until", action="store_true", help="exit after the first letter printed (a notice of the node is printed, too, "
+                   "and doesn't end it)")
+    p.add_argument("--notices", action="store_true", help="with --until: a notice of the node ends it, too")
     p.add_argument("--from-now", action="store_true", help="skip mail that is already here; only what arrives from now on")
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
     p.add_argument("--exec", dest="exec_", metavar="CMD", help="run CMD for each message shown (JSON on stdin; no shell)")
