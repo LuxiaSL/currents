@@ -471,10 +471,12 @@ def quiet_commands():
     assert "They are not told" in run("block", "pickle")[0]
     assert run("mute", "pickle", "2h")[1][1]["for_s"] == 7200
     for wrong in (("in", "2h"), ("for",), ("soon",)):
+        said = io.StringIO()
         try:
-            run("mute", "pickle", *wrong)
-        except im.Fail as e:
-            assert "currents mute pickle for 2h" in str(e)
+            with contextlib.redirect_stderr(said):
+                run("mute", "pickle", *wrong)
+        except SystemExit as e:
+            assert e.code and "currents mute pickle for 2h" in said.getvalue(), (wrong, said.getvalue())
         else:
             assert False, wrong
     for word in ("mute", "block"):  # what it says to undo it does undo it
