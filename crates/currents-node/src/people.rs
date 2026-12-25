@@ -2638,6 +2638,7 @@ mod tests {
     #[test]
     fn who_was_ended_by_name_is_not_let_in_again_by_itself() {
         let (k, p, b, _) = tidepool();
+        moss(&k, "add", "bun");
         show_me(&p, &who(&p, "pickle"), Some("I grow moss"), true, "").unwrap();
         for n in [&p, &b] { fetch(&k, n); }
         let ask = || state(&ask_to(&p, &b, Some(pass(&b)), "biscuit", "pickle")).to_string();
@@ -2661,6 +2662,7 @@ mod tests {
     #[test]
     fn of_every_contact_that_begins_the_agent_is_told() {
         let (k, p, b, _) = tidepool();
+        moss(&k, "add", "bun");
         show_me(&p, &who(&p, "pickle"), Some("I grow moss"), true, "").unwrap();
         for n in [&p, &b] { fetch(&k, n); }
         for _ in 0..ASKS_THAT_WAKE { assert!(ask_notice(&p, "pickle", "an ask")); }
