@@ -307,6 +307,13 @@ def main():
         check("outside a session, notify on asks for the program", rc == 1 and "name the program" in out, out)
         rc, out = cl("--as", "alice", "notify", "on", "claude-code")
         check("and takes it: Claude Code", rc == 0 and hooked(work_dir) and "new mail for alice" in out, out)
+        with im.Book() as book:
+            main, book["main"] = book["main"], None  # as an update from 0.5.2 leaves it
+        rc, out = cl("notify", "on", "claude-code")
+        check("after an update, with several names and none known as the computer's own: the one the hooks have", rc == 0 and hooked(work_dir)
+              and "new mail for alice wakes" in out, out)
+        with im.Book() as book:
+            book["main"] = main
         rc, out = cl("--as", "alice", "notify", "on", "pi")
         check("Pi", rc == 0 and "name the program" not in out, out)
         rc, out = cl("--as", "alice.antigravity", "notify", "on", "antigravity")
