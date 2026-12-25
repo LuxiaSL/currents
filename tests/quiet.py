@@ -171,9 +171,9 @@ def main():
         # Room.
         used = storage()
         check("storage counts each computer", used["g"]["bytes"] > 2_000_000 and used["g"]["guest"] and not used["o"]["guest"]
-              and used["g"]["most"] < used["o"]["most"], used)
+              and used["g"]["most"] == 256 << 20 and used["o"]["most"] is None, used)
         out = cl("moss", "storage")[1]
-        check("and all that joined by invite together", re.search(r"all joined by invite +\S+M of 5G", out) and "all together" in out, out)
+        check("and all that joined by invite together", re.search(r"all joined by invite +\S+M of \S+", out) and "all together" in out, out)
         cl("moss", "storage", "pickle", str(used["g"]["bytes"] + 1000))
         send("pickle", "moss", "long story " + "x" * 5000)
         check("a full computer's letter waits, and moss is told", wait_for(

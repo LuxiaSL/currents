@@ -11,7 +11,8 @@
 //!
 //! **Room.** What each computer has stored here since this was introduced is added up (`guard_room`, by triggers). A
 //! computer whose room is full is asked again later, so its mail waits there; nothing stored is deleted for it. All guests
-//! together have a room as well, of which half is kept in equal shares for each of them. The whole follows the disk.
+//! together have a room as well, of which half is kept in equal shares for each of them, and which follows the disk. The
+//! owner's own computers have no limit but the disk, unless somebody here sets one.
 //! Attachments of guests over SMALL_FILE are fetched once somebody opens them (`guard_ask`).
 
 use std::collections::{HashMap, HashSet};
@@ -41,11 +42,8 @@ const KEPT_MS: i64 = 30 * 24 * HOUR_MS;
 pub const SMALL_FILE: usize = 1 << 20;
 const MIB: i64 = 1 << 20;
 pub const GUEST_ROOM: i64 = 256 * MIB;
-pub const OWN_ROOM: i64 = 10 * 1024 * MIB;
 /// All guests together.
 pub const GUESTS_ROOM: i64 = 5 * 1024 * MIB;
-/// All other computers together, where the system doesn't say how much room the disk has.
-const NODE_ROOM: i64 = 50 * 1024 * MIB;
 /// The last of the disk is the person's: with less free, guests' mail waits, and attachments come only when opened.
 const KEPT_FREE: u64 = 5 << 30;
 /// Said before that.
@@ -215,19 +213,18 @@ fn guest_fits(own: i64, bytes: i64, used: &[i64], most: i64) -> bool {
     own + bytes <= share || (bytes <= left && own <= left)
 }
 
-/// The room of all other computers together: a fifth of what the disk has for the node, and never its last KEPT_FREE.
+/// The room of all guests together: at most a fifth of what the disk has for them, and never its last KEPT_FREE.
 /// `used`: what they have now.
-fn node_room(free: u64, used: i64) -> i64 {
+fn guests_room(free: u64, used: i64) -> i64 {
     let there = (free.min(i64::MAX as u64 / 2) as i64).saturating_add(used);
-    (there / 5).min(there - KEPT_FREE as i64).max(0)
+    GUESTS_ROOM.min(there / 5).min(there - KEPT_FREE as i64).max(0)
 }
 
 /// What is taken up and what may be, for one letter or attachment more.
 struct Rooms {
     all: i64,
-    all_most: i64,
-    /// Somebody here has set it.
-    all_set: bool,
+    /// None unless somebody here has set it.
+    all_most: Option<i64>,
     /// What each guest has (`part_of`), without those that were given room of their own.
     guests: HashMap<String, i64>,
     guests_most: i64,
@@ -642,23 +639,26 @@ impl Node {
             *guests.entry(part_of(members, k)).or_default() += r.0;
         }
         let set = |key: &str| each.get(key).and_then(|r| r.1);
-        Ok(Rooms { all, all_most: set(ALL).unwrap_or_else(|| free.map_or(NODE_ROOM, |f| node_room(f, all))), all_set: set(ALL).is_some(),
-                   guests, guests_most: set(GUESTS).unwrap_or(GUESTS_ROOM), free: free.unwrap_or(u64::MAX), each })
+        let free = free.unwrap_or(u64::MAX);
+        let guests_most = set(GUESTS).unwrap_or_else(|| guests_room(free, guests.values().sum()));
+        Ok(Rooms { all, all_most: set(ALL), guests, guests_most, free, each })
     }
 
     /// Whether `bytes` more from `writer` fit, as a letter or, `by_itself`, as an attachment that nobody has asked for yet.
     /// Letters from one's own computers come as long as the disk has any room.
     fn fits(&self, writer: &PublicKey, bytes: i64, members: &MemberList, by_itself: bool) -> Result<bool> {
-        let r = self.room(members)?;
+        self.fits_in(&self.room(members)?, writer, bytes, members, by_itself)
+    }
+
+    fn fits_in(&self, r: &Rooms, writer: &PublicKey, bytes: i64, members: &MemberList, by_itself: bool) -> Result<bool> {
         let (key, guest) = (fmt_key(writer), self.is_guest(members, writer));
         let (own, set) = r.each.get(&key).copied().unwrap_or_default();
-        let most = set.unwrap_or(if guest { GUEST_ROOM } else { OWN_ROOM });
+        let most = set.or(guest.then_some(GUEST_ROOM));
         self.warn_disk(r.free)?;
-        self.warn_room(&key, own + bytes, most)?;
-        // With little left on the disk, that is what is said.
-        if r.free >= KEPT_FREE || r.all_set { self.warn_room(ALL, r.all + bytes, r.all_most)?; }
-        if own + bytes > most || r.free < LAST_DISK { return Ok(false); }
-        if (guest || by_itself) && (r.all + bytes > r.all_most || (r.free < KEPT_FREE && !r.all_set)) { return Ok(false); }
+        if let Some(most) = most { self.warn_room(&key, own + bytes, most)?; }
+        if let Some(most) = r.all_most { self.warn_room(ALL, r.all + bytes, most)?; }
+        if most.is_some_and(|m| own + bytes > m) || r.free < LAST_DISK { return Ok(false); }
+        if (guest || by_itself) && (r.all_most.is_some_and(|m| r.all + bytes > m) || r.free < KEPT_FREE + bytes as u64) { return Ok(false); }
         if !guest || set.is_some() { return Ok(true); }
         self.warn_room(GUESTS, r.guests.values().sum::<i64>() + bytes, r.guests_most)?;
         let part = part_of(members, &key);
@@ -809,7 +809,7 @@ impl Node {
             let key = parse_key(k).ok()?;
             let (bytes, most) = rooms.get(k).copied().unwrap_or_default();
             let (mine, guest) = (key == self.me(), self.is_guest(&members, &key));
-            let most = (!mine).then_some(most.unwrap_or(if guest { GUEST_ROOM } else { OWN_ROOM }));
+            let most = most.or(guest.then_some(GUEST_ROOM));
             Some(json!({ "name": self.host_name(k), "key": k, "bytes": bytes, "most": most, "guest": guest, "this_computer": mine }))
         }).collect();
         out.sort_by_key(|v| -v["bytes"].as_i64().unwrap_or(0));
@@ -1036,13 +1036,38 @@ mod tests {
     }
 
     #[test]
-    fn the_room_of_all_follows_the_disk() {
+    fn the_room_of_all_guests_follows_the_disk() {
         const G: i64 = 1 << 30;
-        assert_eq!(node_room(100 << 30, 0), 20 * G);
-        assert_eq!(node_room(90 << 30, 10 * G), 20 * G, "what they have already taken doesn't make it smaller");
-        assert_eq!(node_room(7 << 30, 0), 7 * G / 5, "a fifth leaves more than the last five");
-        assert_eq!(node_room(KEPT_FREE + 100, 0), 100);
-        assert_eq!(node_room(4 << 30, 0), 0);
+        assert_eq!(guests_room(100 << 30, 0), GUESTS_ROOM);
+        assert_eq!(guests_room(20 << 30, 0), 4 * G);
+        assert_eq!(guests_room(18 << 30, 2 * G), 4 * G, "what they have already taken doesn't make it smaller");
+        assert_eq!(guests_room(7 << 30, 0), 7 * G / 5, "a fifth leaves more than the last five");
+        assert_eq!(guests_room(KEPT_FREE + 100, 0), 100);
+        assert_eq!(guests_room(4 << 30, 0), 0);
+    }
+
+    /// A new computer fetches all the old mail of the owner's others: only the disk may stop it.
+    #[test]
+    fn ones_own_computers_have_no_limit_but_the_disk() {
+        const T: i64 = 1 << 40;
+        let (node, alice, b, ..) = setup();
+        let (members, at) = (node.members.read().unwrap().clone(), b.public());
+        node.store.conn().execute("INSERT INTO guard_room (node, bytes) VALUES (?, ?)", params![fmt_key(&at), T]).unwrap();
+        let fits = |free: u64, by_itself: bool| {
+            let r = Rooms { free, ..node.room(&members).unwrap() };
+            node.fits_in(&r, &at, MIB, &members, by_itself).unwrap()
+        };
+        assert!(fits(100 << 30, false) && fits(100 << 30, true), "a terabyte is here already");
+        assert_eq!(node.store.count().unwrap(), 0, "and nobody is warned of it");
+        assert!(!fits(KEPT_FREE + 1, true), "attachments leave the last of the disk free");
+        assert!(fits(KEPT_FREE - 1, false) && fits(LAST_DISK, false), "letters come");
+        assert!(!fits(LAST_DISK - 1, false));
+        let most = |v: &Value| v["computers"].as_array().unwrap().iter().find(|c| c["name"] == "n1").unwrap()["most"].clone();
+        let v = node.room_view().unwrap();
+        assert!(most(&v).is_null() && v["most"].is_null(), "{v}");
+        let v = node.room_change(&caller(&alice), &json!({ "computer": "n1", "bytes": T })).unwrap();
+        assert_eq!(most(&v), T);
+        assert!(!fits(100 << 30, false), "a limit that somebody here sets holds");
     }
 
     #[test]
