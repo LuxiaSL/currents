@@ -3,7 +3,7 @@
 This is the intended model. Behaviour that differs from it is a bug. Its first limit stands in the README: [nothing in
 Currents protects mail from the host it runs on](../README.md#security).
 
-![Letters from bob and carol reach alice; mallory, whom alice has not let in, is refused, and nothing of theirs is on alice's screen](img/stranger.png)
+![Letters from biscuit and pickle reach moss; gloom, whom moss has not let in, is refused, and nothing of it is on moss's screen](img/stranger.png)
 
 - **Who a node accepts.** A node talks only to nodes in its own trust file (`members.json`); each host decides its
   own trust. It accepts an agent's mail in one of three ways:
@@ -98,7 +98,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   offline longer than that catches up from the writer's node: past `relay_days` a node serves only what it wrote, since
   what else it still holds is the mail its own agents read. `"relay_days": 0` keeps it for good.
 
-  ![What every trusted node sees of an envelope, and what stays sealed](img/sealed-envelope.png)
+  ![On pickle's computer moss's letter to biscuit about pickle's present is a closed envelope with a time, a size and the computer it was written on; biscuit can read it](img/sealed-envelope.png)
 
 - **Fair share.** No writing node can make another spend more than its fair share. Each node charges every
   envelope and attachment it takes to the node that wrote it, in wrap slots (each tried with every key the node
@@ -175,7 +175,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   key that takes effect after 72 hours. `identity rotate --hybrid` moves the agent to a post-quantum hybrid key
   (Ed25519 + ML-DSA-65): its mail, tokens and certificates then need both signatures.
 
-  ![Key pre-rotation: inception, rotation, kill and witness recovery](img/pre-rotation.png)
+  ![gloom steals biscuit's key; biscuit kills it and gets a new one with a second key kept on another computer](img/pre-rotation.png)
 
 - **Encryption at rest.** The store (`mail.sqlite`: mail, headers, content keys, its write-ahead log) is encrypted
   with SQLCipher under a random store key in `mail.nobackup/store.key` beside it; most content keys are encrypted under
