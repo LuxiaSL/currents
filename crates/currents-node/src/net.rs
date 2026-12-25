@@ -286,7 +286,8 @@ impl EndpointHooks for MemberGate {
     async fn before_connect<'a>(&'a self, addr: &'a EndpointAddr, alpn: &'a [u8]) -> BeforeConnectOutcome {
         let members = self.node.members.read().unwrap();
         // A scoped node gets no gossip: gossip carries every envelope and certificate to every neighbour.
-        if alpn == GOSSIP_ALPN && members.is_scoped(addr.id.as_bytes()) {
+        // Nor does the node whose guest this one is take any: it said so in the last sync, and refuses after a whole handshake.
+        if alpn == GOSSIP_ALPN && (members.is_scoped(addr.id.as_bytes()) || self.node.accepts_pull.lock().unwrap().contains(addr.id.as_bytes())) {
             return BeforeConnectOutcome::Reject;
         }
         if alpn == JOIN_ALPN || alpn == PEOPLE_ALPN || members.is_node(addr.id.as_bytes()) {
@@ -1795,8 +1796,12 @@ impl Ctx {
         // First whether anything is new there; that also shows whether the other end is still there. A peer that has just
         // said that there is something is asked for it at once.
         if let Some(conn) = open.clone().filter(|_| !prompted && !node.opts.no_receipts) {
-            let quiet = quiet.filter(|q| q.conn == conn.stable_id() && q.trust == trust_before
-                                         && q.undropped == node.store.undropped() && q.whole.elapsed() < WHOLE_EVERY);
+            let quiet = quiet.filter(|q| {
+                let why = if q.conn != conn.stable_id() { "another connection" } else if q.trust != trust_before { "this node trusts others now" }
+                    else if q.undropped != node.store.undropped() { "a key was granted" } else if q.whole.elapsed() >= WHOLE_EVERY { "it is time" } else { return true };
+                tracing::debug!("asking {} for everything: {why}", peer.fmt_short());
+                false
+            });
             let began = currents_core::now_millis();
             let since = quiet.as_ref().map_or_else(String::new, |q| q.seen.clone());
             match tokio::time::timeout(LINE_WAIT, self.take_receipts(&conn, &network, &peer, Some(since))).await {
@@ -1805,7 +1810,9 @@ impl Ctx {
                     node.synced.lock().unwrap().insert(*peer.as_bytes(), began);
                     return Ok(0);
                 }
-                Ok(Ok(_)) => {}
+                Ok(Ok(same)) => if quiet.is_some() {
+                    tracing::debug!("asking {} for everything: {}", peer.fmt_short(), if same { "something was put off" } else { "it has something new" });
+                },
                 gone => {
                     tracing::debug!("the open connection to {} is of no use: {}", peer.fmt_short(), gone.map_or("no answer".into(), |r| r.map_or_else(|e| said(&e), |_| String::new())));
                     lines.end(&conn);
