@@ -439,8 +439,14 @@ fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<bool, Ap
         f.sync_all()?;
         // Last, after all that takes time.
         if std::fs::read(path)? != was { return Ok(false); }
-        std::fs::rename(&tmp, path)?;
-        Ok(true)
+        match std::fs::rename(&tmp, path) {
+            // Windows replaces no file that another program is reading, a command of the client for example: once more.
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                Ok(false)
+            }
+            done => done.map(|()| true),
+        }
     })();
     if !matches!(r, Ok(true)) { let _ = std::fs::remove_file(&tmp); }
     r.map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()).into())
