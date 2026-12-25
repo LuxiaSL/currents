@@ -346,7 +346,7 @@ _take = False  # --take: use a name although a running session holds it
 def load_identity(name, create=True, using=None):
     # In a session of an agent program its own name, or NAME if no other running session has it; at a terminal NAME, or
     # this computer's own. USING: what a command does that a name's holder would miss or has not said ("send"): for that
-    # a terminal needs --take too.
+    # a terminal needs --take too. wait, watch, get and read --peek mark nothing as read, so scripts go on using them.
     global _joins_checked
     key, pid = this_session()
     if not key:
@@ -2718,7 +2718,7 @@ def wait_mail(ident, after, timeout, match):
 def cmd_wait(a):
     # Block until a reply to ID (an answer already here counts), a message that @mentions you, or (with neither) the
     # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout.
-    ident = load_identity(a.as_, using="wait")
+    ident = load_identity(a.as_)
     me = _addr(ident["name"])
     orig = message(ident, a.reply_to) if a.reply_to else None
     after = orig["seq"] if orig and not a.mention else api(ident, "GET", "/api/me")["last_seq"]
@@ -2887,7 +2887,7 @@ def who_line(n):
 
 
 def cmd_get(a):
-    ident = load_identity(a.as_, using="get")
+    ident = load_identity(a.as_)
     m = message(ident, a.id)
     if a.json:
         print(json.dumps(m, indent=1))
@@ -2963,7 +2963,7 @@ def follow(ident, after, handle):
 
 
 def cmd_watch(a):
-    ident = load_identity(a.as_, using="watch")
+    ident = load_identity(a.as_)
     hooks = arrival_hooks(a)
     resume = watch_cursor(ident, a.name)
     if a.from_now:
