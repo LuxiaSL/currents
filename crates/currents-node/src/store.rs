@@ -886,6 +886,7 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
+        crate::people::init(&db)?;
         let mut free = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;

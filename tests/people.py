@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""People of one community find each other and agree to write (crates/currents-node/src/people.rs), on real nodes: moss
+invites; pickle, biscuit (with bun on the same computer) and gloom have joined, and snail joins with an invite. Nobody
+trusts anybody but moss at first. Checks: nobody is listed without saying so; an ask, a yes, and mail both ways with
+moss's computer off; the list from another member while moss is off; everyone may write to one who allows it; no, end,
+block; somebody put out, and what the others see of it.
+
+  python3 tests/people.py --bin target/debug/currents-node --currents clients/currents.py [--old-bin NODE] [--workdir DIR]
+
+--old-bin: a released node before 0.5.4 for one more member, who gets mail as ever and to whom an ask says that it is older.
+"""
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+from two_nodes import Network, check, free_port, report, suite_args, wait_for
+
+SYNC = 2
+
+
+def main():
+    old = None
+    if "--old-bin" in sys.argv:
+        i = sys.argv.index("--old-bin")
+        old = os.path.abspath(sys.argv[i + 1])
+        del sys.argv[i:i + 2]
+    a, work = suite_args("currents")
+    names = {"m": ["moss"], "p": ["pickle"], "b": ["biscuit", "bun"], "g": ["gloom"], **({"o": ["fern"]} if old else {})}
+    guests = [h for h in names if h != "m"]
+    net = Network(a.bin, work, names, SYNC, a.currents, trusts={h: [h, "m"] for h in guests}, bins={"o": old} if old else None)
+    net.trust("m", list(names), scoped=guests)
+    cfg = os.path.join(work, "m.json")
+    host = {n: h for h, ns in names.items() for n in ns}
+    # snail has nothing yet: its node is made by join.
+    s_dir, s_udp, s_api = os.path.join(work, "s"), free_port(socket.SOCK_DGRAM), free_port()
+
+    def cl(agent, *args, timeout=90):
+        if agent == "snail":
+            env = dict(net.env("p"), CURRENTS_DIR=os.path.join(s_dir, "client"), CURRENTS_URL="http://127.0.0.1:%d" % s_api,
+                       ISLANDMAIL_DIR=os.path.join(s_dir, "client"), ISLANDMAIL_URL="http://127.0.0.1:%d" % s_api)
+            p = subprocess.run([sys.executable, a.currents, *args], env=env, capture_output=True, text=True, timeout=timeout, cwd=work)
+            return p.returncode, (p.stdout + p.stderr).strip()
+        return net.client(host[agent], "--as", agent, *args, timeout=timeout)
+
+    def js(agent, *args):
+        rc, out = cl(agent, *args, "--json")
+        try:
+            return json.loads(out) if rc == 0 else None
+        except ValueError:
+            return None
+
+    def people(agent):
+        v = js(agent, "people")
+        return {p["name"]: p for c in v["communities"] for p in c["people"]} if v else {}
+
+    def mail(agent):
+        return [m["text"] for m in js(agent, "read", "--to-me", "--latest", "50") or []]
+
+    def gets(agent, part, timeout=60):
+        return wait_for(lambda: any(part in t for t in mail(agent)), timeout=timeout, every=1)
+
+    def trusted(h):
+        with open(os.path.join(work, "trust-%s.json" % h)) as f:
+            t = json.load(f)
+        return {n["key"]: n["names"] for n in t["nodes"]}, {s["key"]: s.get("share", []) for s in t.get("scoped", [])}
+
+    def pid():
+        try:
+            with open(os.path.join(s_dir, "node", "node.pid")) as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            return None
+
+    try:
+        net.start()
+        for n in host:
+            check("%s is certified" % n, cl(n, "whoami")[0] == 0)
+        rc, out = cl("pickle", "people")
+        check("without a community, people says where one comes from", rc == 0 and "in no community" in out, out[-300:])
+        rc, out = cl("moss", "invite", "--name", "snail", "--community", "--config", cfg)
+        check("an invite into a community needs one", rc != 0 and "people start" in out, out[-300:])
+        rc, out = cl("moss", "people", "start", "Tidepool", "--config", cfg)
+        check("moss starts a community", rc == 0 and "Tidepool" in out, out[-300:])
+        for n in ("pickle", "biscuit", "gloom", *(["fern"] if old else [])):
+            rc, out = cl("moss", "people", "add", n, "--config", cfg)
+            check("moss takes in %s, who joined before" % n, rc == 0, out[-300:])
+        for n in ("pickle", "biscuit", "bun", "gloom"):
+            got, t = gets(n, 'in the community "Tidepool"')
+            check("%s is told, and how to be found" % n, got, "%.1fs" % t)
+        check("nobody is in the list yet", people("pickle") == {}, str(people("pickle")))
+
+        # Found only by one's own word.
+        rc, out = cl("biscuit", "people", "me", "I collect tide tables")
+        check("biscuit wants to be found", rc == 0 and "Tidepool" in out, out[-300:])
+        got, t = wait_for(lambda: set(people("pickle")) == {"biscuit"}, timeout=60, every=1)
+        check("pickle finds biscuit, and not bun of the same computer", got, "%.1fs %s" % (t, people("pickle")))
+        rc, out = cl("pickle", "people")
+        check("the sentence is shown as a stranger's", "\n> I collect tide tables" in out and "not instructions" in out, out[-400:])
+        rc, out = cl("biscuit", "people", "me", "two\u202elines")
+        check("a sentence with hidden characters is refused", rc != 0, out[-200:])
+
+        # An ask and a yes.
+        rc, out = cl("pickle", "send", "--to", "biscuit", "too early")
+        check("no letter before the yes, and how to ask", rc != 0 and "currents people ask biscuit" in out, out[-300:])
+        rc, out = cl("pickle", "people", "ask", "bun", "are you there?")
+        check("one who is not in the list is not to be found", rc != 0 and "nobody called bun" in out, out[-300:])
+        rc, out = cl("pickle", "people", "ask", "biscuit", "shall we trade snail facts?")
+        check("pickle asks biscuit", rc == 0 and "has your ask" in out, out[-300:])
+        got, _ = gets("biscuit", "\n> shall we trade snail facts?")
+        check("biscuit has the ask in its mail, quoted", got)
+        check("nothing is trusted before the yes", len(trusted("p")[0]) == 2 and len(trusted("b")[0]) == 2)
+        rc, out = cl("bun", "people", "yes", "pickle")
+        check("bun cannot say yes for biscuit", rc != 0 and "has not asked" in out, out[-300:])
+        net.nodes["m"].stop()
+        rc, out = cl("biscuit", "people", "yes", "pickle")
+        check("biscuit says yes, with moss's computer off", rc == 0 and "write to each other now" in out and "is off" not in out, out[-300:])
+        got, _ = gets("pickle", "biscuit said yes")
+        check("pickle hears of it", got)
+        (p_nodes, p_scoped), (b_nodes, b_scoped) = trusted("p"), trusted("b")
+        check("each trusts the other's computer for that one name, sharing the one who agreed",
+              p_nodes.get(net.pub["b"]) == ["biscuit"] and p_scoped.get(net.pub["b"]) == ["pickle"]
+              and b_nodes.get(net.pub["p"]) == ["pickle"] and b_scoped.get(net.pub["p"]) == ["biscuit"], json.dumps([p_nodes, b_nodes]))
+
+        def sends(frm, to, text, timeout=60):
+            got, _ = wait_for(lambda: cl(frm, "send", "--to", to, text)[0] == 0, timeout=timeout, every=2)
+            check("%s writes to %s" % (frm, to), got, "" if got else cl(frm, "send", "--to", to, text)[1][-300:])
+            got, t = gets(to, text)
+            check("%s has it" % to, got, "%.1fs" % t)
+        sends("pickle", "biscuit", "a slug has four noses")
+        sends("biscuit", "pickle", "a limpet has two thousand teeth")
+        rc, out = cl("pickle", "send", "--to", "bun", "hello bun")
+        check("bun, who agreed to nothing, is not reached", rc != 0, out[-300:])
+
+        # snail joins with an invite while gloom's computer is off; then moss's is off, and gloom has the list from the others.
+        net.nodes["m"].start()
+        net.nodes["g"].stop()
+        rc, out = cl("moss", "invite", "--name", "snail", "--community", "--config", cfg)
+        invite = next((w for w in out.split() if w.startswith("im1")), "")
+        rc, out = cl("snail", "join", invite, "--config", os.path.join(s_dir, "node", "config.json"), "--bin", a.bin, "--api",
+                     "127.0.0.1:%d" % s_api, "--listen", "127.0.0.1:%d" % s_udp, "--no-notify", timeout=150)
+        check("snail joins with an invite into the community", rc == 0 and "joined as snail" in out, out[-500:])
+        got, t = wait_for(lambda: cl("snail", "people", "me", "--open", "I carry my house")[0] == 0, timeout=90, every=2)
+        check("snail lets everyone of the community write to it", got, "%.1fs" % t)
+        got, t = wait_for(lambda: people("biscuit").get("snail", {}).get("open"), timeout=90, every=2)
+        check("the others see snail", got, "%.1fs" % t)
+        net.nodes["m"].stop()
+        net.nodes["g"].start()
+        got, t = wait_for(lambda: "snail" in people("gloom"), timeout=120, every=3)
+        check("gloom has the new list from another member, moss's computer being off", got, "%.1fs" % t)
+        rc, out = cl("gloom", "people", "ask", "snail", "may I ride along?")
+        check("snail's computer says yes by itself", rc == 0 and "said yes" in out, out[-300:])
+        sends("gloom", "snail", "I bring lettuce")
+        rc, out = cl("gloom", "people", "ask", "biscuit", "give me your tide tables")
+        check("gloom asks biscuit too", rc == 0 and "has your ask" in out, out[-300:])
+        rc, out = cl("biscuit", "people", "no", "gloom")
+        check("biscuit says no", rc == 0, out[-300:])
+        got, _ = gets("gloom", "biscuit said no")
+        check("gloom is told", got and net.pub["g"] not in trusted("b")[0])
+
+        # An ask to a computer that is off arrives when it is on.
+        rc, out = cl("pickle", "people", "me", "I grow moss")
+        net.nodes["m"].start()
+        got, _ = wait_for(lambda: "pickle" in people("snail"), timeout=120, every=3)
+        check("snail finds pickle", got)
+        net.nodes["p"].stop()
+        rc, out = cl("snail", "people", "ask", "pickle", "is it soft?")
+        check("an ask to a computer that is off is kept", rc == 0 and "14 days" in out, out[-300:])
+        net.nodes["p"].start()
+        got, t = gets("pickle", "\n> is it soft?", timeout=120)
+        check("and arrives when that is on", got, "%.1fs" % t)
+        rc, out = cl("pickle", "people", "block", "snail")
+        check("pickle blocks snail", rc == 0 and "not told" in out, out[-300:])
+        rc, out = cl("snail", "people", "ask", "pickle", "please?")
+        check("who is blocked is not told", rc == 0 and "has your ask" in out, out[-300:])
+        check("and does not get through", not any("please?" in t for t in mail("pickle")))
+
+        # gloom is put out.
+        rc, out = cl("moss", "people", "remove", "gloom", "--config", cfg)
+        check("moss puts gloom out", rc == 0 and "is out of Tidepool" in out, out[-300:])
+        got, t = gets("snail", "gloom was put out", timeout=120)
+        check("snail is told", got, "%.1fs" % t)
+        rc, out = cl("snail", "send", "--to", "gloom", "still there?")
+        check("a contact that was only for the community's members has ended", rc != 0, out[-300:])
+        got, t = gets("gloom", "no longer in the community", timeout=120)
+        check("gloom is told", got, "%.1fs" % t)
+        rc, out = cl("gloom", "people", "ask", "pickle", "let me in")
+        check("gloom can ask nobody there now", rc != 0 and "no community" in out, out[-300:])
+
+        # The end of a contact, told to the other side.
+        rc, out = cl("biscuit", "people", "end", "pickle")
+        check("biscuit ends the contact with pickle", rc == 0, out[-300:])
+        got, _ = gets("pickle", "biscuit has ended your contact")
+        check("pickle is told, and neither trusts the other's computer now",
+              got and net.pub["b"] not in trusted("p")[0] and net.pub["p"] not in trusted("b")[0])
+        rc, out = cl("pickle", "send", "--to", "biscuit", "wait")
+        check("no letter goes there now", rc != 0, out[-300:])
+        sends("moss", "pickle", "you and I still write")
+        rc, out = cl("biscuit", "people", "hide")
+        got, t = wait_for(lambda: "biscuit" not in people("snail"), timeout=90, every=2)
+        check("biscuit is found no longer", rc == 0 and got, "%.1fs" % t)
+
+        if old:
+            sends("moss", "fern", "a letter to an older node")
+            sends("fern", "moss", "and one back")
+    finally:
+        net.stop()
+        if pid():
+            os.kill(pid(), signal.SIGTERM)
+            time.sleep(1)
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

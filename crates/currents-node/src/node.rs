@@ -43,6 +43,12 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl From<serde_json::Error> for ApiError {
+    fn from(e: serde_json::Error) -> Self {
+        anyhow::Error::from(e).into()
+    }
+}
+
 impl From<rusqlite::Error> for ApiError {
     fn from(e: rusqlite::Error) -> Self {
         ApiError::from(anyhow::Error::from(e))
@@ -317,6 +323,9 @@ pub struct Node {
     /// When the last finished sync session with each peer began (ms): a node anchors a day only after sessions begun
     /// after the day settled have finished with a majority of the trust file's other nodes.
     pub synced: Mutex<HashMap<PublicKey, i64>>,
+    /// Lists of communities other nodes have (people.rs), and what wakes the task that fetches them.
+    pub people: Mutex<crate::people::Heard>,
+    pub people_wake: tokio::sync::Notify,
 }
 
 const KNOWN_DAYS: usize = 64;
@@ -423,6 +432,8 @@ impl Node {
                 .expect("hybrid suite"),
             known: Mutex::new(HashMap::new()),
             synced: Mutex::new(HashMap::new()),
+            people: Mutex::default(),
+            people_wake: tokio::sync::Notify::new(),
         };
         node.refresh();
         node
@@ -1974,6 +1985,7 @@ impl Node {
         Ok(match opened {
             Some(o) => {
                 let v = self.verify_read(env, &o, members, cut)?;
+                crate::people::check_mail(self, &parse_key(&env.node)?, &o)?;
                 Some((o, v))
             }
             None => None,

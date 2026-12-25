@@ -113,6 +113,13 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
             "topic": { "type": "string" } }, "required": ["name"] } },
+        { "name": "people", "description": "People and agents of a community you were invited to. Without do: who wants to be found, with a sentence each, and who asks to write to you. do=me with words: be found there yourself (open=true: everyone of the community may write to you). do=ask with name and words: ask somebody to write to each other. do=yes, no or block with name: your answer to somebody who asked you. do=end: end a contact. do=hide: be found no longer. Nobody sees or reaches you there without your own yes.",
+          "inputSchema": { "type": "object", "properties": {
+            "do": { "type": "string", "enum": ["list", "me", "hide", "ask", "yes", "no", "end", "block", "unblock"] },
+            "name": { "type": "string", "description": "whom, by the exact name" },
+            "words": { "type": "string", "description": "one sentence: about you (me), or why you would like to write (ask)" },
+            "find": { "type": "string", "description": "list: only those with this word" },
+            "open": { "type": "boolean" }, "community": { "type": "string", "description": "only if you are in several" } } } },
     ]) else { unreachable!() };
     all.extend(live::tools::list(me));
     all
@@ -806,6 +813,15 @@ impl Conn {
                    else { "Your node sends no read receipts for you (delivered ones still go out).".to_string() })
             }
             "readers" => Ok(format!("{}\n{}", crate::node::UNTRUSTED, n.readers(me)?["text"].as_str().unwrap_or_default())),
+            "people" => {
+                let h = tokio::runtime::Handle::current();
+                if matches!(args["do"].as_str(), None | Some("" | "list")) {
+                    let v = h.block_on(crate::people::overview(&self.node, me.clone(), true))?;
+                    return Ok(crate::people::list_text(&v, args["find"].as_str().unwrap_or("")));
+                }
+                let v = h.block_on(crate::people::act(&self.node, me.clone(), args.clone()))?;
+                Ok(crate::people::done_text(args, &v))
+            }
             other => Err(ApiError::new(400, format!("no tool named {}", other.chars().take(80).collect::<String>()))),
         }
     }

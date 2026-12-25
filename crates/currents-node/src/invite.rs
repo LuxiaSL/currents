@@ -309,11 +309,13 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
     let _ = db.execute("ALTER TABLE join_invites ADD COLUMN revoked_ms INTEGER", []);
     // 1: the joining node is trusted in full (invite --full); 0, the default: for its invited names only (scoped).
     let _ = db.execute("ALTER TABLE join_invites ADD COLUMN full INTEGER NOT NULL DEFAULT 0", []);
+    // 1: whoever joins with it is in this node's community too (people.rs).
+    let _ = db.execute("ALTER TABLE join_invites ADD COLUMN community INTEGER NOT NULL DEFAULT 0", []);
     Ok(())
 }
 
 /// The domain of what the host owner signs with the node key to ask for one step (`currents_core::statement` over
-/// action, node key, ts, arg): action is invite, join, accept, invites, revoke or vouch.
+/// action, node key, ts, arg): action is invite, join, accept, invites, revoke, vouch or people.
 pub const OPERATOR: &str = currents_core::wire::OPERATOR;
 
 pub(crate) fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Result<(), ApiError> {
@@ -379,7 +381,7 @@ static EDIT: Mutex<()> = Mutex::new(());
 /// edited trust file is valid and on disk: a refused edit spends nothing. A crash between the two leaves the trust file
 /// edited and the invite unspent, which the same node completes on its next try (its names are already its own, so
 /// no other node can use the invite).
-fn edit_trust(node: &Node, f: impl FnOnce(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
+pub(crate) fn edit_trust(node: &Node, f: impl FnOnce(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
     -> Result<MemberList, ApiError> {
     let _g = EDIT.lock().unwrap();
     let path = node.opts.members_file.as_deref().ok_or_else(|| ApiError::new(503, "this node has no trust file to edit"))?;
@@ -446,7 +448,11 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let current = crate::api::named_current(body).unwrap_or("");
     let ttl = body.get("ttl_s").and_then(|v| v.as_i64()).unwrap_or(0);
     let full = body.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
-    operator(node, body, "invite", &format!("{name}|{current}|{from}|{ttl}|{for_key}{}", if full { "|full" } else { "" }))?;
+    let community = body.get("community").and_then(|v| v.as_bool()).unwrap_or(false);
+    operator(node, body, "invite", &format!("{name}|{current}|{from}|{ttl}|{for_key}{}{}", if full { "|full" } else { "" }, if community { "|community" } else { "" }))?;
+    if community && crate::people::own_title(node)?.is_none() {
+        return Err(ApiError::new(409, "this computer has no community yet: currents people start TITLE"));
+    }
     let names = split_names(name).map_err(|e| ApiError::new(400, format!("--name: {e}")))?;
     let name = &names.join(",");
     let bound = match for_key {
@@ -482,11 +488,11 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         from: (!from.is_empty()).then(|| from.into()), current: (!current.is_empty()).then(|| current.into()), exp: exp_s as i64 * 1000,
     };
     let s = encode_invite(&inv, node);
-    node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                              rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64])?;
+    node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full, community) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                              rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64, community as i64])?;
     // Whoever uses it dials this node, which may have had no network until now.
     node.net_wake.notify_one();
-    Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full }))
+    Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full, "community": community }))
 }
 
 /// Whether somebody could still join with an invite of this node.
@@ -545,7 +551,8 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     let mut added_name = false;
     let mut suggested: Vec<String> = Vec::new();
     let mut names = Vec::new();
-    let list = edit_trust(node, |list, me, _| {
+    let list = edit_trust(node, |list, me, db| {
+        db.execute("DELETE FROM people_nodes WHERE node = ?", [&inv.node.key]).map_err(anyhow::Error::from)?;
         // A fresh host (this node alone on its trust file) takes the inviter's relays: it has no others and may need
         // them to reach the inviter. An existing host keeps its own: an inviter must not route all of its traffic
         // through relays of the inviter's choosing. Those it lacks are suggested.
@@ -650,6 +657,10 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         let n = db.execute("UPDATE join_invites SET spent_by = ?, spent_ms = ? WHERE nonce = ? AND spent_by IS NULL",
                            rusqlite::params![r.node.key, now_millis(), nonce]).map_err(anyhow::Error::from)?;
         if n != 1 { return Err(ApiError::new(409, "this invite was already used")); }
+        let community: bool = db.query_row("SELECT community FROM join_invites WHERE nonce = ?", [&nonce], |x| x.get(0)).map_err(anyhow::Error::from)?;
+        // An invite is wider than a contact: whatever people.rs had agreed with this node no longer limits it.
+        db.execute("DELETE FROM people_nodes WHERE node = ?", [&r.node.key]).map_err(anyhow::Error::from)?;
+        if community { crate::people::admit(node, db, &r.node.key)?; }
         row = Some((current, from));
         Ok(())
     })?;
@@ -697,7 +708,7 @@ pub fn accept(node: &Node, body: &Value) -> Result<Value, ApiError> {
 }
 
 /// At most `max` events per key in the last minute.
-fn allow(key: &str, max: usize) -> bool {
+pub(crate) fn allow(key: &str, max: usize) -> bool {
     static SEEN: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Vec<i64>>>> = std::sync::OnceLock::new();
     let now = now_millis();
     let mut m = SEEN.get_or_init(Default::default).lock().unwrap();

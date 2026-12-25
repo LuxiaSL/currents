@@ -29,6 +29,8 @@ use crate::node::{Node, OneCopy};
 pub const SYNC_ALPN: &[u8] = currents_core::versions::SYNC;
 /// The one protocol a key that is not on the trust file may use: present a reply to this node's invite (invite.rs).
 pub const JOIN_ALPN: &[u8] = currents_core::wire::JOIN_ALPN;
+/// The other one: finding people of a community this node is in, and asking them (people.rs).
+pub const PEOPLE_ALPN: &[u8] = currents_core::wire::PEOPLE_ALPN;
 const MAX_GOSSIP: usize = 1 << 20;
 /// HyParView neighbour slots. iroh-gossip's default of 5 is below our networks' node counts, and every periodic join
 /// from a node outside a full view evicts a random neighbour, which rejoins and evicts another: neighbours flap. Above
@@ -136,6 +138,9 @@ struct Resp {
     /// For `receipts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held: Vec<crate::store::HeldReceipt>,
+    /// For `certs`: the lists of communities this node has that the peer is in too, and their versions (people.rs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    people: BTreeMap<String, u64>,
     /// For `receipts`: filler bringing every answer to RECEIPTS_ANSWER bytes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pad: String,
@@ -266,7 +271,7 @@ impl EndpointHooks for MemberGate {
         if alpn == GOSSIP_ALPN && members.is_scoped(addr.id.as_bytes()) {
             return BeforeConnectOutcome::Reject;
         }
-        if alpn == JOIN_ALPN || members.is_node(addr.id.as_bytes()) {
+        if alpn == JOIN_ALPN || alpn == PEOPLE_ALPN || members.is_node(addr.id.as_bytes()) {
             BeforeConnectOutcome::Accept
         } else {
             BeforeConnectOutcome::Reject
@@ -275,8 +280,8 @@ impl EndpointHooks for MemberGate {
 
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
         let id = conn.remote_id();
-        if conn.alpn() == JOIN_ALPN {
-            // Not kept in `open`: JoinProto answers one request and closes.
+        if conn.alpn() == JOIN_ALPN || conn.alpn() == PEOPLE_ALPN {
+            // Not kept in `open`: JoinProto and PeopleProto answer one request and close.
             return AfterHandshakeOutcome::accept();
         }
         let members = self.node.members.read().unwrap();
@@ -338,6 +343,90 @@ impl ProtocolHandler for JoinProto {
         if let Ok(Err(e)) = res { tracing::debug!("join handshake from {}: {e:#}", conn.remote_id().fmt_short()); }
         conn.close(0u32.into(), b"done");
         Ok(())
+    }
+}
+
+/// PEOPLE_ALPN: one request, one answer, then the connection closes.
+#[derive(Debug, Clone)]
+struct PeopleProto {
+    node: Arc<Node>,
+    /// Keys on the trust file, and all others: strangers cannot take the places of those known here.
+    known: Arc<tokio::sync::Semaphore>,
+    others: Arc<tokio::sync::Semaphore>,
+}
+
+impl PeopleProto {
+    fn new(node: Arc<Node>) -> Self {
+        PeopleProto { node, known: Arc::new(tokio::sync::Semaphore::new(32)), others: Arc::new(tokio::sync::Semaphore::new(32)) }
+    }
+}
+
+impl ProtocolHandler for PeopleProto {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let peer = *conn.remote_id().as_bytes();
+        let known = self.node.members.read().unwrap().is_node(&peer);
+        let Ok(_slot) = (if known { &self.known } else { &self.others }).clone().try_acquire_owned() else {
+            conn.close(429u32.into(), b"busy; try again soon");
+            return Ok(());
+        };
+        let node = self.node.clone();
+        let res = async {
+            let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await??;
+            let req = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(crate::people::MAX_REQUEST)).await??;
+            let resp = tokio::task::spawn_blocking(move || crate::people::serve(&node, &peer, &req)).await?;
+            // A whole list is a few hundred kilobytes: more time than a word needs.
+            tokio::time::timeout(Duration::from_secs(20), async {
+                send.write_all(&resp).await?;
+                send.finish()?;
+                conn.closed().await;
+                anyhow::Ok(())
+            }).await??;
+            anyhow::Ok(())
+        }.await;
+        if let Err(e) = res { tracing::debug!("people: request from {}: {e:#}", conn.remote_id().fmt_short()); }
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+}
+
+/// Why a node gave no answer on PEOPLE_ALPN.
+#[derive(Debug)]
+pub enum Unreached {
+    /// It is there, but its version does not know the protocol.
+    Older,
+    Failed(String),
+}
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreached::Older => write!(f, "its Currents is older than 0.5.4"),
+            Unreached::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// One request on PEOPLE_ALPN to node `to`, which need not be on the trust file, and its answer.
+pub async fn dial_people(node: &Node, to: &currents_core::NodeEntry, call: &[u8], wait: Duration) -> Result<Vec<u8>, Unreached> {
+    let Some(d) = node.dialer.lock().unwrap().clone() else { return Err(Unreached::Failed("the network is not up".into())) };
+    let attempt = async {
+        let conn = d.connect(to, PEOPLE_ALPN, ConnectOptions::new()).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(call).await?;
+        send.finish()?;
+        let resp = recv.read_to_end(crate::people::MAX_ANSWER).await?;
+        conn.close(0u32.into(), b"done");
+        anyhow::Ok(resp)
+    };
+    match tokio::time::timeout(wait, attempt).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => {
+            let e = format!("{e:#}");
+            // TLS alert 120, no_application_protocol.
+            let older = ["application protocol", "known protocol", "error 120", "code 120"].iter().any(|s| e.contains(s));
+            Err(if older { Unreached::Older } else { Unreached::Failed(e) })
+        }
+        Err(_) => Err(Unreached::Failed(format!("no answer within {} s", wait.as_secs()))),
     }
 }
 
@@ -476,6 +565,11 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             r.kems = node.kem_records();
             let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
             r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
+            if let Some(keys) = crate::people::keys_for(node, peer)? {
+                r.kems.retain(|k| keys.contains(&k.key));
+                r.hybrid_keys.retain(|k| keys.contains(&k.node));
+            }
+            r.people = crate::people::versions_for(node, peer)?;
             if let Some(scope) = &scope {
                 // Only the certificates of its own and its shared names, and their revocations; no key event logs.
                 let (certs, revocations, _) = node.store.sync_trust(None, 1 << 20)?;
@@ -1233,6 +1327,7 @@ impl Ctx {
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
+        block_in_place(|| crate::people::heard(node, peer.as_bytes(), &trust.people));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
         block_in_place(|| take_keys(node, peer, &network, &trust, now));
         if trust.more_trust {
@@ -1702,6 +1797,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     let router = Router::builder(endpoint.clone()).accept(GOSSIP_ALPN, gossip.clone())
         .accept(SYNC_ALPN, SyncProto::new(node.clone()))
         .accept(JOIN_ALPN, JoinProto::new(node.clone()))
+        .accept(PEOPLE_ALPN, PeopleProto::new(node.clone()))
         .accept(crate::live::LIVE_ALPN, crate::live::LiveProto::new(node.clone()));
     #[cfg(test)]
     let router = router.accept(tests::PANICS_ALPN, tests::Panics);
@@ -1716,6 +1812,8 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
 
     // Background tasks (`chores` has those that go on without a network); Net::shutdown stops them so none keeps the node (and its open store) alive.
     let mut tasks = Vec::new();
+
+    tasks.push(tokio::spawn(crate::people::run(node.clone(), Duration::from_secs(cfg.sync_secs.max(1)))));
 
     // Gossip delivers envelopes between periodic syncs.
     let c = ctx.clone();
