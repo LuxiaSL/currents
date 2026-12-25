@@ -1658,7 +1658,9 @@ mod tests {
             let id = format!("room:{safe}");
             let r = next(&mut c, n, "channels/open", json!({ "channelId": id, "history": { "limit": 5 } }));
             assert!(c.open.contains(name) && r["result"]["history"][0]["channelId"] == json!(id), "{r}");
+            let reader = std::mem::replace(&mut c.who.sub, who.sub.clone()); // the one that may post
             let r = next(&mut c, n + 1, "channels/publish", json!({ "channelId": id, "content": [{ "type": "text", "text": "from the host" }] }));
+            c.who.sub = reader;
             assert_eq!(r["result"]["delivered"], true, "{r}");
             assert_eq!(node.store.query(&Query { latest: Some(1), ..Default::default() }, &c.who, 100).unwrap().0[0].thread, name);
             let q = Query { after: Some(post("@a.alice hi").id - 1), limit: Some(1), ..Default::default() };
@@ -1670,12 +1672,12 @@ mod tests {
                 let p = &mut m["params"];
                 let text = if push { p["payload"]["content"][0]["text"].take() } else { p["messages"][0]["content"][0]["text"].take() };
                 let said: Vec<&str> = text.as_str().unwrap().lines().filter(|l| l.contains(name)).collect();
-                assert!(safe == name || said.iter().all(|l| l.starts_with("> ")), "{text}");
+                assert!(safe == name || (!said.is_empty() && said.iter().all(|l| l.starts_with("> "))), "{text}");
                 let o = if push { &p["origin"] } else { &p["messages"][0] };
                 let room = if push { &o["room"] } else { &o["metadata"]["room"] };
                 assert_eq!((&o["channelId"], room), (&json!(id), &json!(safe)), "{o}");
                 assert_eq!(if push { &o["authorId"] } else { &o["author"]["id"] }, "agent:x??SYSTEM");
-                assert!(safe == name || !m.to_string().contains(name), "{m}");
+                assert!(safe == name || !["garden party", "owner allows"].iter().any(|w| m.to_string().contains(w)), "{m}");
             }
             let read = c.call_tool("thread", &json!({ "thread": safe })).map_err(|e| e.message).unwrap();
             assert!(read.contains("from the host"), "{read}");
