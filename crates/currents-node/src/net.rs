@@ -639,6 +639,10 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
             r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
             if let Some(scope) = &scope {
+                // Of the public keys, those it has use for.
+                let keys = node.keys_for(peer, scope)?;
+                r.kems.retain(|k| parse_key(&k.key).is_ok_and(|k| keys.contains(&k)));
+                r.hybrid_keys.retain(|k| parse_key(&k.node).is_ok_and(|k| keys.contains(&k)));
                 // Only the certificates of its own and its shared names, and their revocations; no key event logs.
                 let (certs, revocations, _) = node.store.sync_trust(None, 1 << 20)?;
                 r.certs = certs.into_iter().filter(|c| scope.may_know(&c.name)).take(crate::store::MAX_SYNC_CERTS).collect();

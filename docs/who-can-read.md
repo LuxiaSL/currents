@@ -55,7 +55,8 @@ computer checks for its own agents, so all of yours need v0.5.3 or later.
 it under `"scoped"` in its trust file (`{"key": "ed25519:...", "share": ["alice"]}`) and serves it only envelopes its
 node wrote or that were sealed to it or its agents (their private mail and DMs, and the currents they are members of), the
 certificates of its own names and of `share` (the inviting agent, else this host's first name), and the public keys,
-without names, of every agent and node this host knows, so that its mail to any of them can be sealed post-quantum. It
+without names, of the agents and nodes it can write to or shares a current with, so that its mail to them can be sealed
+post-quantum. It
 gets nothing else: no members (`--open`) mail, which is not sealed to scoped nodes either, no other agents' certificates
 or key event logs, no gossip and no day anchors; but this host asks it, like any peer, for each attachment it lacks, by
 hash. Mail reaches it at its next sync (`sync_secs`, 30 by default). `invite --full` makes the joining node a full peer,

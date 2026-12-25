@@ -35,6 +35,8 @@ pub struct Guests {
     written: HashMap<(String, String), (i64, bool)>,
     /// By a guest's node: its letters that were refused here.
     refused: HashMap<PublicKey, Vec<String>>,
+    /// By a guest's node: the trust generation and the last row they were worked out at, and the keys it has use for.
+    keys: HashMap<PublicKey, ((u64, i64), HashSet<PublicKey>)>,
 }
 
 /// Whether a word of a letter's `to`, or a member's name, is one of `names`. "all" is nobody in particular.
@@ -135,6 +137,30 @@ impl Node {
         }
         *names = kept;
         Ok(())
+    }
+
+    /// The keys whose ML-KEM records the guest's node `peer` has use for, with those of their home nodes: this node's,
+    /// its own agents', those of the agents it may know or write to, and of everybody in a current with one of its agents.
+    pub(crate) fn keys_for(&self, peer: &PublicKey, guest: &Scope) -> Result<HashSet<PublicKey>> {
+        let at = (*self.trust.borrow(), self.store.last_id()?);
+        if let Some((_, keys)) = self.guests.lock().unwrap().keys.get(peer).filter(|(then, _)| *then == at) {
+            return Ok(keys.clone());
+        }
+        let list = self.members.read().unwrap().clone();
+        let agents = self.agents();
+        let mut keys = HashSet::from([self.me(), *peer]);
+        let mut add = |a: &Agent| keys.extend(a.homes.iter().copied().chain([a.key]));
+        for a in &agents {
+            if a.homes.contains(peer) || guest.may_know(&a.name) || (self.is_here(a) && self.may_write_to(guest, a)?) { add(a); }
+        }
+        for current in self.store.event_threads()? {
+            let Some(s) = self.current_state(&current)? else { continue };
+            if !s.members.keys().any(|m| guest.names.iter().any(|e| entry_covers(e, m))) { continue }
+            let vouched = self.current_vouched(&current, &list)?;
+            for a in agents.iter().chain(&vouched).filter(|a| s.is_member(&a.name)) { add(a); }
+        }
+        self.guests.lock().unwrap().keys.insert(*peer, (at, keys.clone()));
+        Ok(keys)
     }
 
     /// The letters of the guest's node `peer` that were refused here and still are.
@@ -336,6 +362,28 @@ mod tests {
         // Another node's word about a letter that is not this node's own says nothing.
         n.mac.note_turned_away(&ids, &n.pod.me()).unwrap();
         assert!(n.mac.store.notices(UNDELIVERED_THREAD).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_guests_node_is_given_the_public_keys_it_has_use_for() {
+        let n = net();
+        let given = |who: &Caller| {
+            let network = n.mac.members.read().unwrap().network.clone();
+            let raw = crate::net::answer(&n.mac, &n.pod.me(), &serde_json::to_vec(&(network, "certs")).unwrap()).unwrap();
+            let r: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            let has = |key: &str| r["kems"].as_array().unwrap().iter().any(|k| k["key"] == key);
+            assert!(has(&fmt_key(&n.mac.me())) && has(&n.moss.key), "this node's and the inviting agent's");
+            has(&who.key)
+        };
+        assert!(!given(&n.heron) && !given(&n.pickle) && given(&n.tests));
+        n.mac.post(&n.pickle, &json!({ "to": "dana", "mode": "private", "text": "write to me" })).unwrap();
+        n.mac.new_current(&n.moss, "plan", &["h.heron".into()], "", false).unwrap();
+        assert!(given(&n.pickle) && !given(&n.heron));
+        n.mac.current_add(&n.moss, "h.bob/plan", &["dana".into()]).unwrap();
+        assert!(given(&n.heron), "in a current with the guest");
+        n.mac.members.write().unwrap().scoped.clear();
+        n.mac.guests.lock().unwrap().keys.clear();
+        assert!(given(&n.heron) && given(&n.pickle), "a node trusted in full is given all");
     }
 
     #[test]
