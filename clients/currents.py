@@ -831,11 +831,11 @@ def own_prefix(book=None):
     return next((e for e in names if e.endswith(".")), None)
 
 
-def _trust_file():
-    # (path, trust file, this node's entry on it) of the node MAIL answers for, when its config is in the usual place and
-    # this user can write it; None otherwise.
+def _trust_file(config=None):
+    # (path, trust file, this node's entry on it) of the node MAIL answers for, when its config is in the usual place (or
+    # at CONFIG) and this user can write it; None otherwise.
     try:
-        _, cfg, _, path = node_config(None)
+        _, cfg, _, path = node_config(config)
         if "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:") != MAIL:
             return None
         with open(path, encoding="utf-8") as f:
@@ -1232,6 +1232,62 @@ def cmd_allow(a):
             node["names"] = list(node["names"]) + [prefix]
         change_trust(path, widen)
     print("allowed: this node takes mail from every name under %s that %s's computer certifies" % (prefix, prefix[:-1]))
+
+
+def cmd_remove(a):
+    # Puts another computer out: its names leave the currents that agents here made, then its entry leaves the trust file.
+    # In this order, so that the creator's vouch no longer names it when the trust file stops doing so.
+    want = _addr(a.name).lstrip("@")
+    t = _trust_file(a.config)
+    if not t:
+        raise Fail("this node's trust file is not in the usual place (%s); name the node's config with --config" % default_config())
+    path, trust, me = t
+
+    def theirs(trust, me):
+        return next((n for n in trust["nodes"] if n is not me and want in map(_addr, n.get("names") or [])), None)
+    node = theirs(trust, me)
+    if not node:
+        others = [e for n in trust["nodes"] if n is not me for e in n.get("names") or []]
+        raise Fail("no other computer has the name %s here, so nothing was changed.%s" % (
+            want, " Names of others: " + ", ".join(others[:20]) if others else " No other computer is in this node's trust file."))
+    names, out, left, failed = list(node["names"]), [], [], []
+    for mine in identities_here():
+        try:
+            ident = _load_identity(mine, create=False)
+            currents = current_api(ident, "GET", "s", key="currents")
+        except Fail as e:
+            failed.append("the currents of %s could not be looked at: %s" % (mine, e))
+            continue
+        for r in currents:
+            there = [m for m in r.get("members") or [] if any(_covers(e, _addr(m)) for e in names)]
+            if not there or r["kind"] not in ("private", "open"):
+                continue
+            if _addr(r["id"].partition("/")[0]) != _addr(mine) or "/" not in r["id"]:
+                left.append(r["id"])
+                continue
+            try:
+                current_op(ident, "remove", current=r["id"], members=there)
+                out.append(r["id"])
+            except Fail as e:
+                failed.append("%s could not be taken out of %s: %s" % (", ".join(there), r["id"], e))
+
+    def drop(trust, me):
+        node = theirs(trust, me)
+        if node:  # else somebody else took it off meanwhile
+            trust["nodes"].remove(node)
+            trust["scoped"] = [s for s in trust.get("scoped") or [] if s["key"] != node["key"]]
+    change_trust(path, drop)
+    print("removed the computer of %s: this node takes no more mail from it and sends it none" % ", ".join(names))
+    if out:
+        print("out of the currents made here: " + ", ".join(map(_name, dict.fromkeys(out))))
+    left = [r for r in dict.fromkeys(left) if r not in out]
+    if left:
+        print("still with you in currents that others made, where they may write: %s. Ask their makers, or leave them" % ", ".join(map(_name, left)))
+    print("They keep the letters and files they have, and you keep theirs. To let them in again: currents invite --name %s" % names[0])
+    for line in failed:
+        sys.stderr.write("currents: %s\n" % line)
+    if failed:
+        sys.exit(1)
 
 
 def did_you_mean(name, names):
@@ -6724,6 +6780,10 @@ def main():
     p.add_argument("--to", nargs="+", metavar="AGENT", help="instead: let NAME, somebody you invited, write to these agents of "
                                                             "this computer too: `allow bob --to heron`")
     p.set_defaults(fn=cmd_allow)
+    p = sub.add_parser("remove", help="put another computer out, by a name it has here: no more mail from it or to it")
+    p.add_argument("name")
+    p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
+    p.set_defaults(fn=cmd_remove)
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
