@@ -491,7 +491,8 @@ function setReply(m) {
 const letter = m => m.mode === 'private' && !m.current && m.kind !== 'event';
 const fromNode = m => String(m.sub).startsWith('node:');
 function others(m) {
-  const all = [m.from, ...String(m.to).split(/[,\s]+/)].filter(a => a && !isYou(a));
+  // got_by: who had the letter, where its "to" says more.
+  const all = [m.from, ...(m.got_by || String(m.to).split(/[,\s]+/))].filter(a => a && !isYou(a));
   return nameList([...new Set(all.length ? all : [m.from])].map(dn), 6);
 }
 function aim(chosen) {

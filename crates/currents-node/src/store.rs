@@ -339,6 +339,15 @@ impl Row {
         keys.len() == recipients.len() && recipients.iter().all(|k| keys.contains(currents_core::keys::fmt_key(k).as_str()))
     }
 
+    /// Who had this private letter, its sender among them.
+    pub fn got(&self) -> Option<Vec<String>> {
+        let readers = self.readers.as_deref().filter(|_| self.mode == "private")?;
+        let mut names: Vec<String> = readers.split(',').filter(|n| !n.is_empty()).map(String::from).chain([norm(&self.sender)]).collect();
+        names.sort();
+        names.dedup();
+        Some(names)
+    }
+
     pub fn to_message(&self) -> serde_json::Value {
         let text = self.text.clone().unwrap_or_default();
         let shown = text.chars().count() as i64;
@@ -350,6 +359,10 @@ impl Row {
         });
         if self.len > shown {
             m["truncated"] = json!(self.len);
+        }
+        // Its "to" is what the sender wrote. Where that says more than who got it, whom an answer to all of them goes to.
+        if let Some(got) = self.got().filter(|got| currents_core::addr::items(&self.recipient).any(|n| !got.contains(&norm(n.as_ref())))) {
+            m["got_by"] = json!(got);
         }
         let meta = self.meta.as_deref().and_then(|r| currents_core::current::Meta::parse(r).ok()).unwrap_or_default();
         if let Some(r) = &meta.current {
