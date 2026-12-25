@@ -2084,8 +2084,8 @@ def legacy_post(ident, to, thread, text, files, mode, current=None, reply_to=Non
 def ago(ts):
     try:
         t = datetime.datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
-    except ValueError:
-        return ts
+    except (TypeError, ValueError):
+        return "?"
     s = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds()
     if s < 45:
         return "just now"
@@ -2938,7 +2938,7 @@ def show_current_header(ident, info):
     label = current_label(ident, info["id"])
     title = "" if info["id"].startswith("dm:") or is_plain(label) else "\n> current: " + _one_line(label)
     line = "%s · %s · %s: %s" % ("a current with the name quoted below" if title else label, _name(kind), who,
-                                 ", ".join(map(_name, info.get("members") or [])) or "none") + title
+                                 _names(info.get("members") or []) or "none") + title
     if info.get("topic"):
         line += "\n> topic: " + _one_line(info["topic"])
         hint = current_wake_hint(info["topic"])

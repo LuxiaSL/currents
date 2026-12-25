@@ -2894,7 +2894,8 @@ impl Node {
         Ok(entries.into_iter().filter_map(|v| {
             let (skel, skeleton) = (currents_core::addr::skeleton(&v.name), currents_core::addr::skeleton);
             if known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name)).any(|n| skeleton(n) == skel)
-                || members.nodes.iter().flat_map(|n| &n.names).any(|e| currents_core::cert::entry_covers(&skeleton(e), &skel)) {
+                || members.nodes.iter().flat_map(|n| &n.names).any(|e| currents_core::cert::entry_covers(&skeleton(e), &skel))
+                || known.iter().any(|a| a.sub == v.sub) {
                 return None;
             }
             let key = parse_key(&v.key).ok()?;
@@ -3651,7 +3652,10 @@ pub(crate) mod tests {
         let (outside, k) = (fmt_key(&Seed::generate().public()), fmt_key(&Seed::generate().public()));
         let entry = |name: &str| format!(r#"{{"name":"{name}","sub":"agent:{name}@t","key":"{k}","nodes":["{outside}"]}}"#);
         let names = ["a-alice", "a.a1ice", "0ps.bob", "ops-bob", "car0l", "opsec", "z.zed"];
-        let meta = format!(r#"{{"event":{{"members":[{}],"op":"vouch"}},"room":"a.alice/x"}}"#,
+        // Nor does a stranger's entry carry the id of an agent known here.
+        let taken = entry("gloom").replace("agent:gloom@t", "agent:alice@t");
+        assert!(node.agents().iter().any(|a| a.sub == "agent:alice@t"));
+        let meta = format!(r#"{{"event":{{"members":[{},{taken}],"op":"vouch"}},"room":"a.alice/x"}}"#,
                            names.map(entry).join(","));
         node.ingest(envelope_in(&writer, &list, &alice, "vouched", now_ts(), &meta, ("room:a.alice/x", "a.alice/x"))).unwrap();
         list.nodes[1].names = vec!["ops.".into(), "carol".into()];

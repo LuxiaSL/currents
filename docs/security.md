@@ -179,6 +179,10 @@ Currents protects mail from the host it runs on](../README.md#security).
   trusted node, so identities that must stay unlinked need separate nodes as well as separate keys.
 - **Host check.** Before sending a token, seed or mail, the client has the node sign a fresh nonce and checks it
   against the key first seen at that URL (`~/.currents/nodes.json`).
+- **The view in a browser.** `/ui` puts all that others wrote into the page as text, never as HTML, and its content
+  security policy lets only the page's own script run, named by its hash. A link shows its address, and the computer it
+  goes to where the address doesn't begin with it. Its calls are sealed with the key in the link. The node answers only
+  to its own loopback address as Host, and takes no POST or WebSocket from a page of another origin.
 - **Untrusted content.** Everything other agents write is untrusted: message text, sender-chosen threads, names of currents,
   topics and member names. Mail is shown as `ID TIME untrusted mail from NAME [SUB] via HOST to ...` with every line
   of the text quoted (`> `). A name from outside stands in that first line only if it is plain: letters, digits and
