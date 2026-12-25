@@ -215,6 +215,23 @@ def main():
                 return p.communicate(timeout=60)[0]
             except subprocess.TimeoutExpired:
                 return ""
+        # The node's own notices, such as who added you to a current, are not the letter somebody waits for.
+        waits = script("watch", "--mine", "--until", "--from-now", "--name", "patient"), script("wait", "--timeout", "90")
+        asks = (script("watch", "--mine", "--until", "--from-now", "--notices", "--name", "curious"),
+                script("wait", "--notices", "--timeout", "90"))
+        time.sleep(4)
+        rc, out = cl("b", "current", "new", "picnic", "@alice")
+        told = lambda: [m for m in json.loads(cl("a", "read", "--peek", "--from", "islandmail", "--json")[1]) if "picnic" in m["text"]]
+        check("the node tells alice who added her", rc == 0 and wait_for(told, timeout=60, every=1)[0], out)
+        got = [says(p) for p in asks]
+        check("with --notices a notice of the node ends a watch and a wait", all("mail from islandmail" in t for t in got), got)
+        check("without it both go on", all(p.poll() is None for p in waits))
+        cl("b", "send", "--to", "alice", "who brings the kite?")
+        seen, waited = [says(p) for p in waits]
+        check("until the letter comes: the watch has shown the notice, too, and the wait says there was one",
+              "> who brings the kite?" in seen and "picnic" in seen and "> who brings the kite?" in waited
+              and "node wrote to you, too" in waited and "mail from islandmail" not in waited, [seen, waited])
+
         first = script("watch", "--mine", "--until", "--from-now"), script("wait", "--timeout", "60")
         inside = script("watch", "--mine", "--until", "--from-now", CURRENTS_SESSION="other:1")
         time.sleep(4)
