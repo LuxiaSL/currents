@@ -2388,8 +2388,19 @@ def cmd_join(a):
         use_node(node_config(config)[1])
         if not node_up():
             raise Fail("the node for %s is not running. %s" % (config, start_again(config)))
-    out = owner_step("join", config, a.invite.strip(), {"invite": a.invite.strip(), "wait_s": a.wait},
-                     timeout=a.wait + 30)
+    # The node asks again by itself while the inviting node is busy; whoever watches should know why nothing happens.
+    waiting = threading.Timer(4, lambda: sys.stderr.write(
+        "currents: waiting for the computer of whoever invited you. When many people join at once, each waits a turn: "
+        "up to %d seconds, nothing to do\n" % a.wait))
+    waiting.daemon = True
+    waiting.start()
+    try:
+        out = owner_step("join", config, a.invite.strip(), {"invite": a.invite.strip(), "wait_s": a.wait},
+                         timeout=a.wait + 45)
+    except Fail as e:
+        raise Fail(str(e).removeprefix("503 /api/joins: ")) from None
+    finally:
+        waiting.cancel()
     n = out["inviter"]
     notes = ["this node now trusts node %r (%s, names %s); trust file seq %d"
              % (n["name"], n["key"], ", ".join(n["names"]) or "none", out["seq"])]
