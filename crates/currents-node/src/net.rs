@@ -2733,9 +2733,16 @@ mod tests {
         Ok(nets)
     }
 
+    /// An address for a node to bind later, as in tests/two_nodes.py: below the system's own range, from which any socket
+    /// may get a number before the node binds it. This process holds the number in TCP for good, so no test gets it twice.
     fn free_udp() -> String {
-        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.local_addr().unwrap().to_string()
+        loop {
+            let port = 20000 + u16::from_le_bytes(currents_core::random_bytes::<2>()) % 12768;
+            let (Ok(held), Ok(_)) = (std::net::TcpListener::bind(("127.0.0.1", port)), std::net::UdpSocket::bind(("0.0.0.0", port)))
+                else { continue };
+            std::mem::forget(held);
+            return format!("127.0.0.1:{port}");
+        }
     }
 
     fn day_anchor(seed: &Seed, network: &str, day: &str, hash: &str, ms: i64) -> currents_core::anchor::Anchor {
