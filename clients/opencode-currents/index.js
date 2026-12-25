@@ -327,6 +327,10 @@ export default {
 		if (command === "run") mail.stopped = true; // it ends with its turn, so nobody is there to wake
 		if (!mail.child && !mail.timer) mail.start();
 
+		// OpenCode 1 doesn't unload a plugin whose file `notify off` removed.
+		const gone = setInterval(() => existsSync(HERE) || mail.stop(), 2_000);
+		gone.unref?.();
+
 		const tools = new Map((await toolsOf(mail)).map((tool) => [`currents_${tool.name}`, tool]));
 		return {
 			tool: Object.fromEntries([...tools].map(([id, { name, description, inputSchema }]) => [id, {
@@ -358,6 +362,7 @@ export default {
 				else if (type === "session.deleted") mail.drop(properties.info.id);
 			},
 			dispose: async () => {
+				clearInterval(gone);
 				if (!existsSync(HERE)) mail.stop();
 			},
 		};

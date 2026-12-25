@@ -4209,10 +4209,10 @@ def change_settings(path, name, ours, piece=None):
     try:
         change_notify_state(change)
     except (Fail, OSError, ValueError) as e:
-        todo = "To add by hand, inside the outermost { } (where a key is there already, to what it holds):\n" + \
-            json.dumps(piece, indent=2, ensure_ascii=False) + "\nOr have the hooks in a folder of our own, and that file " \
-            "stays as it is: currents --as %s notify install %s --separate" % (
-                name, "claude-code" if ours is claude_entries else "antigravity") if piece else \
+        todo = "To have the hooks in a folder of our own instead: currents --as %s notify install %s --separate\nTo add by hand, " \
+            "inside the outermost { } (where a key is there already, to what it holds):\n%s" % (
+                name, "claude-code" if ours is claude_entries else "antigravity", json.dumps(piece, indent=2, ensure_ascii=False)) \
+            if piece else \
             "By hand, take out the entries whose command has `--as %s notify hook`" % name
         raise Fail("%s was left as it is: %s. %s" % (path, e, todo)) from None
     return bool(had)
@@ -7588,8 +7588,8 @@ def join_notify(a, ident):
     if shutil.which("opencode"):
         try:
             if opencode_ours() is None:
-                sys.stderr.write("currents: OpenCode is here: new mail wakes its sessions, and they get the mail tools (%s). Opt "
-                                 "out: currents --as %s notify off\n" % (install_opencode(ident)[2], ident["name"]))
+                sys.stderr.write("currents: OpenCode is here: new mail wakes its sessions, and they get the mail tools (%s). "
+                                 "OpenCode 1 has to be started again for it. Opt out: currents --as %s notify off\n" % (install_opencode(ident)[2], ident["name"]))
             others.append("opencode")
         except (Fail, OSError) as e:
             sys.stderr.write("currents: could not set up OpenCode (%s); run: currents --as %s notify on opencode\n" % (

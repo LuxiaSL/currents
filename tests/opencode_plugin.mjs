@@ -187,6 +187,6 @@ check("1: the same batch is not put in twice", await until(() => since("ack", "s
 await hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_a" } } } });
 check("1: a deleted session is no longer served", await until(() => since("close", "ses_a").length === 1));
 unlinkSync(file);
+check("1: notify off ends the waiter, though OpenCode 1 unloads nothing", await until(() => entries().slice(before).some((e) => e.end)));
 await hooks.dispose();
-check("1: notify off ends the waiter", await until(() => entries().slice(before).some((e) => e.end)));
 process.exit(failures ? 1 : 0);
