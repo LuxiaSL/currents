@@ -2927,9 +2927,13 @@ def cmd_join(a):
     if fresh:
         autostart_after(a, config)
     if not out["joined"]:
+        # An older node hands on what the inviting one said, and that could be anything.
+        why = str(out["unreachable"])
+        if not re.fullmatch(r"the network is not up|no answer within \d{1,4} s|the connection failed; the node's log says more", why):
+            why = "the connection failed"
         sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                          "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
-                         % (out["unreachable"], names, url, who))
+                         % (why, names, url, who))
         print(out["reply"])
         join_notify(a, ident)
         return
