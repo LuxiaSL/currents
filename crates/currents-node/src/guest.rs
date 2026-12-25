@@ -600,6 +600,24 @@ mod tests {
         assert_eq!(n.readers(&post("dana/square", "hello")), ["moss", "tests"]);
     }
 
+    /// An answer to a letter from another computer goes to all it reached here, also to who blocks its sender, and to nobody
+    /// it was kept from.
+    #[test]
+    fn an_answer_to_a_letter_from_elsewhere_reaches_who_blocks_its_sender() {
+        let n = net();
+        n.mac.rules_change(&n.tests, &json!({ "do": "block", "name": "dana" })).unwrap();
+        let (p, taken) = n.letter("h.bob,h.bob.tests,h.heron");
+        taken.unwrap();
+        assert_eq!(n.readers(&p), ["moss"]);
+        let a = n.mac.page_answer(&n.moss, &p.row.thread, "to all of you", Some(&currents_core::short_id(&p.row.env_id)), false).unwrap();
+        assert_eq!(n.readers(&a), ["moss", "tests"], "h.heron never got the letter");
+        assert!(a.row.readers.as_deref().unwrap().contains(",dana,") && a.reaches.contains(&"h.bob.tests".into()));
+        // The sender's computer is sent no receipt of the one who blocks, and shows it as one who has not got it yet.
+        let row = n.mac.store.row_of(&p.row.env_id).unwrap().unwrap();
+        assert_eq!(n.mac.receipt_readers(&row), ["h.bob"]);
+        assert!(n.pod.receipt_readers(&p.row).contains(&"h.bob.tests".into()));
+    }
+
     /// Nothing that goes back to a guest names an agent it may not write to: no receipt, nor any answer in sync.
     #[test]
     fn no_receipt_and_no_answer_names_another_agent() {

@@ -1213,7 +1213,8 @@ impl Node {
         }
         // An answer to a letter that is itself outside the talk whose name it has goes to that letter's writer or readers.
         if let Some(orig) = reply_to.as_deref().filter(|_| !everybody).map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
-            let read_it = |n: String| n == norm(&orig.sender) || orig.readers.as_deref().is_some_and(|r| r.contains(&format!(",{n},")));
+            let had = self.sealed_for(&self.agents(), &orig);
+            let read_it = |n: String| n == norm(&orig.sender) || had.contains(&n);
             if orig.mode == "private" && orig.thread == thread && orig.current().is_none() && !to.is_empty() && items(&to).all(read_it) {
                 return self.post(who, body);
             }
@@ -1849,17 +1850,12 @@ impl Node {
 
     /// Whom `me`'s private answer to the private letter `letter` goes to, when it is written to `to`. A sender writes what it
     /// likes as "to", and the letter may have reached fewer: what stands in both counts as far as the letter came. Its sender,
-    /// and whom somebody names anew, are meant. None: it is no private letter.
+    /// and whom somebody names anew, are meant. None: all of `to` is meant, as it is no private letter, or `to` leaves out
+    /// its sender: `reply` and the page never do, so somebody chose those names.
     fn answered(&self, agents: &[Agent], letter: &Row, to: &str, me: &str) -> Option<String> {
         use currents_core::addr::{items, same};
-        if letter.mode != "private" { return None; }
-        // One written here went to whom it is sealed to. `readers` lacks those who block its sender, and nothing here may
-        // show that. One from elsewhere can be sealed to more than this node let it reach.
-        let had: Vec<String> = if letter.writer.trim_end_matches('=') == fmt_key(&self.me()) {
-            names_with_keys(agents, &letter.wrapped_to.split(',').map(String::from).collect::<Vec<_>>())
-        } else {
-            letter.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from).collect()
-        };
+        if letter.mode != "private" || !(same(&letter.sender, me) || items(to).any(|n| same(n.as_ref(), &letter.sender))) { return None; }
+        let had = self.sealed_for(agents, letter);
         let named: Vec<String> = items(&letter.recipient).map(|n| norm(n.as_ref())).collect();
         let mut out: Vec<String> = Vec::new();
         for n in items(to).map(|n| norm(n.as_ref())) {
@@ -1873,6 +1869,18 @@ impl Node {
         out.dedup();
         if out.iter().any(|n| !same(n, me)) { out.retain(|n| !same(n, me)); }
         Some(out.join(","))
+    }
+
+    /// Whom a private letter is sealed to, as far as this node let it reach them (`keep_to` cuts what is stored), its sender
+    /// among them. Those who block its sender too, whom `readers` lacks: whatever another agent sees goes by this one, so
+    /// that nobody learns of a block. `readers` adds those whose key is no longer known here.
+    fn sealed_for(&self, agents: &[Agent], letter: &Row) -> Vec<String> {
+        let keys: Vec<String> = letter.wrapped_to.split(',').map(String::from).collect();
+        let mut names = names_with_keys(&self.reader_agents(agents), &keys);
+        names.extend(letter.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from));
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// The exact keys a post is sealed to. Members mode: every pinned agent and node key and every certified agent
@@ -2280,15 +2288,19 @@ impl Node {
     /* Receipts, undelivered notices and node-view consent */
 
     /// The readers who owe receipts for a row: private mail or a post in a current (not a broadcast) from an agent to
-    /// at most MAX_RECEIPT_READERS others. Normalized names, without the sender.
+    /// at most MAX_RECEIPT_READERS others. Normalized names, without the sender. For a letter written here also those who
+    /// block its sender: it did reach their computer, this one, and one missing among the others would show the block. They
+    /// never read it, so no read receipt follows. A letter from elsewhere gets no receipt from them (docs/quiet.md).
     pub fn receipt_readers(&self, r: &Row) -> Vec<String> {
         if !(r.kind == "mail" || r.kind == "post") || r.mode != "private" || r.sender_sub.starts_with("node:")
             || is_broadcast(&r.recipient) || r.thread == RECEIPTS_THREAD {
             return vec![];
         }
         let sender = norm(&r.sender);
-        let names: Vec<String> = r.readers.as_deref().unwrap_or("").split(',')
-            .filter(|n| !n.is_empty() && **n != *sender).map(String::from).collect();
+        let mut names: Vec<String> = if r.writer.trim_end_matches('=') == fmt_key(&self.me()) { self.sealed_for(&self.agents(), r) } else {
+            r.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from).collect()
+        };
+        names.retain(|n| *n != sender);
         if names.len() > MAX_RECEIPT_READERS { vec![] } else { names }
     }
 
@@ -4718,9 +4730,14 @@ pub(crate) mod tests {
         assert!(l.to_message().get("narrows").is_none());
         let a = node.post(dana, &json!({ "to": "h.", "thread": "oak", "text": "finn, too", "reply_to": l.env_id })).unwrap().row;
         assert_eq!(a.readers.as_deref(), Some(",dana,h.eve,h.finn,"));
-        // From elsewhere, sealed to more than this node let it reach, and to one whom its "to" doesn't name.
-        let l = node.post(eve, &json!({ "to": "dana,h.finn", "thread": "oak", "text": "from afar" })).unwrap().row;
-        node.store.conn().execute("UPDATE messages SET recipient = 'dana,all', readers = ',dana,h.eve,', node = 'ed25519:x' WHERE id = ?", [l.id]).unwrap();
+        // Names chosen without its sender are meant, also one that the letter names and didn't reach.
+        let l = node.post(eve, &json!({ "to": "dana", "thread": "oak", "text": "finn can't have it" })).unwrap().row;
+        node.store.conn().execute("UPDATE messages SET recipient = 'dana,h.finn' WHERE id = ?", [l.id]).unwrap();
+        let a = node.post(dana, &json!({ "to": "h.finn", "thread": "oak", "text": "finn, look", "reply_to": l.env_id })).unwrap();
+        assert_eq!((a.row.readers.as_deref(), a.reaches), (Some(",dana,h.finn,"), vec!["h.finn".to_string()]));
+        // From elsewhere, where this node let it reach dana alone (`keep_to`), and one sealed to somebody its "to" doesn't name.
+        let l = node.post(eve, &json!({ "to": "dana", "thread": "oak", "text": "from afar" })).unwrap().row;
+        node.store.conn().execute("UPDATE messages SET recipient = 'dana,all', node = 'ed25519:x' WHERE id = ?", [l.id]).unwrap();
         let answer = |text: &str| node.page_answer(dana, "oak", text, Some(&currents_core::short_id(&l.env_id)), false).unwrap().row.readers;
         assert_eq!(answer("one").as_deref(), Some(",dana,h.eve,"));
         node.store.conn().execute("UPDATE messages SET recipient = 'dana', readers = ',dana,h.eve,h.finn,' WHERE id = ?", [l.id]).unwrap();
@@ -4742,6 +4759,17 @@ pub(crate) mod tests {
         let p = node.page_answer(&dana, "oak", "yes", Some(&currents_core::short_id(&l.env_id)), false).unwrap();
         for n in more.iter().map(String::as_str).chain(["h.eve", "h.finn"]) {
             assert!(p.row.readers.as_deref().unwrap().contains(&format!(",{n},")) && p.reaches.iter().any(|r| r == n), "{n}: {:?}", p.row.readers);
+        }
+        // A letter to few has receipts: finn is among them as one who has not read it. Alone, too.
+        for to in ["dana,h.finn", "h.finn"] {
+            let l = node.post(&eve, &json!({ "to": to, "thread": "oak", "text": format!("to {to}") })).unwrap().row;
+            assert!(!l.readers.as_deref().unwrap().contains("h.finn"));
+            let of: Vec<String> = node.receipts_json(&l).as_array().unwrap().iter().map(|r| r["to"].as_str().unwrap().to_string()).collect();
+            assert_eq!(of.join(","), to);
+            assert!(node.store.by_env(&l.env_id, &finn).unwrap().is_none(), "the block holds");
+            let got = node.receipts_json(&l);
+            let finns = got.as_array().unwrap().iter().find(|r| r["to"] == "h.finn").unwrap();
+            assert!(finns["delivered"].is_string() && finns["read"].is_null(), "{got}");
         }
     }
 

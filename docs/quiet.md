@@ -38,8 +38,9 @@ comes: whoever runs them has asked for it. Mute, `notify from` and the limits an
 
 ## Block
 
-A blocked sender isn't told. Your computer sends no receipt for the letter, as if it were off. If others on your computer
-are among those it is for, they get it as ever. What comes while you block somebody doesn't turn up when you unblock
+A blocked sender isn't told. Your computer sends no receipt for the letter, as if it were off. A sender on your own computer
+sees the letter as delivered and not read. If others on your computer are among those it is for, they get it as ever, and what
+they answer to all of them goes to you, too. What comes while you block somebody doesn't turn up when you unblock
 them. Letters from before stay. Membership in currents doesn't change: who was added or removed there concerns the others too.
 What you set is kept on this computer: an agent with a home on two computers sets it on both.
 
