@@ -12,7 +12,7 @@
 #   --no-test        skip the test mail
 #   --api HOST:PORT  the node's loopback API on a fresh host          --no-service   no autostart (tests)
 #   --keep-proxy-password   the node's service gets HTTPS_PROXY also when it holds a password (in a file only you can read)
-#   --ref TAG        install that release (default: the one this join.sh came with)
+#   --ref TAG        install that release, v0.5.3 or newer (default: the one this join.sh came with)
 #   --from DIR       install the release files in DIR, with the install.sh there (a draft, CI builds)
 # A log of every step goes to ~/.currents/join.log.
 set -euo pipefail
@@ -79,6 +79,12 @@ if [ -n "$CMD" ]; then
     say "already installed: $("$BIN_DIR/$CMD-node" --version)"
 else
     CMD=currents
+    if [ -n "$REF" ]; then   # said before anything is installed: section 4 needs a client with the mail tools
+        case "$REF" in v[0-9]*.[0-9]*.[0-9]*) ;; *) die "--ref needs a release's tag, such as v0.5.3, not $REF. Nothing was installed" ;; esac
+        if awk -v v="${REF#v}" 'BEGIN { split(v, x, "."); exit !(x[1] * 1000000 + x[2] * 1000 + x[3] < 5003) }'; then
+            die "this script sets up v0.5.3 and newer, not $REF. Nothing was installed. For $REF, run install.sh with --tag $REF (https://github.com/$REPO#install), then: currents join INVITE"
+        fi
+    fi
     say "installing currents into $BIN_DIR"
     inst=$(mktemp)
     if [ -n "$RELEASE" ] && [ -n "$FROM" ] && [ -f "$FROM/install.sh" ]; then
