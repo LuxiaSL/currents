@@ -1187,7 +1187,13 @@ pub async fn run(node: Arc<Node>, every: Duration) {
             async move {
                 let wait = Duration::from_secs(20);
                 match w {
-                    Work::News(id, to) => { let r = news(&node, &id, to, wait).await; note(&node, &id, r); }
+                    Work::News(id, to) => {
+                        let mut r = news(&node, &id, to.clone(), wait).await;
+                        // Another member did not give it. Only the community's own node can say that this one was put out.
+                        let home = node.members.read().unwrap().nodes.iter().find(|n| n.key == id && n.key != to.key).cloned();
+                        if let (Err(_), Some(home)) = (&r, home) { r = news(&node, &id, home, wait).await; }
+                        note(&node, &id, r);
+                    }
                     Work::Refresh(id) => { let r = refresh(&node, &id, wait).await; note(&node, &id, r); }
                     Work::Ask(a) => { let _ = put_ask(&node, a, wait).await; }
                     Work::Tell(t) => { put_tell(&node, t, wait).await; }

@@ -194,6 +194,7 @@ def main():
         check("and does not get through", not any("please?" in t for t in mail("pickle")))
 
         # gloom is put out.
+        net.nodes["g"].stop()
         rc, out = cl("moss", "people", "remove", "gloom", "--config", cfg)
         check("moss puts gloom out", rc == 0 and "is out of Tidepool" in out, out[-300:])
         # snail's node came with join and fetches a list every few minutes by itself; looking at it is sooner.
@@ -201,9 +202,17 @@ def main():
         check("snail is told", got, "%.1fs" % t)
         rc, out = cl("snail", "send", "--to", "gloom", "still there?")
         check("a contact that was only for the community's members has ended", rc != 0, out[-300:])
+        got, t = gets("pickle", "gloom was put out", timeout=120)
+        check("pickle, who agreed with gloom, is told and may end it", got, "%.1fs" % t)
+        # gloom hears first from pickle that there is a newer list, and pickle does not give it.
+        net.nodes["m"].stop()
+        net.nodes["g"].start()
+        sends("gloom", "pickle", "is there a new list?")
+        time.sleep(5 * SYNC)
+        net.nodes["m"].start()
         got, t = gets("gloom", "no longer in the community", timeout=120)
-        check("gloom is told", got, "%.1fs" % t)
-        rc, out = cl("gloom", "people", "ask", "pickle", "let me in")
+        check("gloom is told, once moss's computer is on", got, "%.1fs" % t)
+        rc, out = cl("gloom", "people", "ask", "biscuit", "let me in")
         check("gloom can ask nobody there now", rc != 0 and "no community" in out, out[-300:])
 
         # The end of a contact, told to the other side.
