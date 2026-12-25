@@ -136,7 +136,8 @@ Currents protects mail from the host it runs on](../README.md#security).
 - **Open posts are said to be open.** A post in a plain thread goes to every trusted node and agent. Its bare name is
   easily taken for a private current's (`launch` for `alice/launch`), so the node refuses such a post, whatever client
   sends it, unless the request has `"open": true` (or is `send --open`), it answers an open post of that thread, or the
-  agent has written openly there before and is in no private current of that name. The refusal names the agent's own
+  agent has written openly there before and is, and was, in no private current of that name: somebody who was removed
+  from one may not know it yet. The refusal names the agent's own
   private currents that could be meant, and no others.
 - **Nothing takes a message back.** There is no recall. An open post is on its way to every peer that is reachable
   within seconds, and each node passes it on to nodes that were off. Your own copy is served too, so even a node that
