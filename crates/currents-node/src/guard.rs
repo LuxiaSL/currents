@@ -145,7 +145,7 @@ fn rules(db: &Connection, agent: &str, now: i64) -> Result<Vec<(String, String, 
 struct Writer {
     name: String,
     key: Option<String>,
-    /// The last row here, and when it came, when this guest got a name that another had before (`guest_since`); else 0.
+    /// The last row here, and the time, when this guest got a name that another had before (`guest_since`); else 0.
     /// What an agent wrote or allowed until then was for the other.
     since: i64,
     since_at: i64,
@@ -159,12 +159,13 @@ struct Reader<'a> {
 }
 
 impl Writer {
-    fn of(db: &Connection, r: &Row, vouched: bool, since: i64) -> Result<Writer> {
+    fn of(db: &Connection, r: &Row, vouched: bool, (since, at): (i64, i64)) -> Result<Writer> {
         let key = || -> Result<String> {
             let k: Option<String> = db.prepare_cached("SELECT agent_key FROM messages WHERE env_id = ?")?.query_row([&r.env_id], |x| x.get(0)).optional()?.flatten();
             Ok(k.unwrap_or_else(|| r.writer.clone()))
         };
-        let since_at = if since == 0 { 0 } else {
+        // From before the time was written down: when that row came.
+        let since_at = if at > 0 || since == 0 { at } else {
             db.prepare_cached("SELECT received FROM messages WHERE id <= ? ORDER BY id DESC LIMIT 1")?.query_row([since], |x| x.get(0)).optional()?.unwrap_or(0)
         };
         Ok(Writer { name: norm(&r.sender), key: vouched.then(key).transpose()?, since, since_at })
@@ -412,9 +413,9 @@ impl Node {
         let mut places = HashMap::new();
         let taking_part: Vec<bool> = rows.iter().map(|r| self.wakes_by(who, r, &mut places)).collect();
         // Before the store is locked: this writes down when it is asked for the first time.
-        let since: Vec<i64> = rows.iter().map(|r| match parse_key(&r.writer).ok().and_then(|k| Some((members.scope(&k)?, k))) {
-            Some((guest, k)) => self.guest_since(&guest.names, &k, &members, &[]),
-            None => Ok(0),
+        let since: Vec<(i64, i64)> = rows.iter().map(|r| match parse_key(&r.writer).ok().and_then(|k| Some((members.scope(&k)?, k))) {
+            Some((guest, k)) => self.guest_since_at(&guest.names, &k, &members, &[]),
+            None => Ok((0, 0)),
         }).collect::<Result<_>>()?;
         let mut ours: Vec<String> = members.full_node_keys().iter().map(fmt_key).collect();
         ours.push(me.clone());
@@ -1149,6 +1150,60 @@ mod tests {
         node.rules_change(&who, &json!({ "do": "mute", "name": "pickle" })).unwrap();
         rename(&Seed::generate().public());
         assert_eq!(wakes(&parse_key(&node.members.read().unwrap().scoped[0].key).unwrap(), 1), 0, "a no to a name stays");
+    }
+
+    fn next_guest(node: &Node, key: &PublicKey, name: &str) {
+        let mut list = node.members.write().unwrap();
+        (list.nodes[1].key, list.nodes[1].names) = (fmt_key(key), vec![name.into()]);
+        list.scoped = vec![ScopedNode { key: fmt_key(key), share: vec![] }];
+        drop(list);
+        node.note_guests();
+    }
+
+    /// The guest is named, no letter of anybody comes after that, and another one gets the name.
+    #[test]
+    fn who_was_named_after_the_last_letter_is_not_the_next_guest() {
+        let (node, alice, b, ..) = setup();
+        let who = caller(&alice);
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+        next_guest(&node, &b.public(), "pickle");
+        writes(&node, "moss");
+        pause();
+        node.rules_change(&who, &json!({ "do": "from", "names": ["pickle"] })).unwrap();
+        pause();
+        let two = Seed::generate().public();
+        next_guest(&node, &two, "pickle");
+        let n = woken(&node, &who, &[letter(&node, 1_000_000, "pickle", &two)]);
+        assert_eq!(n, 0, "it was the other that was named");
+        // A store from before the time was written down: a name given since that row holds, for whoever has it.
+        node.store.conn().execute("UPDATE settings SET v = substr(v, 1, instr(v, ' ') - 1) WHERE k LIKE 'guest_name:%'", []).unwrap();
+        node.guests.lock().unwrap().since_forgotten();
+        assert_eq!(woken(&node, &who, &[letter(&node, 2_000_000, "pickle", &two)]), 1);
+    }
+
+    /// The guest before had the name through a prefix, or the next one has.
+    #[test]
+    fn a_name_within_a_prefix_changes_hands_too() {
+        let mut bad = vec![];
+        for (before, after) in [("eng.", "eng.pickle"), ("eng.pickle", "eng."), ("eng.pickle", "eng.pickle")] {
+            for wrote in [false, true] {
+                let (node, alice, b, ..) = setup();
+                let who = caller(&alice);
+                next_guest(&node, &b.public(), before);
+                if wrote {
+                    letter(&node, 0, "eng.pickle", &b.public());
+                    node.store.conn().execute("UPDATE messages SET sender = 'eng.pickle', sender_sub = 'agent:eng.pickle@t', node = ?
+                        WHERE id = (SELECT max(id) FROM messages)", [fmt_key(&b.public())]).unwrap();
+                }
+                writes(&node, "eng.pickle");
+                node.rules_change(&who, &json!({ "do": "from", "names": ["known"] })).unwrap();
+                let two = Seed::generate().public();
+                next_guest(&node, &two, after);
+                let n = woken(&node, &who, &[letter(&node, 1_000_000, "eng.pickle", &two)]);
+                if n > 0 { bad.push((before, after, wrote)); }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
     }
 
     /// A letter in an agent's name counts as its own only from a computer trusted in full.

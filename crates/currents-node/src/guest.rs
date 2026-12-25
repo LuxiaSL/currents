@@ -54,11 +54,16 @@ pub struct Guests {
     /// letter of that agent to the guest.
     written: HashMap<(String, String, i64), (i64, Option<String>)>,
     /// By a name and a computer that has it: `Store::name_since`, which stays as it is.
-    since: HashMap<(String, PublicKey), i64>,
+    since: HashMap<(String, PublicKey), (i64, i64)>,
     /// By a guest's node: its letters that were refused here.
     refused: HashMap<PublicKey, Vec<String>>,
     /// By a guest's node: the trust generation and the last row they were worked out at, and the keys it has use for.
     keys: HashMap<PublicKey, ((u64, i64), HashSet<PublicKey>)>,
+}
+
+#[cfg(test)]
+impl Guests {
+    pub(crate) fn since_forgotten(&mut self) { self.since.clear(); }
 }
 
 /// Whether a word of a letter's `to`, or a member's name, is one of `names`. "all" is nobody in particular.
@@ -112,7 +117,12 @@ impl Node {
     /// The last row here when the computer `node` got `names`: 0, unless another had one of them before that is neither in
     /// the trust file nor one of `homes`, the agent's others.
     pub(crate) fn guest_since(&self, names: &[String], node: &PublicKey, list: &MemberList, homes: &[PublicKey]) -> Result<i64> {
-        let mut since = 0;
+        Ok(self.guest_since_at(names, node, list, homes)?.0)
+    }
+
+    /// The same, and when that was, in milliseconds; 0 where that is not known.
+    pub(crate) fn guest_since_at(&self, names: &[String], node: &PublicKey, list: &MemberList, homes: &[PublicKey]) -> Result<(i64, i64)> {
+        let mut since = (0, 0);
         for name in names {
             let key = (norm(name), *node);
             let known = self.guests.lock().unwrap().since.get(&key).copied();
@@ -1062,6 +1072,44 @@ mod vouched_tests {
         assert!(may());
         n.mac.guests.lock().unwrap().written.clear();
         assert!(may(), "also after a restart");
+    }
+
+    /// The same where the one had the name through a prefix and the other by itself.
+    #[test]
+    fn a_yes_is_not_for_a_later_guest_whose_names_overlap_the_first_ones() {
+        for (before, after, theirs) in [("dana", "dana", false), ("team.", "team.dana", false), ("team.dana", "team.", false),
+                                        ("team.", "team.x.", false), ("team.fern", "team.dana", true)] {
+            let n = net();
+            let heron = n.mac.agents().into_iter().find(|a| a.name == "h.heron").unwrap();
+            let get = |key: &PublicKey, name: &str| {
+                let mut list = n.mac.members.write().unwrap();
+                let old = list.scoped[0].key.clone();
+                for x in list.nodes.iter_mut().filter(|x| x.key == old) { (x.key, x.names) = (fmt_key(key), vec![name.into()]); }
+                list.scoped[0].key = fmt_key(key);
+                drop(list);
+                n.mac.note_guests();
+            };
+            let may = |key: &PublicKey| {
+                let list = n.mac.members.read().unwrap().clone();
+                n.mac.may_write_to(&list.scope(key).unwrap(), key, &heron).unwrap()
+            };
+            let wrote = |name: &str| {
+                let l = n.mac.post(&n.heron, &json!({ "to": "h.bob", "mode": "private", "text": format!("for {name}") })).unwrap().row;
+                n.mac.store.conn().execute("UPDATE messages SET recipient = ? WHERE id = ?", rusqlite::params![name, l.id]).unwrap();
+            };
+            let to = match after { "team.x." => "team.x.dana", "dana" => "dana", _ => "team.dana" };
+            let (one, two) = (Seed::generate().public(), Seed::generate().public());
+            get(&one, before);
+            wrote(to);
+            assert!(theirs || may(&one), "{before}: {to} was written to");
+            get(&two, after);
+            // Of names that share nothing, the letter was for nobody else.
+            assert_eq!(may(&two), theirs, "{before}, then {after}");
+            wrote(to);
+            assert!(may(&two), "{after}: now this one was");
+            // The same computer under a narrower or wider entry stays the one it was.
+            if after == "team." { get(&two, "team.dana"); assert!(may(&two)); }
+        }
     }
 
     /// moss's side removes dana's computer: its entry leaves the trust file.

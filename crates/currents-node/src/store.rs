@@ -541,6 +541,14 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
                     kind, meta, mentions, reply_to, received, node, \
                     EXISTS (SELECT 1 FROM late WHERE late.env_id = messages.env_id)";
 
+/// A row, and since a time was written down with it also that ("12 1790000000000").
+fn kept_since(v: &str) -> Option<(i64, i64)> {
+    match v.split_once(' ') {
+        Some((row, at)) => Some((row.parse().ok()?, at.parse().ok()?)),
+        None => Some((v.parse().ok()?, 0)),
+    }
+}
+
 /// Kinds no reader is shown: key grants, receipts (shown with the message they are for) and view consents.
 pub const HIDDEN_KINDS: [&str; 3] = ["grant", "receipt", "consent"];
 
@@ -3010,52 +3018,56 @@ impl Store {
         Ok(rows.into_iter().filter(|(_, kind)| kinds.contains(&kind.as_str())).collect())
     }
 
-    /// The last row here when the computer `node` got `name`, kept from then on: 0 for the first one that had it. One for
-    /// which `along` is true has the name along with it: then its row counts.
-    pub fn name_since(&self, name: &str, node: &str, along: impl Fn(&str) -> bool) -> Result<i64> {
-        let old = format!("guest_name:{name}");
-        let k = format!("{old} {node}");
-        let mut others: Vec<(String, i64)> = Vec::new();
+    /// The last row here when the computer `node` got `name` (an exact name, or a prefix ending in a dot), and when that was in
+    /// milliseconds, kept from then on: 0 for the first one that had it. One for which `along` is true has the name along with
+    /// it: then its row counts. The time is 0 where it is not known: for the first one, and from before it was written down.
+    pub fn name_since(&self, name: &str, node: &str, along: impl Fn(&str) -> bool) -> Result<(i64, i64)> {
+        use currents_core::cert::entry_covers;
+        // Whether all that `b` covers is covered by `a`.
+        let holds = |a: &str, b: &str| a == b || (a.ends_with('.') && (entry_covers(a, b) || b.starts_with(a)));
+        let k = format!("guest_name:{name} {node}");
+        // Those that had this entry or one that shares a name with it: the entry, whether it goes along, since when.
+        let mut others: Vec<(String, bool, (i64, i64))> = Vec::new();
+        let mut last = None;
         {
             let db = self.read();
             // The key without a node is v0.5.3's, which kept the latest holder alone. No name has a space.
-            let mut st = db.prepare("SELECT k, v FROM settings WHERE k = ?1 OR (k > ?1 || ' ' AND k < ?1 || '!')")?;
-            let rows = st.query_map([&old], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            for (key, v) in rows {
-                let (holder, since) = match key.split_once(' ') {
-                    Some((_, holder)) => (holder, v.as_str()),
-                    None => v.split_once(' ').unwrap_or_default(),
+            let mut st = db.prepare("SELECT substr(k, 12), v FROM settings WHERE k >= 'guest_name:' AND k < 'guest_name;'")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (key, v) in &rows {
+                let (entry, holder, since) = match key.split_once(' ') {
+                    Some((entry, holder)) => (entry, holder, v.as_str()),
+                    None => { let (holder, since) = v.split_once(' ').unwrap_or_default(); (key.as_str(), holder, since) }
                 };
-                let Ok(since) = since.parse() else { continue };
-                if holder == node { return Ok(since); }
-                others.push((holder.to_string(), since));
+                let Some(since) = kept_since(since) else { continue };
+                if entry == name && holder == node { return Ok(since); }
+                if holds(entry, name) || holds(name, entry) { others.push((entry.into(), holder == node || along(holder), since)); }
             }
             if others.is_empty() {
                 // One that had it before this was written down.
                 let mut st = db.prepare("SELECT sender, node, MAX(id) FROM messages WHERE node != ? AND sender_sub NOT LIKE 'node:%' GROUP BY sender, node")?;
                 let rows = st.query_map([node], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
-                let mut last = 0;
                 for r in rows {
                     let (sender, holder, id) = r?;
-                    if currents_core::keys::parse_key(&holder).is_ok() && !along(&holder) && currents_core::cert::entry_covers(name, &sender) {
-                        last = last.max(id);
+                    if currents_core::keys::parse_key(&holder).is_ok() && !along(&holder) && entry_covers(name, &sender) {
+                        last = last.max(Some(id));
                     }
                 }
-                others.push((String::new(), last));
             }
         }
-        let since = match others.iter().filter(|(h, _)| h.is_empty() || along(h)).map(|(_, since)| *since).min() {
-            Some(since) => since,
-            None => self.last_id()?,
+        // Whoever goes along and has all of it had it all the time since. Of a part, the latest counts.
+        let whole = others.iter().filter(|(e, along, _)| *along && holds(e, name)).map(|o| o.2).min();
+        let since = if let Some(since) = whole { since } else if others.iter().any(|o| !o.1) { (self.last_id()?, currents_core::now_millis()) } else {
+            others.iter().map(|o| o.2).max().unwrap_or((last.unwrap_or(0), 0))
         };
-        self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)", params![k, since.to_string()])?;
+        self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)", params![k, format!("{} {}", since.0, since.1)])?;
         Ok(since)
     }
 
     /// `name_since` as it was written down: 0 if it was not.
     pub fn name_kept_since(&self, name: &str, node: &str) -> Result<i64> {
         let v: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [format!("guest_name:{name} {node}")], |r| r.get(0)).optional()?;
-        Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
+        Ok(v.and_then(|v| kept_since(&v)).map_or(0, |v| v.0))
     }
 
     pub fn receipt_sent(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
