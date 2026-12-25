@@ -154,6 +154,8 @@ async fn run(path: &Path) -> Result<()> {
     let open_files = raise_open_files();
     let cfg = config::Config::load(path)?;
     let listen = loopback(&cfg.api_listen, "api_listen")?;
+    let mut addresses = vec![listen];
+    for a in &cfg.api_also { addresses.push(loopback(a, "api_also")?); }
     let ui_listen = cfg.ui_listen.as_deref().map(|a| loopback(a, "ui_listen")).transpose()?;
     let mut tries = if restart::count() > 0 { 100 } else { 0 };
     // Ours from here on, but open only once the node can answer: until then no client gets a connection.
@@ -247,6 +249,7 @@ async fn run(path: &Path) -> Result<()> {
         ui: Arc::new(Default::default()),
         streams: Arc::new(Mutex::new(Default::default())),
         sockets: Arc::new(Default::default()),
+        addresses: Arc::new(addresses.clone()),
     };
     if let Some(addr) = ui_listen {
         let l = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
@@ -255,7 +258,7 @@ async fn run(path: &Path) -> Result<()> {
     }
     let stored = node.store.count()?;
     let cap = api::max_connections(open_files);
-    let hosts = api::allowed_hosts(listen);
+    let hosts: Vec<String> = addresses.into_iter().flat_map(api::allowed_hosts).collect();
     tracing::info!("API: at most {cap} connections at once ({open_files} open files allowed); Host {}", hosts.join(", "));
     let listener = port::open(reserved, listen)?;
     tracing::info!("HTTP API on http://{} ({stored} envelopes stored)", cfg.api_listen);

@@ -1505,14 +1505,18 @@ _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 def prove(sock):
     # Has the server at the other end of SOCK, a new connection to the node, prove that it holds the node's key. For plain
     # HTTP, which is this computer; an HTTPS server is known by its certificate, and proves the key once per process.
-    key, nonce = node_info()["node"], b64u(os.urandom(24))
+    key, nonce = node_info()["node"], proof_nonce()
     sock.sendall(("GET /api/node?nonce=%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n\r\n"
                   % (nonce, urllib.parse.urlsplit(MAIL).netloc, UA)).encode())
     r = HTTPResponse(sock, method="GET")
     try:
         r.begin()
         body = r.read(1024 * 1024)
-        if r.status != 200 or r.will_close:
+        if r.status == 403:
+            raise not_its_address()
+        if r.status != 200:
+            raise Fail("the server at %s answers %d instead of a proof; not sending anything to it" % (MAIL, r.status))
+        if r.will_close:
             raise Fail("the server at %s ends the connection after its proof; not sending anything to it" % MAIL)
         check_proof(json.loads(body), nonce, key)
     except (Fail, ValueError, AttributeError) as e:
@@ -1520,6 +1524,25 @@ def prove(sock):
         raise e if isinstance(e, Fail) else Fail("the server at %s does not answer as a node; not sending anything to it" % MAIL)
     finally:
         r.close()
+
+
+def proof_nonce():
+    # What the node signs: random, and for plain HTTP the address this client asks at. A node signs for an address of its own
+    # only, so a program at another one (the node's old port) can't pass the node's proof on as its own. Nodes before
+    # 0.5.4 sign it unread.
+    nonce, url = b64u(os.urandom(24)), urllib.parse.urlsplit(MAIL)
+    if url.scheme != "http":
+        return nonce
+    host = "127.0.0.1" if url.hostname == "localhost" else url.hostname
+    return nonce + "-ADDRESS-" + b64u((("[%s]:%d" if ":" in host else "%s:%d") % (host, url.port or 80)).encode())
+
+
+def not_its_address():
+    # Our own words: what the server says may come from a program in between.
+    at = urllib.parse.urlsplit(MAIL).netloc
+    return Fail("the node that answers at %s says that this is not its address, so another program stands in between; nothing "
+                "was sent. If the node has another port now, set CURRENTS_URL to it. Only if you forward %s to the node "
+                "yourself: \"api_also\": [\"%s\"] in the node's config allows it (0.5.4 and later), after a restart" % (at, at, at))
 
 
 def check_proof(info, nonce, expected):
@@ -1756,8 +1779,13 @@ def node_info():
     # while the node is down cannot sign, so the client stops. What the node says of itself is kept; the proof is asked
     # for again on each connection (`prove`).
     if MAIL not in _node_info:
-        nonce = b64u(os.urandom(24))
-        info = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce))
+        nonce = proof_nonce()
+        try:
+            info = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce))
+        except Fail as e:
+            if str(e).startswith("403 "):
+                raise not_its_address() from None
+            raise
         if info.get("envelope_version") not in (1, 2) or "agent-token" not in info.get("auth", []):
             raise Fail("node must support envelope version 1 and agent tokens")
         known = known_nodes()
