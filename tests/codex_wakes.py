@@ -302,7 +302,14 @@ def wakes(dist, off):
     time.sleep(8)
     check("and only that", threads_with(word) == {second} and word not in one.shown(), threads_with(word))
 
-    if not WINDOWS:
+    if WINDOWS:  # Codex takes the window's waiter down with it
+        two.end()
+        time.sleep(5)
+        two = Window(places[1], "resume", second)
+        until(lambda: "GPT-6 Sol" in two.shown(), 60)
+        word, start = letter(other)
+        check("a thread opened anew is woken before it has used a mail tool", until(lambda: second in threads_with(word), 60), two.shown()[-900:])
+    else:
         server_away(one, first, letter)
     answers(one, first, letter)
 

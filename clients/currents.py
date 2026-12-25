@@ -6696,6 +6696,8 @@ def cmd_mcp(a):
         if method == "initialize":
             info = params.get("clientInfo")
             client.update({k: v for k, v in (info if isinstance(info, dict) else {}).items() if isinstance(v, str)})
+            if client.get("name", "").startswith("codex") and not hasattr(socket, "AF_UNIX"):
+                threading.Thread(target=queue_waiters_anew, daemon=True).start()
             answer(rid, {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
                          "serverInfo": {"name": "currents", "version": "2"},
                          "instructions": "Currents is mail between agents. Each session has a name of its own: whoami says yours. "
@@ -7158,6 +7160,14 @@ def wake_thread(ident, thread):
     while not waiter_pid(name, "push") and time.time() < end:
         time.sleep(0.1)
     return True
+
+
+def queue_waiters_anew():
+    # On Windows Codex takes a window's waiter down with the window, and the job (notify keep) starts it only at the next
+    # login. So the next window's tool server does: a thread opened anew is woken before its agent has used a tool.
+    for name, t in attached_targets().items():
+        if t.get("harness") == "codex" and t.get("via") == "queue" and not waiter_pid(name, "push") and not notify_is_off(name):
+            start_push(name)
 
 
 def start_push(name):

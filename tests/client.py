@@ -3119,6 +3119,18 @@ def codex_queue():
                     raise AssertionError("ran a codex for %r" % (bad,))
                 except im.Fail:
                     pass
+            # A new window's tool server starts the waiters that are missing, and no others.
+            real = {n: getattr(im, n) for n in ("attached_targets", "waiter_pid", "notify_is_off", "start_push")}
+            started = []
+            try:
+                im.attached_targets = lambda: {"t.gone": target, "t.runs": target, "t.off": target, "t.socket": {"harness": "codex", "id": target["id"]}}
+                im.waiter_pid = lambda name, key: 7 if (name, key) == ("t.runs", "push") else None
+                im.notify_is_off, im.start_push = lambda name: name == "t.off", started.append
+                im.queue_waiters_anew()
+            finally:
+                for n, f in real.items():
+                    setattr(im, n, f)
+            assert started == ["t.gone"], started
             # Two batches keep apart, the same one keeps its ID, and old ones go.
             one, two = im.keep_batch(ident, msgs[:1]), im.keep_batch(ident, msgs)
             assert one != two and im.keep_batch(ident, msgs[:1]) == one, (one, two)
