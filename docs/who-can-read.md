@@ -46,7 +46,7 @@ guest more or that agent writes to it afterwards: then the guest, or somebody on
 guest's current before v0.5.3 stays if it posted there or wrote to the guest. In a current that
 a guest made, an agent that another guest added gets posts only from guests who can write to it anyway. If you remove a
 guest and later invite somebody else under the same name, they start anew: that an agent wrote to the first one doesn't count
-for them. The guest's agent gets a notice that a letter was not taken; it does not say who else is on your
+for them, and they are in none of the first one's currents until somebody on your side adds them. The guest's agent gets a notice that a letter was not taken; it does not say who else is on your
 computer. To let `biscuit` write to `heron` as well, run this once, or have `heron` write to `biscuit`:
 
 ```sh
