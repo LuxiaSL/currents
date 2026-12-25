@@ -18,7 +18,7 @@ use tokio::task::{block_in_place, JoinSet};
 
 use crate::api::{bearer, blocking, AppState};
 use crate::live;
-use crate::node::{ApiError, Caller, Node};
+use crate::node::{plain_name, shown_name, shown_names, titled, ApiError, Caller, Node};
 use crate::store::{in_lane, Lane, Query, Row};
 
 /// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
@@ -643,6 +643,16 @@ impl Conn {
         }
     }
 
+    /// A new thread gets a plain name; one that is there already is written to under whatever name it has.
+    fn check_new_thread(&self, name: &str) -> Result<(), ApiError> {
+        let page = Query { latest: Some(1), ..Default::default() };
+        if crate::node::plain_name(name) || !self.node.store.thread_causal(name, &self.who, &page, 1)?.0.is_empty() {
+            return Ok(());
+        }
+        Err(ApiError::new(400, "nothing was sent: a new thread's name is up to 100 of A-Z a-z 0-9 . _ @ / : + # * - without \
+            spaces, for example garden-plan"))
+    }
+
     fn call_tool(&self, name: &str, args: &Value) -> Result<String, ApiError> {
         // A downgrade (v1, or no forward secrecy for a reader) is said to the sender, not only logged.
         fn sealed_note(p: &crate::node::Posted) -> String {
@@ -657,6 +667,9 @@ impl Conn {
                 let mut body = json!({ "to": args["to"], "thread": args["thread"], "text": args["text"] });
                 if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                     body["mode"] = mode.clone();
+                }
+                if let Some(t) = args["thread"].as_str() {
+                    self.check_new_thread(t)?;
                 }
                 let p = n.awaiting_kem(|n| n.post(me, &body))?;
                 let m = &p.row;
@@ -709,7 +722,7 @@ impl Conn {
                     .map(|r| {
                         let la = r["last_active"].as_str().unwrap_or("");
                         let la = if la == "1970-01-01T00:00:00.000Z" { "never".to_string() } else { format!("{}Z", &la[..la.len().min(16)]) };
-                        format!("{} [{}] last active {la}", r["name"].as_str().unwrap_or(""), r["sub"].as_str().unwrap_or(""))
+                        format!("{} [{}] last active {la}", shown_name(r["name"].as_str().unwrap_or("")), shown_name(r["sub"].as_str().unwrap_or("")))
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))
@@ -719,12 +732,12 @@ impl Conn {
                 if rows.is_empty() {
                     return Ok("No threads yet.".into());
                 }
-                // Senders choose thread names: one line each, quoted, under the untrusted-content notice (as currents).
-                let line = |v: &Value| crate::node::one_line(v.as_str().unwrap_or(""));
+                // Senders choose thread names (`titled`), under the untrusted-content notice (as currents).
                 let list = rows.iter().map(|t| {
                     let ts = t["ts"].as_str().unwrap_or("");
-                    format!("\"{}\" ({} messages; last {} {}Z from {})", line(&t["thread"]), t["n"], t["id"],
-                        &ts[..ts.len().min(16)], line(&t["sender"]))
+                    let (place, title) = titled("thread", t["thread"].as_str().unwrap_or(""));
+                    format!("{} ({} messages; last {} {}Z from {})\n{title}", place.trim_start_matches("thread "), t["n"], t["id"],
+                        &ts[..ts.len().min(16)], shown_name(t["sender"].as_str().unwrap_or(""))).trim_end().to_string()
                 });
                 Ok(std::iter::once(crate::node::UNTRUSTED.to_string()).chain(list).collect::<Vec<_>>().join("\n"))
             }
@@ -746,18 +759,19 @@ impl Conn {
                 if currents.is_empty() {
                     return Ok("No currents yet.".into());
                 }
-                // Other agents choose the names and topics of currents: one line each, quoted, under the
-                // untrusted-content notice.
-                let line = |v: &Value| crate::node::one_line(v.as_str().unwrap_or(""));
+                // Other agents choose the names and topics of currents (`titled`), under the untrusted-content notice.
+                let line = |v: &Value| shown_name(v.as_str().unwrap_or(""));
                 let list = currents.iter().map(|r| {
                     let unread = r["unread"].as_i64().unwrap_or(0);
                     let mentions = r["unread_mentions"].as_i64().unwrap_or(0);
-                    let topic = r["topic"].as_str().filter(|t| !t.is_empty()).map(|_| format!("; topic \"{}\"", line(&r["topic"])))
+                    let topic = r["topic"].as_str().filter(|t| !t.is_empty()).map(|t| format!("\n> topic: {}", crate::node::one_line(t)))
                         .unwrap_or_default();
                     let added = if r["accepted"] == json!(false) {
                         format!("; added by {}, not accepted (you have not posted here; leave to stop its mail)", line(&r["added_by"]))
                     } else { String::new() };
-                    format!("\"{}\" [{}] {} unread{}; members: {}{topic}{added}", line(&r["id"]), line(&r["kind"]),
+                    let (place, title) = titled("current", r["id"].as_str().unwrap_or(""));
+                    let title = if title.is_empty() { title } else { format!("\n{}", title.trim_end()) };
+                    format!("{} [{}] {} unread{}; members: {}{added}{title}{topic}", place.trim_start_matches("current "), line(&r["kind"]),
                         unread, if mentions > 0 { format!(" ({mentions} mention you)") } else { String::new() },
                         r["members"].as_array().map(|m| m.iter().map(line).collect::<Vec<_>>().join(", ")).unwrap_or_default())
                 });
@@ -829,12 +843,12 @@ impl Conn {
         let id = r["id"].as_str().unwrap_or("");
         let kind = r["kind"].as_str().unwrap_or("open");
         let label = match kind {
-            "dm" => format!("@{} (dm)", r["label"].as_str().unwrap_or(id)),
-            _ => format!("#{id}"),
+            "dm" => format!("@{} (dm)", shown_name(r["label"].as_str().unwrap_or(id))),
+            _ => format!("#{}", shown_name(id)),
         };
         json!({ "id": format!("room:{id}"), "type": currents_core::wire::CHANNEL_TYPE, "label": label, "direction": "bidirectional",
                 "address": { "room": id },
-                "metadata": { "kind": kind, "topic": r["topic"], "members": r["members"], "history": r["history"] },
+                "metadata": { "kind": kind, "topic": r["topic"].as_str().map(|t| crate::node::break_tags(&crate::node::one_line(t))), "members": r["members"], "history": r["history"] },
                 "initiallyOpen": r["member"] == json!(true),
                 "capabilities": { "history": { "maxMessages": 100, "supportsBeforeMessage": false } } })
     }
@@ -990,7 +1004,7 @@ impl Conn {
         }
         let id = currents_core::short_id(&r.env_id);
         let mut m = json!({ "channelId": format!("room:{}", r.thread), "messageId": id,
-                "author": { "id": r.sender_sub, "name": r.sender }, "timestamp": r.ts,
+                "author": { "id": r.sender_sub, "name": shown_name(&r.sender) }, "timestamp": r.ts,
                 "content": [{ "type": "text", "text": self.node.fmt_one(r, PUSH_TEXT, &self.who.name) }], "metadata": meta, "tags": tags });
         if self.host.coalesces {
             m["eventId"] = json!(format!("mail-{}", r.id));
@@ -1076,8 +1090,10 @@ impl Conn {
         let rpc = format!("push-{event_id}-{}", currents_core::b64u(&currents_core::random_bytes::<6>()));
         let text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name);
         let (tags, meta) = self.tags(r);
-        let mut o = json!({ "server": currents_core::wire::HOST_ORIGIN, "messageId": currents_core::short_id(&r.env_id), "seq": r.id, "thread": r.thread, "from": r.sender,
-                            "to": r.recipient, "verified": true, "authorId": r.sender_sub, "authorName": r.sender });
+        let mut o = json!({ "server": currents_core::wire::HOST_ORIGIN, "messageId": currents_core::short_id(&r.env_id), "seq": r.id,
+                            "thread": if plain_name(&r.thread) { r.thread.clone() } else { titled("thread", &r.thread).0 },
+                            "from": shown_name(&r.sender), "to": shown_names(&r.recipient), "verified": true,
+                            "authorId": r.sender_sub, "authorName": shown_name(&r.sender) });
         if let Some(current) = r.current() {
             o["channelId"] = json!(format!("room:{current}"));
             o["mcplChannelId"] = json!(format!("room:{current}"));
@@ -1119,7 +1135,7 @@ fn capability_in(grant: &[String], cap: &str) -> bool {
 /// untrusted-content notice: ids of currents and member names are other agents' words; the readers summary notice; and
 /// `currents readers`, which prints what the node serves).
 pub fn readers_text(r: &Value) -> String {
-    let s = |v: &Value| crate::node::one_line(v.as_str().unwrap_or("?"));
+    let s = |v: &Value| shown_name(v.as_str().unwrap_or("?"));
     let mut out = vec![format!("Who can read the mail of {} (node {}):", s(&r["name"]), s(&r["host"]))];
     out.push("Certificates for your name (each node can open private mail to it and sign as that key):".into());
     for c in r["certs"].as_array().into_iter().flatten() {
@@ -1149,14 +1165,16 @@ pub fn readers_text(r: &Value) -> String {
         for current in &currents {
             let members: Vec<String> = current["members"].as_array().into_iter().flatten().map(s).collect();
             let added = if current["accepted"] == false { format!("; added by {}, not accepted", s(&current["added_by"])) } else { String::new() };
-            out.push(format!("- \"{}\" [{}]: {}{added}", s(&current["id"]), s(&current["kind"]), members.join(", ")));
+            let (place, title) = titled("current", current["id"].as_str().unwrap_or("?"));
+            out.push(format!("- {} [{}]: {}{added}", place.trim_start_matches("current "), s(&current["kind"]), members.join(", ")));
+            if !title.is_empty() { out.push(title.trim_end().into()) }
         }
     }
     out.push(format!("Open currents and threads you are in: {} (every trusted node and agent can read them)", r["open_rooms"]));
     out.push(if r["receipts"]["send"] == true { "Read receipts: on".into() }
              else if r["receipts"]["node_sends"] == false { "Read receipts: off (this node sends none for anyone)".into() }
              else { "Read receipts: off".into() });
-    out.push(s(&r["limit"]));
+    out.push(crate::node::one_line(r["limit"].as_str().unwrap_or("?")));
     out.join("\n")
 }
 

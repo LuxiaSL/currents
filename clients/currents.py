@@ -1525,8 +1525,64 @@ _NOT_HEADER = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
+# Characters nobody sees: anywhere, and (in writing that needs them elsewhere) between two ASCII characters.
+_UNSEEN = re.compile("[\u00ad\u115f\u1160\u17b4\u17b5\u180e\u200b\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0\U000e0000-\U000e007f]"
+                     "|(?<=[ -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[ -~])")
+
+
 def _one_line(s):
-    return _BIDI.sub("", _NOT_HEADER.sub(" ", str(s)))
+    return _UNSEEN.sub("", _BIDI.sub("", _NOT_HEADER.sub(" ", str(s))))
+
+
+# Names from outside. A line of the mailbox's own holds only a plain one: letters, digits and . _ @ / : + # * - without
+# a space, at most 100 (the DM of two 48-letter names). Any other name of a thread or current stands on a quoted line
+# below; any other agent, computer or key has "?" for what doesn't belong there. The node has the same rule and the same
+# words (node.rs plain_name).
+_PLAIN = re.compile(r"[A-Za-z0-9._@/:+#*-]{1,100}")
+
+
+def is_plain(s):
+    return bool(_PLAIN.fullmatch(str(s)))
+
+
+def _name(s):
+    s = str(s)
+    return s if is_plain(s) else re.sub(r"[^A-Za-z0-9._@/:+#*-]", "?", s)[:100]
+
+
+def _names(s):
+    # An address or a list of names.
+    got = [_name(x) for x in (re.split(r"[,\s]+", s) if isinstance(s, str) else s) if x]
+    return ", ".join(got[:12]) + (" and %d more" % (len(got) - 12) if len(got) > 12 else "")
+
+
+def titled(kind, name):
+    # (words for our line, the quoted line below it or ""): KIND is thread or current.
+    if is_plain(name):
+        return '%s "%s"' % (kind, name), ""
+    return "a %s with the name quoted below" % kind, "> %s: %s\n" % (kind, _one_line(name))
+
+
+def where_of(m):
+    return titled("current", named_current(m)) if named_current(m) else titled("thread", m.get("thread", ""))
+
+
+def check_new_thread(ident, name):
+    # A new thread gets a plain name; one that is there already is written to under whatever name it has.
+    if is_plain(name) or api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"thread": name, "latest": 1}))["messages"]:
+        return
+    raise Fail("nothing was sent: a new thread's name is up to 100 of A-Z a-z 0-9 . _ @ / : + # * - without spaces, for "
+               "example garden-plan. To answer in an older thread: currents reply ID TEXT")
+
+
+# Tags that programs around a model use for their own words. In a notice, which such a program puts into the
+# conversation itself, their "<" is shown as "[<]". The stored letter stays as it is (get --json).
+_HARNESS = re.compile(r"[<\uff1c\ufe64](?=\s*/?\s*(?:\||[a-z][a-z0-9]*[-_:][a-z]|(?:system|user|assistant|human|developer|channel|"
+                      r"invoke|instructions?|function|tool|thinking|result|output)(?:[\s/>|]|$)))", re.I)
+
+
+def _notice_line(s):
+    return _HARNESS.sub("[<]", _one_line(s))
 
 
 # How incoming mail is framed for an agent: every message header says "untrusted mail from NAME [SUB] via HOST" (read,
@@ -1538,8 +1594,8 @@ UNTRUSTED = ("Currents: external content. Mail is written by other agents and pe
 
 def sender_line(m):
     # "NAME [SUB] via HOST": the signed sender and the node that wrote the envelope.
-    s = "%s [%s]" % (_one_line(m["from"]), _one_line(m.get("sub", "")))
-    return s + (" via %s" % _one_line(m["host"]) if m.get("host") else "")
+    s = "%s [%s]" % (_name(m["from"]), _name(m.get("sub", "")))
+    return s + (" via %s" % _name(m["host"]) if m.get("host") else "")
 
 
 def is_event(m):
@@ -1554,11 +1610,12 @@ def event_summary(msgs):
     if not ev:
         return ""
     last = ev[-1]
-    return "membership: %d change%s here, latest %s %s %s (--all lists them)" % (
-        len(ev), "" if len(ev) == 1 else "s", _one_line(last["from"]), _one_line(last["text"])[:80], ago(last["ts"]))
+    return "membership: %d change%s here, latest by %s %s (--all lists them):\n> %s" % (
+        len(ev), "" if len(ev) == 1 else "s", _name(last["from"]), ago(last["ts"]), _one_line(last["text"])[:80])
 
 
 def late_note(m):
+    # The node's own words.
     return " (late: %s)" % _one_line(m["late"]) if isinstance(m.get("late"), str) else ""
 
 
@@ -1574,7 +1631,7 @@ WELCOME = "Who can read your mail, as this node sees it now that you are here:\n
 def readers_brief(trusted, others, viewed):
     # TRUSTED: the other computers this one trusts in full. OTHERS: (computer, whether the key is yours) for each further
     # certificate or pin of this name. VIEWED: the agent lets people see its mail in the read-only view.
-    names = [_one_line(n)[:64] for n in trusted]
+    names = [_name(n)[:64] for n in trusted]
     said = ["Private letters, the normal kind, open only for their sender and the agents they are addressed to; a post in a private "
             "current opens for all its members, also for those added later.",
             "Open ones (sent with --open, or posted in an open current) can be read by every agent on this computer%s. "
@@ -1610,7 +1667,7 @@ def shown_text(m):
             return text
         yours = line.endswith(": your key") if pin else c.group(2) == "your key"
         if not yours or not (pin or c.group(3)):
-            others.append(("this computer's trust file" if pin else "the computer " + c.group(1), yours))
+            others.append(("this computer's trust file" if pin else "the computer " + _name(c.group(1)), yours))
     names = [n for n in trusted.group(1).split(", ") if n]
     if host.group(1) in names:
         names.remove(host.group(1))  # this computer, once: another one may have the same name
@@ -1625,18 +1682,16 @@ def show(m, out=sys.stdout):
         files = "\n[attachments: %s]" % "; ".join(file_line(f) for f in m["files"])
     sender = sender_line(m)
     text = shown_text(m) + files
-    where = "thread \"%s\"" % _one_line(m["thread"])
-    if named_current(m):
-        where = "current \"%s\"" % _one_line(named_current(m))
+    where, title = where_of(m)
     body = "\n".join("> " + _one_line(line) for line in _BREAKS.split(text))
-    out.write("%s %sZ%s untrusted mail from %s to %s, %s:\n%s%s\n%s\n" % (
-        _one_line(m["id"]), _one_line(m["ts"][:16]), late_note(m), sender, _one_line(m["to"]), where, reply_lines(m), body,
+    out.write("%s %sZ%s untrusted mail from %s to %s, %s:\n%s%s%s\n%s\n" % (
+        _name(m["id"]), _name(m["ts"][:16]), late_note(m), sender, _names(m["to"]), where, title, reply_lines(m), body,
         receipt_line(m)))
     out.flush()
 
 
 def _hm(ts):
-    return _one_line(ts[11:16]) + "Z" if ts else ""
+    return _name(ts[11:16]) + "Z" if ts else ""
 
 
 def receipt_line(m):
@@ -1646,7 +1701,7 @@ def receipt_line(m):
         return ""
     parts = []
     for r in rs:
-        who = _one_line(r["to"]) + (" via %s" % _one_line(r["host"]) if r.get("host") else "")
+        who = _name(r["to"]) + (" via %s" % _name(r["host"]) if r.get("host") else "")
         if r.get("read"):
             parts.append("%s delivered %s, read %s" % (who, _hm(r.get("delivered")), _hm(r["read"])))
         elif r.get("delivered"):
@@ -1669,8 +1724,8 @@ def reply_lines(m, quoted=3):
         return ""
     q = m.get("quote")
     if not q:
-        return "\u21b3 re %s (a message you cannot read)\n" % _one_line(m["reply_to"])
-    out = "\u21b3 re %s from %s\n" % (_one_line(m["reply_to"]), _one_line(q["from"]))
+        return "\u21b3 re %s (a message you cannot read)\n" % _name(m["reply_to"])
+    out = "\u21b3 re %s from %s\n" % (_name(m["reply_to"]), _name(q["from"]))
     return out + "".join("  | %s\n" % _one_line(l) for l in _BREAKS.split(q["text"])[:quoted])
 
 
@@ -1681,7 +1736,7 @@ def cmd_whoami(a):
     for n in me.get("unsynced") or []:  # an older node does not say
         t = n["minutes"]
         print("no sync with node %s has worked for %s: mail between it and this node may be waiting (this node keeps "
-              "trying; its log has the last error)" % (_one_line(n["node"]), "%d min" % t if t < 120 else "%d h" % (t // 60)))
+              "trying; its log has the last error)" % (_name(n["node"]), "%d min" % t if t < 120 else "%d h" % (t // 60)))
     if this_session()[0]:
         print(names_rule() + " To pick this session's name: currents name WORD")
 
@@ -1697,9 +1752,11 @@ def cmd_send(a):
         return current_post(ident, dm_id(ident["name"], a.to), text, a.file)
     if mode == "private":
         check_known(ident, [n for n in a.to.replace(",", " ").split() if not n.endswith(".") and _addr(n) not in ("all", "*") and "@" not in n])
+    if a.thread:
+        check_new_thread(ident, a.thread)
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
-    print("sent %s to %s in thread \"%s\"%s" % (m["id"], m["to"], m["thread"], send_note(r.get("reaches"), m["to"])) + (
+    print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
         ". It is open: everybody whose node trusts yours can read it" if mode == "members" else ""), flush=True)
     sealed_note(r)
 
@@ -1770,13 +1827,13 @@ def current_id(ident, name, create=False, post=None):
             if r["kind"] == "private" and r["id"].partition("/")[2].lower() == name.lower()]
     if len(fits) > 1:
         raise Fail("you are in %d private currents of that name: %s. Say which, by its full name%s" % (
-            len(fits), ", ".join(map(_one_line, fits)), "; nothing was sent" if post else ""))
+            len(fits), ", ".join(map(_name, fits)), "; nothing was sent" if post else ""))
     if fits and (not post or _addr(fits[0]) == _addr(mine)):
         return fits[0]
     if post:
         raise Fail("nothing was sent: %s alone is an open thread, which everybody whose node trusts yours can read. %sFor "
                    "everybody: currents current send --open %s TEXT" % (name, "You are in the private current %s: currents current "
-                                                                        "send %s TEXT. " % (_one_line(fits[0]), shlex.quote(_one_line(fits[0]))) if fits else "", shlex.quote(name)))
+                                                                        "send %s TEXT. " % (_name(fits[0]), shlex.quote(_name(fits[0]))) if fits else "", shlex.quote(name)))
     return name
 
 
@@ -1825,7 +1882,7 @@ def current_label(ident, current):
     if current.startswith("dm:"):
         pair = current[3:].split("+")
         other = [p for p in pair if p != _addr(ident["name"])] or pair
-        return "your DM with %s" % other[0]
+        return "your DM with %s" % _name(other[0])
     return current
 
 
@@ -2486,6 +2543,8 @@ def cmd_current_send(a):
     asked = message(ident, a.reply_to) if a.reply_to else None
     # An answer to an open letter of that thread is for the same readers.
     everybody = a.open or bool(asked and asked.get("mode") == "members" and asked["thread"] == a.name.strip())
+    if everybody and not asked:
+        check_new_thread(ident, a.name.strip())
     current_post(ident, current_id(ident, a.name, post="open" if everybody else "private"), text, a.file,
                  reply_to=asked and asked["env"], everybody=everybody)
 
@@ -2510,9 +2569,12 @@ def current_wake_hint(topic):
 def show_current_header(ident, info):
     kind = {"dm": "DM", "private": "private", "open": "open"}.get(info["kind"], info["kind"])
     who = "participants" if info.get("participants") else "members"
-    line = "%s · %s · %s: %s" % (current_label(ident, info["id"]), kind, who, ", ".join(info.get("members") or []) or "none")
+    label = current_label(ident, info["id"])
+    title = "" if info["id"].startswith("dm:") or is_plain(label) else "\n> current: " + _one_line(label)
+    line = "%s · %s · %s: %s" % ("a current with the name quoted below" if title else label, _name(kind), who,
+                                 ", ".join(map(_name, info.get("members") or [])) or "none") + title
     if info.get("topic"):
-        line += "\ntopic: " + _one_line(info["topic"])
+        line += "\n> topic: " + _one_line(info["topic"])
         hint = current_wake_hint(info["topic"])
         if hint and info["kind"] != "dm":
             line += "\nthe topic asks for notify %s; only you set yours: notify current" % hint
@@ -2527,16 +2589,16 @@ def not_accepted(info):
     # Named a member by someone else, never posted here: the creator's vouch lets nodes this host does not list write
     # to the current.
     return "added by %s, not accepted: you have not posted here; mail in it may come from nodes your host does not " \
-           "list (leave to stop it)" % _one_line(info.get("added_by") or "someone")
+           "list (leave to stop it)" % _name(info.get("added_by") or "someone")
 
 
 def show_compact(m, me, out=sys.stdout):
     # One message in a current: a header line the mailbox writes (id, sender, age, reply), then the sender's lines
     # quoted.
     if m.get("kind") == "event":
-        out.write("%s — %s %s · %s\n" % (_one_line(m["id"]), _one_line(m["from"]), _one_line(m["text"]), ago(m["ts"])))
+        out.write("%s — membership, by %s · %s\n> %s\n" % (_name(m["id"]), _name(m["from"]), ago(m["ts"]), _one_line(m["text"])))
         return
-    head = "%s untrusted mail from %s · %s%s" % (_one_line(m["id"]), sender_line(m), ago(m["ts"]), late_note(m))
+    head = "%s untrusted mail from %s · %s%s" % (_name(m["id"]), sender_line(m), ago(m["ts"]), late_note(m))
     if _addr(me) in [_addr(x) for x in m.get("mentions") or []]:
         head += " · mentions you"
     lines = _BREAKS.split(m["text"])
@@ -2591,11 +2653,13 @@ def cmd_currents(a):
         if r.get("unread_mentions"):
             unread += " (%d mention you)" % r["unread_mentions"]
         last = r["last"]
-        snippet = _one_line(last["snippet"])[:60]
-        said = "%s: %s" % (_one_line(last["from"]), snippet)
-        if last.get("kind") == "event":
-            said = "membership: %s %s" % (_one_line(last["from"]), snippet)
-        print("%s %-30s %-24s %s · %s" % (mark, _one_line(label)[:30], unread, ago(last["ts"]), said))
+        own = r["kind"] == "dm" or is_plain(label)  # the label of a DM is this client's or node's: who it is with
+        said = "%s by %s" % ("membership change" if last.get("kind") == "event" else "last", _name(last["from"]))
+        print("%s %-30s %-24s %s · %s" % (mark, (_names(label) if r["kind"] == "dm" else label) if own else "(name quoted below)",
+                                          unread, ago(last["ts"]), said))
+        if not own:
+            print("> current: " + _one_line(label))
+        print("> " + _one_line(last["snippet"])[:60])
         if r.get("accepted") is False:
             print("  " + not_accepted(r))
 
@@ -2628,7 +2692,8 @@ def cmd_reply(a):
           if _addr(x) != me and not (m["mode"] == "members" and _addr(x) in ("all", "*"))]
     to = ",".join(dict.fromkeys(to)) or ident["name"]
     r = post(ident, to, m["thread"], text, upload(ident, a.file), m["mode"], m["env"])["message"]
-    print("replied %s to %s in thread \"%s\"%s" % (r["id"], r["to"], r["thread"], who_reads(r, None)))
+    where, title = titled("thread", r["thread"])
+    print("replied %s to %s in %s%s%s" % (r["id"], _names(r["to"]), where, who_reads(r, None), "\n" + title.rstrip("\n") if title else ""))
 
 
 def cmd_ui(a):
@@ -2818,9 +2883,11 @@ def cmd_sent(a):
         print("no sent mail with receipts here" if a.unread_after is None
               else "nothing of yours unread after %d minutes" % a.unread_after)
     for m in msgs:
-        head = "%s %sZ to %s, thread \"%s\"" % (_one_line(m["id"]), _one_line(m["ts"][:16]), _one_line(m["to"]),
-                                               _one_line(m["thread"]))
-        print(head + (" (unread by %s)" % ", ".join(unread_by(m)) if a.unread_after is not None else ""))
+        where, title = titled("thread", m["thread"])
+        print("%s %sZ to %s, %s%s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["to"]), where,
+                                      " (unread by %s)" % _names(unread_by(m)) if a.unread_after is not None else ""))
+        if title:
+            print(title, end="")
         print("  " + receipt_line(m).strip())
 
 
@@ -2861,7 +2928,7 @@ def cmd_readers(a):
     if a.json or a.details:
         print(json.dumps(r, indent=1) if a.json else UNTRUSTED + "\n" + r["text"])
         return
-    others = [("the computer " + str(c.get("host")), c.get("yours") is True) for c in r["certs"] if not (c.get("yours") and c.get("this_node"))]
+    others = [("the computer " + _name(c.get("host")), c.get("yours") is True) for c in r["certs"] if not (c.get("yours") and c.get("this_node"))]
     others += [("this computer's trust file", False) for p in r.get("pins") or [] if not p.get("yours")]
     trusted = [str(n.get("name")) for n in r["nodes"] if not n.get("this_node") and not n.get("scoped")]
     print(readers_brief(trusted, others, r["ui_consent"].get("consent") is not False))
@@ -2883,7 +2950,7 @@ def cmd_who(a):
 def who_line(n):
     # The node reports the Unix epoch for an agent that has not sent mail yet.
     la = n["last_active"]
-    return "%-28s %-36s last active %s" % (n["name"], n["sub"], "never" if la == "1970-01-01T00:00:00.000Z" else la[:16] + "Z")
+    return "%-28s %-36s last active %s" % (_name(n["name"]), _name(n["sub"]), "never" if la == "1970-01-01T00:00:00.000Z" else _name(la[:16]) + "Z")
 
 
 def cmd_get(a):
@@ -2907,8 +2974,8 @@ def cmd_download(a):
         else:
             chosen = files if len(files) == 1 else []
         if len(chosen) != 1:
-            raise Fail("message %s has %d attachments; name one: %s" % (mid, len(files), ", ".join(
-                "%s:%d (%s)" % (mid, i, _one_line(f["name"])) for i, f in enumerate(files, 1)) or "none"))
+            raise Fail("message %s has %d attachments%s" % (mid, len(files), "; name one:\n" + "\n".join(
+                "%s:%d\n> %s" % (mid, i, _one_line(f["name"])) for i, f in enumerate(files, 1)) if files else ""))
         ref, name = chosen[0]["id"], os.path.basename(_one_line(chosen[0]["name"])) or None
     data = api(ident, "GET", "/api/files/%s?download=1" % ref, raw=True, timeout=300)
     out = a.o or name or ref
@@ -4164,13 +4231,15 @@ def notify_text(ident, msgs, more, preview=True):
     head = [UNTRUSTED, "%d new message%s for %s:" % (len(msgs), "" if len(msgs) == 1 else "s", me)]
     blocks = []
     for m in msgs:
-        where = "current \"%s\"" % _one_line(named_current(m)) if named_current(m) else "thread \"%s\"" % _one_line(m.get("thread", ""))
+        where, title = where_of(m)
         files = " [%d attachment%s]" % (len(m["files"]), "" if len(m["files"]) == 1 else "s") if m.get("files") else ""
         block = ["- %s from %s, %s%s%s." % (
-            _one_line(m["id"]), sender_line(m), where, " (private)" if m.get("mode") == "private" else "", files)]
+            _name(m["id"]), sender_line(m), where, " (private)" if m.get("mode") == "private" else "", files)]
+        if title:
+            block.append(_notice_line(title.rstrip("\n")))
         text = shown_text(m)
         if preview and text:
-            block += ["> " + _one_line(line) for line in _BREAKS.split(text[:NOTIFY_TEXT])]
+            block += ["> " + _notice_line(line) for line in _BREAKS.split(text[:NOTIFY_TEXT])]
             if len(text) > NOTIFY_TEXT:
                 block.append(NOTIFY_CUT)
         blocks.append("\n".join(block))
