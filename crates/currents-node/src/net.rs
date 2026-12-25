@@ -314,6 +314,10 @@ struct JoinProto {
     waiting: Arc<std::sync::Mutex<Vec<[u8; 16]>>>,
     /// One at a time: each edits the trust file, under one lock anyway.
     turn: Arc<tokio::sync::Semaphore>,
+    /// Requests looked at, and requests without an open invite refused, at a time: however many strangers ask, the
+    /// store and the joins with an invite are not kept busy by them.
+    looks: Arc<tokio::sync::Semaphore>,
+    refusals: Arc<tokio::sync::Semaphore>,
 }
 
 /// A join connection that has not shown an open invite.
@@ -360,13 +364,23 @@ impl<T, F: Fn(&T) -> bool> Drop for Place<T, F> {
     }
 }
 
+/// A slot, unless CONN goes while it waits. The work takes it along, so it is held until that is done, even if the peer
+/// has gone meanwhile.
+async fn slot(of: &Arc<tokio::sync::Semaphore>, conn: &Connection) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    tokio::select! {
+        s = of.clone().acquire_owned() => Ok(s?),
+        _ = conn.closed() => anyhow::bail!("gone before its turn"),
+    }
+}
+
 fn join_busy(conn: &Connection) {
     conn.close(JOIN_BUSY.into(), b"too many joins at once; try again soon");
 }
 
 impl JoinProto {
     fn new(node: Arc<Node>) -> Self {
-        JoinProto { node, strangers: Default::default(), waiting: Default::default(), turn: Arc::new(tokio::sync::Semaphore::new(1)) }
+        let slots = |n| Arc::new(tokio::sync::Semaphore::new(n));
+        JoinProto { node, strangers: Default::default(), waiting: Default::default(), turn: slots(1), looks: slots(4), refusals: slots(1) }
     }
 
     /// A place among the strangers, for which the oldest of too many is closed.
@@ -400,26 +414,27 @@ impl JoinProto {
             let (send, mut recv) = conn.accept_bi().await?;
             anyhow::Ok((send, recv.read_to_end(crate::invite::MAX_JOIN_REQUEST).await?))
         }).await??;
-        let (node, asked) = (self.node.clone(), req.clone());
-        let invite = tokio::task::spawn_blocking(move || crate::invite::open_invite(&node, &peer, &asked)).await?;
-        let (node, handshake) = (self.node.clone(), crate::invite::handshake);
-        let (resp, _place) = if let Some(invite) = invite {
-            let Some(place) = self.queue(invite) else { join_busy(conn); return Ok(()) };
+        let (node, asked, look) = (self.node.clone(), req.clone(), slot(&self.looks, conn).await?);
+        let invite = tokio::task::spawn_blocking(move || {
+            let _look = look;
+            crate::invite::open_invite(&node, &peer, &asked)
+        }).await?;
+        let place;
+        let turn;
+        if let Some(invite) = invite {
+            place = self.queue(invite);
+            if place.is_none() { join_busy(conn); return Ok(()); }
             drop(stranger);
-            let turn = tokio::select! {
-                t = tokio::time::timeout(JOIN_QUEUE, self.turn.clone().acquire_owned()) => t,
-                _ = conn.closed() => return Ok(()),
-            };
-            let Ok(turn) = turn else { join_busy(conn); return Ok(()) };
-            let turn = turn?;
-            let resp = tokio::task::spawn_blocking(move || {
-                let _turn = turn; // held until the trust file is written, even if the peer has gone
-                handshake(&node, &peer, &req)
-            }).await?;
-            (resp, (Some(place), None))
+            let Ok(t) = tokio::time::timeout(JOIN_QUEUE, slot(&self.turn, conn)).await else { join_busy(conn); return Ok(()) };
+            turn = t?;
         } else {
-            (tokio::task::spawn_blocking(move || handshake(&node, &peer, &req)).await?, (None, Some(stranger)))
-        };
+            turn = slot(&self.refusals, conn).await?;
+        }
+        let node = self.node.clone();
+        let resp = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            crate::invite::handshake(&node, &peer, &req)
+        }).await?;
         tokio::time::timeout(JOIN_READ, async {
             send.write_all(&resp).await?;
             send.finish()?;
@@ -2311,11 +2326,14 @@ mod tests {
 
     impl ProtocolHandler for Trouble {
         async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-            if self.left.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() { return self.proto.accept(conn).await; }
+            if self.left.load(Relaxed) == 0 { return self.proto.accept(conn).await; }
+            self.left.fetch_sub(1, Relaxed);
             if self.busy { join_busy(&conn); return Ok(()); }
             let (_send, mut recv) = conn.accept_bi().await?;
             let req = recv.read_to_end(1024).await.map_err(AcceptError::from_err)?;
-            let v: serde_json::Value = serde_json::from_slice(&crate::invite::handshake(&self.proto.node, conn.remote_id().as_bytes(), &req)).unwrap();
+            let (node, peer) = (self.proto.node.clone(), *conn.remote_id().as_bytes());
+            let resp = tokio::task::spawn_blocking(move || crate::invite::handshake(&node, &peer, &req)).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&resp).unwrap();
             assert_eq!(v["ok"], true, "{v}");
             conn.close(1u32.into(), b"cut");
             Ok(())
