@@ -266,6 +266,10 @@ pub struct Node {
     pub outbound: mpsc::Sender<Envelope>,
     /// Wakes the periodic sync early: a newly trusted peer, or a key grant for envelopes not here yet.
     pub resync: tokio::sync::Notify,
+    /// A node that is alone has no network (`net::Keeper`): tells it to look at once whether it needs one now.
+    pub net_wake: tokio::sync::Notify,
+    /// Until when a join under way needs the network, before any other node is on the trust file.
+    pub net_wanted: Mutex<Option<std::time::Instant>>,
     /// A peer can ask us to pull from itself, never to dial a third party.
     pub pull: Mutex<HashSet<PublicKey>>,
     pub pull_due: tokio::sync::Notify,
@@ -392,6 +396,8 @@ impl Node {
             events,
             outbound,
             resync: tokio::sync::Notify::new(),
+            net_wake: tokio::sync::Notify::new(),
+            net_wanted: Mutex::new(None),
             pull: Mutex::new(HashSet::new()),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
@@ -780,6 +786,14 @@ impl Node {
 
     pub(crate) fn me(&self) -> PublicKey {
         self.seed.public()
+    }
+
+    /// Whether this node lets no other node in and has asked none to come: all its agents are on this computer.
+    pub fn is_alone(&self) -> Result<bool> {
+        let me = self.me();
+        if self.members.read().unwrap().node_keys().iter().any(|k| *k != me) { return Ok(false); }
+        if self.net_wanted.lock().unwrap().is_some_and(|t| t > std::time::Instant::now()) { return Ok(false); }
+        Ok(!crate::invite::any_open(self)?)
     }
 
     /// Reload only from the local configuration file. Remote input never changes peer trust.

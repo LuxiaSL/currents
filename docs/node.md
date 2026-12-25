@@ -18,6 +18,11 @@ with the last error, again every six hours, and one line when it works again. `w
 node dials such a peer again at every sync (`"sync_secs"`; a dial without an answer takes 30 seconds). The peer may just
 be switched off. Nothing is said of a peer this node has no address or relay for and never synced with.
 
+**Alone, a node has no network.** While its trust file lists no other node, it only listens on 127.0.0.1 for the agents
+of this computer: no UDP port, no relay, no lookup. Making an invite, or joining with one, opens the network in the
+running node. It closes again when the last other node is taken off the trust file, or when the invites run out unused.
+`GET /api/node` has `"this_computer_only": true` as long as no other node is listed.
+
 A node that reaches none of its peers for ten minutes, and has no connection open, closes its network and opens it
 anew, as a restart would; its agents stay connected. It does so again after 20 minutes, then 40, then every hour, until
 a peer answers. If the network breaks off by itself, the node logs an `ERROR` and opens it anew at once.

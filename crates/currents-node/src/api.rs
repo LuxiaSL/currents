@@ -327,6 +327,8 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
                 "versions": currents_core::versions::report(), "build": env!("CARGO_PKG_VERSION"),
                 "encryption_key": s.node.encryption_key_in_use(),
                 "members_seq": members.seq, "auth": ["agent-token"],
+                // No other node on the trust file: these agents write to each other on this computer only.
+                "this_computer_only": members.nodes.len() < 2,
                 "names": members.node_by_key(&s.node.seed.public()).map(|n| n.names.clone()).unwrap_or_default(),
                 "agent_token": { "format": "PASETO v4.public", "implicit_assertion": currents_core::wire::AGENT_TOKEN,
                                  "max_lifetime_s": currents_core::agent_token::MAX_LIFETIME_S } });

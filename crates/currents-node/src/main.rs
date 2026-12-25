@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use currents_core::keys::fmt_key;
-use currents_node::{api, config, invite, net, node, private_fs, restart, store};
+use currents_node::{api, config, invite, net, node, port, private_fs, restart, store};
 
 const IDENTITIES_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -158,6 +158,7 @@ async fn run(path: &Path) -> Result<()> {
         match tokio::net::TcpListener::bind(listen).await {
             // The program before this one is just ending.
             Err(_) if tries > 0 => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!("binding {listen}: {}", port::taken(listen)),
             l => break l.with_context(|| format!("binding {listen}"))?,
         }
         tries -= 1;

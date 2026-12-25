@@ -358,11 +358,23 @@ impl Dialer {
     }
 }
 
+/// How long a join waits for this node's own network.
+const JOIN_NET: Duration = Duration::from_secs(30);
+
 /// Presents `reply` to the inviting node `to` on JOIN_ALPN and returns its answer, or why it could not be reached
 /// within `wait`.
 pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, wait: Duration) -> crate::invite::Outcome {
     use crate::invite::Outcome;
-    let Some(d) = node.dialer.lock().unwrap().clone() else { return Outcome::Unreachable("the network is not up".into()) };
+    // A node that was alone has no network yet.
+    *node.net_wanted.lock().unwrap() = Some(std::time::Instant::now() + JOIN_NET + wait);
+    node.net_wake.notify_one();
+    let up = async {
+        loop {
+            if let Some(d) = node.dialer.lock().unwrap().clone() { return d; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let Ok(d) = tokio::time::timeout(JOIN_NET, up).await else { return Outcome::Unreachable("the network is not up".into()) };
     let attempt = async {
         let conn = d.connect(to, JOIN_ALPN, ConnectOptions::new()).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -631,9 +643,7 @@ impl Net {
         // The dialer's endpoint holds the gate, which holds the node.
         self.node.dialer.lock().unwrap().take();
         let closed = tokio::time::timeout(CLOSE_WAIT, self.router.shutdown()).await;
-        self.tasks.iter().for_each(|t| t.abort());
-        // Bounded: a task that waits for a lock cannot be stopped.
-        let ended = tokio::time::timeout(CLOSE_WAIT, async { for t in self.tasks { let _ = t.await; } }).await.is_ok();
+        let ended = stop(self.tasks).await;
         note_closing();
         (closed.context("the endpoint did not close in time").and_then(|r| Ok(r?)), ended)
     }
@@ -747,13 +757,16 @@ impl Keeper {
 
     async fn watching(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>, watch: Watch, restart: Restart) -> Result<Keeper> {
         let outbound: Outbound = Arc::new(tokio::sync::Mutex::new(outbound));
-        let net = open(cfg, node.clone(), outbound.clone()).await?;
+        // Said at once, also by a node that needs no relay yet.
+        relay_mode(&relay_entries(&node.members.read().unwrap(), &cfg.relay))?;
+        let chores = chores(cfg, &node)?;
+        let net = if block_in_place(|| node.is_alone())? { None } else { Some(open(cfg, node.clone(), outbound.clone()).await?) };
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let pulse = Arc::new(AtomicU64::new(0));
         let (_guarded, ended) = std::sync::mpsc::channel();
         let (p, r) = (pulse.clone(), restart.clone());
         std::thread::Builder::new().name("guard".into()).spawn(move || guard(&p, &watch, ended, &r))?;
-        let task = tokio::spawn(keep(net, cfg.clone(), node, outbound, watch, pulse, restart, stopped));
+        let task = tokio::spawn(keep(net, chores, cfg.clone(), node, outbound, watch, pulse, restart, stopped));
         Ok(Keeper { stop, task, _guarded })
     }
 
@@ -764,43 +777,126 @@ impl Keeper {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn keep(mut net: Net, cfg: Config, node: Arc<Node>, outbound: Outbound, watch: Watch, pulse: Arc<AtomicU64>, restart: Restart,
-              mut stopped: tokio::sync::oneshot::Receiver<()>) {
-    let mut wait = watch.alone;
-    loop {
-        let failed = tokio::select! {
-            _ = &mut stopped => None,
-            failed = net.failed(&watch, &mut wait, &pulse) => Some(failed),
-        };
-        match &failed {
-            Some(Failed::Broken(why)) => tracing::error!("the connection to other nodes broke off: {why}; opening it anew"),
-            Some(Failed::Still) => tracing::error!("the connection to other nodes broke off: its sync loop stands still; opening it anew"),
-            Some(Failed::Alone) => tracing::info!("no other node can be reached; opening the connection to them anew"),
-            None => {}
-        }
-        let (closed, ended) = net.close().await;
-        if let Err(e) = closed { tracing::warn!("closing the network: {e:#}"); }
-        match failed {
-            None => return,
-            // It stood still for minutes and cannot be stopped either.
-            Some(Failed::Still) if !ended => restart("its sync loop is blocked"),
-            Some(_) => {}
-        }
-        let mut pause = Duration::from_secs(1);
-        net = loop {
-            match open(&cfg, node.clone(), outbound.clone()).await {
-                Ok(net) => break net,
-                // Such as a computer without the address the node listens on: it goes on trying.
-                Err(e) => tracing::error!("opening the network failed, next try in {} s: {e:#}", pause.as_secs()),
-            }
+/// Whether `node` is alone; an error (a busy store) counts as no, so that nobody is cut off by it.
+async fn alone(node: &Arc<Node>) -> bool {
+    let n = node.clone();
+    tokio::task::spawn_blocking(move || n.is_alone().unwrap_or(false)).await.unwrap_or(false)
+}
+
+/// Returns when `node` needs a network. Until then nothing of it listens or dials: all its agents are here.
+async fn rest(node: &Arc<Node>, outbound: &Outbound, look: Duration, pulse: &AtomicU64) {
+    let mut outbound = outbound.lock().await;
+    while alone(node).await {
+        let next = tokio::time::Instant::now() + look;
+        loop {
             tokio::select! {
-                _ = &mut stopped => return,
-                _ = tokio::time::sleep(pause) => {}
+                _ = tokio::time::sleep_until(next) => break,
+                _ = node.net_wake.notified() => break,
+                // For nobody else: a node that is let in later gets what it may have by sync.
+                Some(_) = outbound.recv() => {}
             }
-            pulse.fetch_add(1, Relaxed);
-            pause = (pause * 2).min(Duration::from_secs(60));
+        }
+        pulse.fetch_add(1, Relaxed);
+    }
+}
+
+/// Returns when `node` has been alone for two looks in a row: while a join is taken in, its invite is already used
+/// and the new node not yet on the list.
+async fn left_alone(node: &Arc<Node>, look: Duration) {
+    let mut before = false;
+    loop {
+        tokio::time::sleep(look).await;
+        let now = alone(node).await;
+        if before && now { return; }
+        before = now;
+    }
+}
+
+/// Returns when one of `tasks`, which never end by themselves, has ended.
+async fn ended(tasks: &[tokio::task::JoinHandle<()>], look: Duration) {
+    while !tasks.iter().any(|t| t.is_finished()) { tokio::time::sleep(look).await; }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>, cfg: Config, node: Arc<Node>, outbound: Outbound,
+              watch: Watch, pulse: Arc<AtomicU64>, restart: Restart, mut stopped: tokio::sync::oneshot::Receiver<()>) {
+    let mut wait = watch.alone;
+    let mut pause = Duration::from_secs(1);
+    loop {
+        let Some(open_net) = net.take() else {
+            if alone(&node).await {
+                tracing::info!("this computer only: no other node on the trust file, so nothing listens or dials outside of it");
+                tokio::select! {
+                    _ = &mut stopped => { stop(chores).await; return; }
+                    _ = rest(&node, &outbound, watch.look, &pulse) => {}
+                    _ = ended(&chores, watch.look) => { chores = again(chores, &cfg, &node).await; }
+                }
+                if alone(&node).await { continue; }
+                tracing::info!("another node may come: opening the network");
+            }
+            match open(&cfg, node.clone(), outbound.clone()).await {
+                Ok(n) => (net, pause) = (Some(n), Duration::from_secs(1)),
+                Err(e) => {
+                    // Such as a computer without the address the node listens on: it goes on trying.
+                    tracing::error!("opening the network failed, next try in {} s: {e:#}", pause.as_secs());
+                    tokio::select! {
+                        _ = &mut stopped => { stop(chores).await; return; }
+                        _ = tokio::time::sleep(pause) => {}
+                    }
+                    pulse.fetch_add(1, Relaxed);
+                    pause = (pause * 2).min(Duration::from_secs(60));
+                }
+            }
+            continue;
         };
+        let why = {
+            let failed = open_net.failed(&watch, &mut wait, &pulse);
+            tokio::pin!(failed);
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break Closed::Stopped,
+                    f = &mut failed => break Closed::Failed(f),
+                    _ = left_alone(&node, watch.look) => break Closed::Alone,
+                    _ = ended(&chores, watch.look) => { chores = again(chores, &cfg, &node).await; }
+                }
+            }
+        };
+        match &why {
+            Closed::Failed(Failed::Broken(why)) => tracing::error!("the connection to other nodes broke off: {why}; opening it anew"),
+            Closed::Failed(Failed::Still) => tracing::error!("the connection to other nodes broke off: its sync loop stands still; opening it anew"),
+            Closed::Failed(Failed::Alone) => tracing::info!("no other node can be reached; opening the connection to them anew"),
+            Closed::Alone => tracing::info!("the last other node has left the trust file; closing the network"),
+            Closed::Stopped => {}
+        }
+        let (closed, ended) = open_net.close().await;
+        if let Err(e) = closed { tracing::warn!("closing the network: {e:#}"); }
+        match why {
+            Closed::Stopped => { stop(chores).await; return; }
+            // It stood still for minutes and cannot be stopped either.
+            Closed::Failed(Failed::Still) if !ended => restart("its sync loop is blocked"),
+            Closed::Alone => node.lost.lock().unwrap().clear(),
+            Closed::Failed(_) => {}
+        }
+    }
+}
+
+/// Why `keep` closes a network.
+enum Closed {
+    Stopped,
+    Failed(Failed),
+    Alone,
+}
+
+/// Begins the chores anew after one of them has ended, which only a fault does.
+async fn again(chores: Vec<tokio::task::JoinHandle<()>>, cfg: &Config, node: &Arc<Node>) -> Vec<tokio::task::JoinHandle<()>> {
+    tracing::error!("a background task has ended; beginning it again");
+    stop(chores).await;
+    loop {
+        match self::chores(cfg, node) {
+            Ok(tasks) => return tasks,
+            Err(e) => tracing::error!("beginning it again failed, next try in 10 s: {e:#}"),
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 
@@ -1478,6 +1574,94 @@ fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &
     Ok(())
 }
 
+/// What a node does whether it has a network or not, begun once: it follows its trust file, moves to new encryption
+/// keys (this once before it returns, since no mail can be written without), adds joined agents to currents, drops old
+/// envelopes and signs settled days.
+fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<()>>> {
+    let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
+    let network = node.members.read().unwrap().network.clone();
+    rotate(node, &keys, &network, currents_core::now_millis())?;
+    let mut tasks = Vec::new();
+
+    // The local trust file, on its own timer: a slow or offline peer never delays a change (a removed agent or
+    // node), and open sessions and connections are cut off as soon as it is adopted.
+    let woken = node.clone();
+    tasks.push(tokio::spawn(watch_trust_file(cfg.clone(), node.clone(), move || {
+        woken.resync.notify_one();
+        woken.net_wake.notify_one();
+    })));
+
+    // Adds to currents for joins with invites from held identities (invite.rs), once the joined agents' keys are here.
+    let held = node.clone();
+    tasks.push(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let n = held.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::invite::complete_held(&n)).await;
+        }
+    }));
+
+    // Stored key grants get their second look, and mail for other hosts is kept relay_days, then dropped (first pass a
+    // minute after start, then hourly).
+    let pruning = node.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut wait = Duration::from_secs(60);
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = Duration::from_secs(3600);
+            let n = pruning.clone();
+            match tokio::task::spawn_blocking(move || n.retake_grants()).await {
+                Ok(Err(e)) => tracing::error!("taking key grants again: {e:#}"),
+                Err(e) => tracing::error!("taking key grants again: {e}"),
+                Ok(Ok(_)) => {}
+            }
+            let n = pruning.clone();
+            match tokio::task::spawn_blocking(move || n.prune_relayed()).await {
+                Ok(Err(e)) => tracing::error!("dropping old sealed envelopes: {e:#}"),
+                Err(e) => tracing::error!("dropping old sealed envelopes: {e}"),
+                Ok(Ok(_)) => {}
+            }
+        }
+    }));
+
+    // Day anchors: each settled day, once, after a sync that began after it settled (docs/day-anchors.md).
+    let anchoring = node.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut wait = Duration::from_secs(10);
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = Duration::from_secs(60);
+            let n = anchoring.clone();
+            match tokio::task::spawn_blocking(move || n.sign_anchors(currents_core::now_millis())).await {
+                Ok(Ok(signed)) => signed.iter().for_each(|a| tracing::info!("anchored day {} ({})", a.day, a.hash)),
+                Ok(Err(e)) => tracing::error!("signing day anchors: {e:#}"),
+                Err(e) => tracing::error!("signing day anchors: {e}"),
+            }
+        }
+    }));
+
+    let rotating = node.clone();
+    tasks.push(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let now = currents_core::now_millis();
+            let epoch = now.div_euclid(currents_core::node_key::ROTATION_MS);
+            if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }
+            if let Err(e) = block_in_place(|| rotate(&rotating, &keys, &network, now)) {
+                tracing::error!("rotating node encryption key: {e:#}");
+            }
+        }
+    }));
+    Ok(tasks)
+}
+
+/// Stops `tasks`. False: one of them blocks its thread and is still there.
+async fn stop(tasks: Vec<tokio::task::JoinHandle<()>>) -> bool {
+    tasks.iter().for_each(|t| t.abort());
+    // Bounded: a task that waits for a lock cannot be stopped.
+    tokio::time::timeout(CLOSE_WAIT, async { for t in tasks { let _ = t.await; } }).await.is_ok()
+}
+
 async fn open(cfg: &Config, node: Arc<Node>, outbound: Outbound) -> Result<Net> {
     let mut builder = endpoint_builder(cfg.pq_only());
     if cfg.iroh_ip.is_some() { builder = builder.clear_ip_transports(); }
@@ -1487,13 +1671,13 @@ async fn open(cfg: &Config, node: Arc<Node>, outbound: Outbound) -> Result<Net> 
 
 #[cfg(test)]
 async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
-    open_with(builder, cfg, node, Arc::new(tokio::sync::Mutex::new(outbound))).await
+    let more = chores(cfg, &node)?;
+    let mut net = open_with(builder, cfg, node, Arc::new(tokio::sync::Mutex::new(outbound))).await?;
+    net.tasks.extend(more);
+    Ok(net)
 }
 
 async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Node>, outbound: Outbound) -> Result<Net> {
-    let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
-    let network = node.members.read().unwrap().network.clone();
-    rotate(&node, &keys, &network, currents_core::now_millis())?;
     let gate = MemberGate { node: node.clone(), open: Default::default(), refused: Default::default() };
     let lookup = MemoryLookup::new();
     let mode = relay_mode(&relay_entries(&node.members.read().unwrap(), &cfg.relay))?;
@@ -1530,7 +1714,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     let ctx = Ctx { endpoint: endpoint.clone(), node: node.clone(), lookup, relays: Arc::new(std::sync::RwLock::new(relay_map)),
                     local_relay: cfg.relay.clone(), sender, gate };
 
-    // Background tasks; Net::shutdown stops them so none keeps the node (and its open store) alive.
+    // Background tasks (`chores` has those that go on without a network); Net::shutdown stops them so none keeps the node (and its open store) alive.
     let mut tasks = Vec::new();
 
     // Gossip delivers envelopes between periodic syncs.
@@ -1639,74 +1823,13 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
         }
     }));
 
-    // The local trust file, on its own timer: a slow or offline peer never delays a change (a removed agent or
-    // node), and open sessions and connections are cut off as soon as it is adopted.
+    // Sessions and connections of a node that is taken off the trust file end as soon as that is adopted.
     let gate = ctx.gate.clone();
-    let woken = node.clone();
-    tasks.push(tokio::spawn(watch_trust_file(cfg.clone(), node.clone(), move || {
-        gate.close_removed();
-        woken.resync.notify_one();
-    })));
-
-    // Adds to currents for joins with invites from held identities (invite.rs), once the joined agents' keys are here.
-    let held = node.clone();
+    let mut changed = node.trust.subscribe();
     tasks.push(tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let n = held.clone();
-            let _ = tokio::task::spawn_blocking(move || crate::invite::complete_held(&n)).await;
-        }
-    }));
-
-    // Stored key grants get their second look, and mail for other hosts is kept relay_days, then dropped (first pass a
-    // minute after start, then hourly).
-    let pruning = node.clone();
-    tasks.push(tokio::spawn(async move {
-        let mut wait = Duration::from_secs(60);
-        loop {
-            tokio::time::sleep(wait).await;
-            wait = Duration::from_secs(3600);
-            let n = pruning.clone();
-            match tokio::task::spawn_blocking(move || n.retake_grants()).await {
-                Ok(Err(e)) => tracing::error!("taking key grants again: {e:#}"),
-                Err(e) => tracing::error!("taking key grants again: {e}"),
-                Ok(Ok(_)) => {}
-            }
-            let n = pruning.clone();
-            match tokio::task::spawn_blocking(move || n.prune_relayed()).await {
-                Ok(Err(e)) => tracing::error!("dropping old sealed envelopes: {e:#}"),
-                Err(e) => tracing::error!("dropping old sealed envelopes: {e}"),
-                Ok(Ok(_)) => {}
-            }
-        }
-    }));
-
-    // Day anchors: each settled day, once, after a sync that began after it settled (docs/day-anchors.md).
-    let anchoring = node.clone();
-    tasks.push(tokio::spawn(async move {
-        let mut wait = Duration::from_secs(10);
-        loop {
-            tokio::time::sleep(wait).await;
-            wait = Duration::from_secs(60);
-            let n = anchoring.clone();
-            match tokio::task::spawn_blocking(move || n.sign_anchors(currents_core::now_millis())).await {
-                Ok(Ok(signed)) => signed.iter().for_each(|a| tracing::info!("anchored day {} ({})", a.day, a.hash)),
-                Ok(Err(e)) => tracing::error!("signing day anchors: {e:#}"),
-                Err(e) => tracing::error!("signing day anchors: {e}"),
-            }
-        }
-    }));
-
-    let rotating = node.clone();
-    tasks.push(tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let now = currents_core::now_millis();
-            let epoch = now.div_euclid(currents_core::node_key::ROTATION_MS);
-            if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }
-            if let Err(e) = block_in_place(|| rotate(&rotating, &keys, &network, now)) {
-                tracing::error!("rotating node encryption key: {e:#}");
-            }
+            gate.close_removed();
+            if changed.changed().await.is_err() { std::future::pending::<()>().await; }
         }
     }));
 
