@@ -2296,7 +2296,7 @@ def current_info(ident, current):
 
 
 def cmd_current_members(a):
-    # current add, remove, leave, accept and vouch: one membership op, then a line saying what it did.
+    # current add, remove, leave, accept, allow and vouch: one membership op, then a line saying what it did.
     ident = load_identity(a.as_)
     current = current_id(ident, a.name)
     if a.current_cmd == "add":
@@ -2319,6 +2319,16 @@ def cmd_current_members(a):
             raise
         print("you take part in %s: its posts that name you wake you (all of them: notify current %s all)%s" % (
             current, shlex.quote(current), ". It is open: everybody whose node trusts yours can read it" if r.get("open") else ""))
+    elif a.current_cmd == "allow":
+        try:
+            r = current_op(ident, "allow", current=current, members=[a.agent], key=a.key or "")
+        except Fail as e:
+            if _OLD_NODE in str(e):
+                raise Fail("the node of this computer is from before 0.5.4 and doesn't know allow in a current. Update it")
+            raise
+        print("%s %s is let into %s on this computer%s" % (
+            "already allowed:" if r.get("already") else "allowed:", _one_line(a.agent), current,
+            "" if r.get("already") else ". If its computer leaves you out for the same reason, you read each other once you are let in there, too"))
     else:
         current_op(ident, "vouch", current=current)
         print("vouched in %s" % current)
@@ -8494,7 +8504,7 @@ def main():
     p.add_argument("--json", action="store_true")
     p = command(lsub, "close", cmd_live_close, "id", help="end one of yours now, or an offer for all: OPENER/NAME, or the NAME you opened")
     p.add_argument("--with", dest="with_", default="", metavar="AGENT", help="an offer only for this agent")
-    current = sub.add_parser("current", aliases=["room"], help="a current, the connection between those in it: new, add, accept, leave, remove, vouch, send, read, watch, info")
+    current = sub.add_parser("current", aliases=["room"], help="a current, the connection between those in it: new, add, accept, allow, leave, remove, vouch, send, read, watch, info")
     rsub = current.add_subparsers(dest="current_cmd", required=True)
     p = command(rsub, "new", cmd_current_new, "name", help="a group chat: private current YOU/NAME with @members, in one line")
     p.add_argument("members", nargs="*", help="@name ... (names not on this network get an invite)")
@@ -8506,6 +8516,10 @@ def main():
     command(rsub, "leave", cmd_current_members, "name")
     command(rsub, "accept", cmd_current_members, "name", help="take part in a current somebody else added you to: from now on it may "
                                                               "wake you (your first post there does the same)")
+    p = command(rsub, "allow", cmd_current_members, "name", help="let in somebody whom this computer leaves out of the current because the "
+                                                                 "name looks like another one here (a notice says so)")
+    p.add_argument("agent", metavar="AGENT")
+    p.add_argument("key", nargs="?", metavar="ed25519:KEY", help="their key, as the notice says it")
     p = command(rsub, "remove", cmd_current_members, "name", help="remove members (the creator only)")
     p.add_argument("names", nargs="+")
     command(rsub, "vouch", cmd_current_members, "name",

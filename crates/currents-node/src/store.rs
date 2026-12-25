@@ -3081,6 +3081,38 @@ impl Store {
         Ok(())
     }
 
+    /// The posts of the agent `who` in `thread` that this node `node` wrote, from `since` on.
+    pub fn posted_by(&self, thread: &str, who: &str, node: &str, since: &str) -> Result<HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id FROM messages WHERE thread = ? AND kind = 'post' AND node = ? AND ts >= ? AND lower(sender) = ?")?;
+        let rows = st.query_map(params![thread, node, since, norm(who)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_mark(&self, key: &str) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [key])?;
+        Ok(())
+    }
+
+    pub fn has_setting(&self, key: &str) -> Result<bool> {
+        Ok(self.read().prepare_cached("SELECT 1 FROM settings WHERE k = ?")?.exists([key])?)
+    }
+
+    /// A notice that wakes nobody, and in the same step the settings `keys`, by which it is known to be told.
+    pub fn notice_once(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str, keys: &[String]) -> Result<Option<Row>> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let row = Self::notice_in(&tx, node_key, to, to_key, thread, text)?;
+        if let Some(row) = &row {
+            tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
+        }
+        for k in keys {
+            tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [k])?;
+        }
+        tx.commit()?;
+        Ok(row)
+    }
+
     /// Whether `vouched_before` covers what an older version took; `done` says that it does from now on.
     pub fn vouched_noted(&self, done: bool) -> Result<bool> {
         if done {

@@ -323,6 +323,8 @@ pub struct Node {
     audience_at: Mutex<Option<(u64, i64)>>,
     /// An agent here said yes to a current: `check_audience` looks again though no membership event came.
     pub(crate) audience_again: std::sync::atomic::AtomicBool,
+    /// `trust` when all had been told who is left out of a current here (`tell_left_out`).
+    left_out_at: std::sync::atomic::AtomicU64,
     /// When (ms) an agent may hear of the adds that were held back; 0: none are.
     pub(crate) added_due: std::sync::atomic::AtomicI64,
     /// This node's hybrid (Ed25519 + ML-DSA-65) key for day anchors, from its seed.
@@ -446,6 +448,7 @@ impl Node {
             receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
             audience_again: false.into(),
+            left_out_at: u64::MAX.into(),
             added_due: 0.into(),
             anchor_key: currents_core::sigs::KeyPair::new(seed.clone(), currents_core::sigs::SUITE_HYBRID)
                 .expect("hybrid suite"),
@@ -1763,7 +1766,8 @@ impl Node {
                 self.send_vouch(who, current).map(|_| json!({}))
             }
             "accept" => self.accept_current(who, current),
-            _ => Err(ApiError::new(400, "op must be new, add, remove, leave, accept or vouch")),
+            "allow" => self.let_in(who, current, &members, v["key"].as_str().unwrap_or("")),
+            _ => Err(ApiError::new(400, "op must be new, add, remove, leave, accept, allow or vouch")),
         }
     }
 
@@ -2556,7 +2560,7 @@ impl Node {
                 }
                 _ = tick.tick() => {
                     let n = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || { n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); }).await;
+                    let _ = tokio::task::spawn_blocking(move || { n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); n.tell_left_out(); }).await;
                 }
             }
         }
@@ -3048,55 +3052,67 @@ impl Node {
     }
 
     /// The agents in the latest vouch of `current`'s creator, as this host may use them in that current only. The vouch
-    /// must be in an envelope written by a node in the trust file. Left out: names this host already knows, names under
-    /// a trusted node's names or pinned, names a reader could take for one of those (by `addr::skeleton`: "n-bob"
-    /// beside "n.bob", "0ps.x" beside "ops."), and agents homed at a trusted node (those come from the trust file and
-    /// certificates as always). Each comes as a pinned agent whose homes are the vouched nodes. A name that a reader
-    /// could take for a session of one of those, or the other way round ("m0ss.tests" beside "moss"), is left out too,
-    /// unless this host took it with that key in this current before.
+    /// must be in an envelope written by a node in the trust file. Each comes as a pinned agent whose homes are the
+    /// vouched nodes. Whom it leaves out: `vouched_there`, `vouched_sides`.
     pub fn current_vouched(&self, current: &str, members: &MemberList) -> Result<Vec<Agent>> {
-        let taken = self.vouched_there(current, members)?;
-        if taken.is_empty() { return Ok(taken) }
+        let (taken, _) = self.vouched_sides(current, members)?;
+        if !taken.is_empty() {
+            let (before, ids) = (self.store.vouched_before(current)?, taken.iter().map(vouched_id));
+            let new: Vec<String> = ids.filter(|id| !before.contains(id)).collect();
+            if !new.is_empty() { self.store.keep_vouched(current, &new)?; }
+        }
+        Ok(taken)
+    }
+
+    /// Whom `current`'s creator vouches for: those this host takes, and those it leaves out because a reader could take
+    /// the name for one it knows, a trusted node's or a pinned one, or for a session of it ("n-bob" beside "n.bob",
+    /// "0ps.x" beside "ops.", "m0ss.tests" beside "moss"), each with the names it looks like. One that this host took
+    /// with that key in this current before stays, and one that an agent here let in (`let_in`) comes.
+    fn vouched_sides(&self, current: &str, members: &MemberList) -> Result<(Vec<Agent>, Vec<(Agent, Vec<String>)>)> {
+        let all = self.vouched_there(current, members)?;
+        if all.is_empty() { return Ok((all, vec![])) }
         let known = self.agents();
         let here: Vec<&String> = known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name))
             .chain(members.nodes.iter().flat_map(|n| &n.names)).collect();
         let before = self.store.vouched_before(current)?;
-        let mut new = Vec::new();
-        let taken = taken.into_iter().filter(|a| {
-            let id = vouched_id(a);
-            if before.contains(&id) { return true }
-            let fits = !here.iter().any(|n| currents_core::cert::mistaken(n, &a.name));
-            if fits { new.push(id); }
-            fits
-        }).collect();
-        if !new.is_empty() {
-            self.store.keep_vouched(current, &new)?;
+        let (mut taken, mut left) = (Vec::new(), Vec::new());
+        for a in all {
+            let like: Vec<String> = if before.contains(&vouched_id(&a)) { vec![] } else {
+                here.iter().filter(|n| currents_core::cert::mistaken(n, &a.name)).map(|n| n.trim_end_matches('.').to_string()).collect()
+            };
+            if like.is_empty() { taken.push(a) } else { left.push((a, like)) }
         }
-        Ok(taken)
+        Ok((taken, left))
     }
 
     /// Once: writes down whom an older version took by a vouch, so that they stay where they are.
     fn note_vouched(&self) -> Result<()> {
         if self.store.vouched_noted(false)? { return Ok(()) }
         let members = self.members.read().unwrap().clone();
+        let (known, skeleton) = (self.agents(), currents_core::addr::skeleton);
+        let here: Vec<String> = known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name))
+            .chain(members.nodes.iter().flat_map(|n| &n.names)).map(|n| skeleton(n)).collect();
         for current in self.store.vouch_currents()? {
-            let who: Vec<String> = self.vouched_there(&current, &members)?.iter().map(vouched_id).collect();
+            // What it compared: whole names and prefixes, not sessions.
+            let who: Vec<String> = self.vouched_there(&current, &members)?.iter()
+                .filter(|a| !here.iter().any(|n| currents_core::cert::entry_covers(n, &skeleton(&a.name)))).map(vouched_id).collect();
             self.store.keep_vouched(&current, &who)?;
         }
         self.store.vouched_noted(true)?;
         Ok(())
     }
 
-    /// `current_vouched` without the comparison with sessions.
+    /// Whom the latest vouch names, without names that somebody here has (a known one, a pinned one, one under a trusted
+    /// node's names), ids of agents known here, and agents homed at a trusted node (those come from the trust file and
+    /// certificates as always).
     fn vouched_there(&self, current: &str, members: &MemberList) -> Result<Vec<Agent>> {
         let entries = self.latest_vouch(current, members)?;
         if entries.is_empty() { return Ok(vec![]) }
         let known = self.agents();
         let trusted = members.node_keys();
         Ok(entries.into_iter().filter_map(|v| {
-            let (skel, skeleton) = (currents_core::addr::skeleton(&v.name), currents_core::addr::skeleton);
-            if known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name)).any(|n| skeleton(n) == skel)
-                || members.nodes.iter().flat_map(|n| &n.names).any(|e| currents_core::cert::entry_covers(&skeleton(e), &skel))
+            if known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name)).any(|n| currents_core::addr::same(n, &v.name))
+                || members.nodes.iter().any(|n| n.covers(&v.name))
                 || known.iter().any(|a| a.sub == v.sub) {
                 return None;
             }
@@ -3107,6 +3123,103 @@ impl Node {
             }
             Some(Agent { name: v.name, sub: v.sub, key, homes, certs: vec![], pinned: true, hybrid: None })
         }).collect())
+    }
+
+    /// POST /api/current-ops {op: "allow", current, members: [NAME], key}: a member at this computer lets in somebody who
+    /// is left out of the current here for the name (`vouched_sides`). It counts for this key and this current alone.
+    fn let_in(&self, who: &Caller, current: &str, names: &[String], key: &str) -> Result<Value, ApiError> {
+        let [name] = names else { return Err(ApiError::new(400, "allow takes one name")) };
+        let info = self.current_view(who, current)?;
+        if info["member"] != true || !self.local_agents().iter().any(|a| a.key == who.key) {
+            return Err(ApiError::new(403, "only a member at this computer lets somebody in here"));
+        }
+        let members = self.members.read().unwrap().clone();
+        let is = |a: &Agent| currents_core::addr::same(&a.name, name);
+        let (taken, left) = self.vouched_sides(current, &members)?;
+        let Some((a, _)) = left.iter().find(|l| is(&l.0)) else {
+            if let Some(a) = taken.iter().find(|a| is(a) && fmt_key(&a.key) == key) {
+                return Ok(json!({ "already": !self.pass_on_own(current, a)? }));
+            }
+            return Err(ApiError::new(404, "nobody of that name is left out of this current here for the name"));
+        };
+        if fmt_key(&a.key) != key {
+            return Err(ApiError::new(409, format!("nothing was changed: {} has the key {} in this current. If that is who you mean, give it \
+                after the name", a.name, fmt_key(&a.key))));
+        }
+        self.store.keep_vouched(current, &[vouched_id(a)])?;
+        // What was refused from them is asked for again.
+        self.trust.send_modify(|g| *g += 1);
+        self.resync.notify_one();
+        // Refused while their ML-KEM key is on its way: tried again (`awaiting_kem`), and then they are let in already.
+        self.pass_on_own(current, a)?;
+        Ok(json!({ "already": false }))
+    }
+
+    /// Once: what the agents here posted in the private `current` since `a` is in it, and what was not sealed to `a`
+    /// while it was left out here, it gets the keys of now. They go to the current, as a vouched member takes them nowhere
+    /// else: where history starts with one's own join, only for posts that every member of now may read.
+    /// Whether that was still to be done.
+    fn pass_on_own(&self, current: &str, a: &Agent) -> Result<bool, ApiError> {
+        let done = format!("passed_on:{current} {}", vouched_id(a));
+        if self.store.has_setting(&done)? { return Ok(false) }
+        let state = self.current_state(current)?.filter(|s| s.private());
+        let Some((state, since)) = state.as_ref().and_then(|s| Some((s, s.members.get(&norm(&a.name))?))) else {
+            self.store.set_mark(&done)?;
+            return Ok(true);
+        };
+        let since = if state.history == currents_core::current::History::Full { since } else { state.members.values().max().unwrap_or(since) };
+        for who in self.local_agents().iter().filter(|w| state.is_member(&w.name)) {
+            let own = self.store.posted_by(current, &who.name, &fmt_key(&self.me()), since)?;
+            let items: Vec<GrantItem> = self.store.current_keys(current, who, false)?.into_iter().filter(|(env, _)| own.contains(env))
+                .map(|(env, ck)| GrantItem { env, ck }).collect();
+            self.post_grants(who, json!({ "to": currents_core::current::current_to(current), "thread": current, "mode": "private" }), Some(current), &items)?;
+        }
+        self.store.set_mark(&done)?;
+        Ok(true)
+    }
+
+    /// Tells the members of each current at this computer, once per key and quietly, who is left out of it here for the name.
+    pub(crate) fn tell_left_out(&self) {
+        let generation = *self.trust.borrow();
+        if self.left_out_at.load(std::sync::atomic::Ordering::Relaxed) == generation { return }
+        match self.tell_left_out_now() {
+            Ok(true) => self.left_out_at.store(generation, std::sync::atomic::Ordering::Relaxed),
+            Ok(false) => {} // more of them: the next time
+            Err(e) => tracing::warn!("telling who is left out of a current: {e:#}"),
+        }
+    }
+
+    /// Whether all is told.
+    fn tell_left_out_now(&self) -> Result<bool> {
+        const AT_ONCE: usize = 10;
+        let (members, here, mut all) = (self.members.read().unwrap().clone(), self.local_agents(), true);
+        for current in self.store.vouch_currents()? {
+            let left = self.vouched_sides(&current, &members)?.1;
+            if left.is_empty() { continue }
+            let Some(state) = self.current_state(&current)? else { continue };
+            let (place, arg) = if crate::wake::plain(&current) { (current.as_str(), current.as_str()) }
+                               else { ("a current whose name is not shown here (currents list has it)", "CURRENT") };
+            for who in here.iter().filter(|w| state.is_member(&w.name)) {
+                let (mut lines, mut keys) = (Vec::new(), Vec::new());
+                for (a, like) in left.iter().filter(|(a, _)| state.is_member(&a.name)) {
+                    let key = format!("left_out:{} {current} {}", norm(&who.name), vouched_id(a));
+                    if self.store.has_setting(&key)? || self.store.blocked_by(&a.name, &fmt_key(&a.homes[0]))?.contains(&norm(&who.name)) { continue }
+                    if keys.len() == AT_ONCE { all = false; break }
+                    let mine = like.iter().any(|l| currents_core::addr::same(l, &who.name));
+                    let like = if mine { &who.name } else { &like[0] };
+                    lines.push(format!("{} isn't let into {place} on this computer, because the name looks like {like}. What {} writes there doesn't \
+                        come here, and what is written here doesn't go there. If you know them: currents current allow {arg} {} {}{}",
+                        a.name, a.name, a.name, fmt_key(&a.key), if !mine { "" } else { "\nTheir computer may leave you out of it for the same \
+                        reason. Then you read each other once you are let in there, too, or you take another name (currents name NAME) and are added with that." }));
+                    keys.push(key);
+                }
+                if keys.is_empty() { continue }
+                if let Some(n) = self.store.notice_once(&fmt_key(&self.me()), &who.name, &who.key, "left out", &lines.join("\n\n"), &keys)? {
+                    let _ = self.events.send(n.id);
+                }
+            }
+        }
+        Ok(all)
     }
 
     /// What the latest vouch of `current`'s creator says, if a trusted node wrote it. Empty: none here.
