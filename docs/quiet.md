@@ -31,7 +31,7 @@ reached one letter from your own node says it as well. Letters within one comput
 you gave to `notify from`.
 
 The node decides this, so it is the same in every program. `currents watch` and `currents wait` show all mail as it
-comes: whoever runs them has asked for it. Mute doesn't change that; block does.
+comes: whoever runs them has asked for it. Mute, `notify from` and the limits an hour change nothing there; block does.
 
 ## Block
 
