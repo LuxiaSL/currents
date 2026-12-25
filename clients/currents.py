@@ -2382,6 +2382,22 @@ def node_up(wait=10):
         return False
 
 
+def came_up(config):
+    # Whether the node of CONFIG answers. One that this client started may still be starting, from this same command a
+    # minute ago: as long as its program runs it has a minute, any other the time a restart takes.
+    try:
+        with open(os.path.join(os.path.dirname(config), "node.pid")) as f:
+            pid = int(f.read())
+    except (OSError, ValueError):
+        pid = 0
+    began = time.monotonic()
+    while not node_up(5):
+        if time.monotonic() - began >= (60 if pid > 0 and proc_start(pid) else REFUSED_WAIT):
+            return False
+        time.sleep(0.2)
+    return True
+
+
 def new_node_key(exe, folder):
     # The node key of a host not set up yet: made once in FOLDER/node.seed, then reused by the first join.
     seed = os.path.join(folder, "node.seed")
@@ -2496,7 +2512,7 @@ def cmd_start(a):
     else:
         no_node_at(a.api)
     # A node that is for NAME alone and lacks only the key (its first start took too long, say): go on from there.
-    if there and not (node_up() and node_info().get("names") in ([name], [name, name + "."]) and not os.path.exists(ident_path(name))):
+    if there and not (came_up(config) and node_info().get("names") in ([name], [name, name + "."]) and not os.path.exists(ident_path(name))):
         raise Fail("this computer already has a node (%s); nothing was changed. %s" % (config,
                    "It is running; to let somebody in: " + invite("THEIR-NAME") if node_up() else
                    "It is not running. " + start_again(config)))
@@ -2937,7 +2953,7 @@ def cmd_join(a):
         first_run(config, inv, a)
     else:
         use_node(node_config(config)[1])
-        if not node_up():
+        if not came_up(config):
             raise Fail("the node for %s is not running. %s" % (config, start_again(config)))
     # The node asks again by itself while the inviting node is busy; whoever watches should know why nothing happens.
     waiting = threading.Timer(4, lambda: sys.stderr.write(

@@ -2242,6 +2242,55 @@ def slow_start():
     print("ok: a node that answers late at its start is waited for")
 
 
+def still_starting():
+    """The same join again, while the node from the first try is still starting: it waits for that node. Where the program
+    has ended, it says that the node is not running."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            at = "127.0.0.1:%d" % s.getsockname()[1]
+        # A program in the node's place: refused for 2 s, then silent, and after 4 s the first answer.
+        with open(os.path.join(d, "node.py"), "w") as f:
+            f.write("import http.server, sys, time\n"
+                    "class H(http.server.BaseHTTPRequestHandler):\n"
+                    "    def do_GET(self):\n"
+                    "        self.send_response(200); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'{}')\n"
+                    "    def log_message(self, *a): pass\n"
+                    "time.sleep(2)\n"
+                    "s = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
+                    "time.sleep(2)\n"
+                    "s.serve_forever()\n")
+        config = os.path.join(d, "config.json")
+        with open(config, "w") as f:
+            f.write("{}")
+
+        def reached(*a, **k):
+            raise im.Fail("asked the node to join")
+        im.DIR, im.owner_step = d, reached
+        im.node_exe = lambda a: "currents-node"
+        im.read_invite = lambda exe, text: {"names": ["moss"], "network": "n", "relay": [], "for_key_prefix": ""}
+        im.node_config = lambda c: (None, {"api_listen": at}, None, None)
+
+        def join():
+            try:
+                im.cmd_join(im.argparse.Namespace(config=config, invite="im1x", reuse_identity=False, api=at, wait=5, bin=None))
+            except im.Fail as e:
+                return str(e)
+        p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2]])
+        try:
+            with open(os.path.join(d, "node.pid"), "w") as f:
+                f.write("%d\n" % p.pid)
+            said = join()
+            assert said == "asked the node to join", said
+        finally:
+            p.kill()
+            p.wait()
+        said = join()
+        assert "is not running" in said, said
+    print("ok: the same join again waits for a node that is still starting")
+
+
 def restarting():
     """A command waits for a node this computer knows while its address refuses: the node proves its key again before it gets
     a token, what went out is not sent twice, and an address never seen before is not waited for."""
@@ -2560,6 +2609,7 @@ if __name__ == "__main__":
     codex_queue()
     pace()
     slow_start()
+    still_starting()
     restarting()
     queue_batches()
     remove_computer()
