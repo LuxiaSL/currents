@@ -2378,6 +2378,52 @@ def cmd_start(a):
     print("done: you are %s" % name)
 
 
+def current_to_invite(ident, name):
+    # The current an invite leads into, as the node tells it, for the NAME somebody typed: one that is there and that ident is
+    # in. A plain thread has no members, so whoever was invited into one would get nothing from it.
+    name, me = name.strip(), ident["name"]
+    typed = shlex.quote(_name(name))
+
+    def told(current):
+        try:
+            return [current_info(ident, current)]
+        except Fail as e:
+            if str(e).startswith("404 "):  # none of that name here
+                return []
+            raise
+    if name.startswith(("dm:", "@")):
+        raise Fail("%s is a talk between two; nobody was invited. To invite into a current: --current %s/NAME" % (typed, me))
+    if "/" in name:
+        fits = told(name)
+    else:
+        mine = "%s/%s" % (me, name)
+        fits = {_addr(r["id"]): r for r in told(mine) + current_api(ident, "GET", "s", key="currents")
+                if r["id"].partition("/")[2].lower() == name.lower()}.values()
+    fits = [r for r in fits if r["kind"] in ("private", "open") and r.get("created") and "/" in r["id"]]
+    ours = [r for r in fits if r.get("member")]
+    if len(ours) == 1:
+        return ours[0]
+    if ours:
+        raise Fail("you are in %d currents of that name: %s. Say which, by its full name; nobody was invited"
+                   % (len(ours), ", ".join(_name(r["id"]) for r in ours)))
+    if fits:
+        raise Fail("%s is not in the current %s, so nobody was invited into it" % (me, _name(fits[0]["id"])))
+    maker, _, bare = name.rpartition("/")
+    raise Fail("there is no current %s here; nobody was invited. %s" % (typed,
+               "currents list shows yours" if maker and _addr(maker) != _addr(me) else
+               "(A plain thread of that name has no members, so they would get nothing from it.) Make the current first, then "
+               "invite again: currents current new %s" % shlex.quote(_name(bare or "NAME"))))
+
+
+def said_of_current(r):
+    return "currents: in %s they can read %s\n" % (_name(r["id"]), "what is posted from then on" if r["kind"] == "open"
+                                                             or r.get("history") != "full" else "everything, also from before they came")
+
+
+FULL_TRUST = ("currents: --full: their computer gets sealed copies of all mail here, all open mail and every name. That is meant for "
+              "a computer of your own; for anybody else, revoke it and invite again without --full: currents invite revoke %s\n")
+
+
 def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=False):
     # {invite, exp}: a signed invite for NAME (one exact name, or a comma list of several) and optionally a current of
     # ident's, from this host's node: the line `join` takes. KEY (ed25519:…, from `nodekey` on their host) binds it to
@@ -2429,7 +2475,8 @@ def cmd_invite(a):
     except Fail:
         if a.current:
             raise
-    out = make_invite(ident, a.name, a.current, a.config, a.ttl, a.key or "", a.full)
+    into = invited_into(ident, a)
+    out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full)
     print(out["invite"])
     if "full" not in out:
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "
@@ -2439,14 +2486,30 @@ def cmd_invite(a):
                      "currents: leave this computer on until they have joined. If it can't be reached then, they get a line to "
                      "send back to you, for: currents accept REPLY. A text to send along: "
                      "https://github.com/SauersML/currents/blob/main/docs/invite.md\n"
-                     % (a.name, " (into the current %s)" % a.current if a.current else "",
+                     % (a.name, " into the current %s" % _name(into["id"]) if into else "",
                         ", only at node %s" % a.key if a.key else "", out["exp"],
                         "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run the line for "
                         "their computer" % a.name,
                         "  currents join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
+    if into:
+        sys.stderr.write(said_of_current(into))
+    if out.get("full"):
+        sys.stderr.write(FULL_TRUST % a.name)
     if out.get("full") is False:  # an invited node fetches its mail at each sync
         sys.stderr.write("currents: their computer gets only the mail between %s and the agents here (--full: everything). "
                          "It can take half a minute to arrive\n" % a.name)
+
+
+def invited_into(ident, a):
+    if not a.current:
+        return None
+    global MAIL
+    saved = MAIL
+    try:
+        use_node(node_config(a.config)[1])
+        return current_to_invite(ident, a.current)
+    finally:
+        MAIL = saved
 
 
 def invite_each(a):
@@ -2463,6 +2526,7 @@ def invite_each(a):
     except Fail:
         if a.current:
             raise
+    into = invited_into(ident, a)
     waiting = {_addr(n): i["exp"] for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]
                for n in i["name"].split(",")}
     try:
@@ -2479,7 +2543,7 @@ def invite_each(a):
                 if open_until:
                     raise Fail("has an invite that nobody has used yet, until %s. For a new one, first: currents invite revoke %s"
                                % (open_until, name.split(",")[0]))
-                out = make_invite(ident, name, a.current, a.config, a.ttl, "", a.full)
+                out = make_invite(ident, name, into and into["id"], a.config, a.ttl, "", a.full)
             except Fail as e:
                 left.append(name)
                 sys.stderr.write("currents: left out %s: %s\n" % (_one_line(name), e))
@@ -2487,6 +2551,10 @@ def invite_each(a):
             table.writerow([name, out["exp"], *join_lines(out["invite"])])
             f.flush()
     print("%d invites in %s, one row for each name" % (len(names) - len(left), a.to))
+    if into:
+        sys.stderr.write("currents: they are invited into the current %s\n%s" % (_name(into["id"]), said_of_current(into)))
+    if a.full and len(left) < len(names):
+        sys.stderr.write(FULL_TRUST % "NAME")
     sys.stderr.write("currents: whoever uses a line first has that name, so send each person only their own row. Leave this computer "
                      "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n")
     if left:
