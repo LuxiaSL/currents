@@ -860,6 +860,17 @@ def _covers(entry, name):
     return n.startswith(e) and len(n) > len(e) if e.endswith(".") else e == n
 
 
+def _mistaken(a, b):
+    # Whether a reader could take A for B or for one of its sessions, though it is neither (cert::mistaken in the node).
+    def folded(n):
+        return _addr(n).translate(str.maketrans("_-01i|5", "..olll" "s")).replace("rn", "m").replace("vv", "w")
+
+    def family(a, b):
+        a, b = a.rstrip("."), b.rstrip(".")
+        return a == b or a.startswith(b + ".") or b.startswith(a + ".")
+    return family(folded(a), folded(b)) and not family(_addr(a), _addr(b))
+
+
 def node_names():
     # The names this node certifies: exact ones, and prefixes ending in a dot. None: it does not say.
     names = node_info().get("names")
@@ -1311,6 +1322,10 @@ def cmd_allow(a):
             node["names"] = list(node["names"]) + [prefix]
         change_trust(path, widen)
     print("allowed: this node takes mail from every name under %s that %s's computer certifies" % (prefix, prefix[:-1]))
+    others = [e for n in trust["nodes"] if n is not node for e in n.get("names") or []] + [m["name"] for m in trust.get("members") or []]
+    like = next((e for e in others if _mistaken(prefix, e)), None)
+    if like:
+        print("%s looks like %s, which is somebody else here" % (prefix, like))
 
 
 def cmd_remove(a):

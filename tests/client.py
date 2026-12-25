@@ -1915,6 +1915,27 @@ def networks():
     print("ok: identities are per network; join refuses reuse before spending the invite, unless asked")
 
 
+def allow_look_alike():
+    # `allow` refuses no name for its looks, but says whose it looks like. The pairs are those of cert.rs.
+    im = load()
+    for a, b in (("moss", "m0ss"), ("moss", "m0ss.tests"), ("moss", "m0ss."), ("moss.", "m0ss"), ("moss.tests", "m0ss"),
+                 ("n.bob", "n-bob"), ("mavvs", "rnaws"), ("lis", "1i5")):
+        assert im._mistaken(a, b) and im._mistaken(b, a), (a, b)
+    for a, b in (("moss", "Moss"), ("moss", "moss.tests"), ("moss", "moss."), ("moss", "mossy"), ("moss", "mossy."), ("moss.a", "moss.b")):
+        assert not im._mistaken(a, b) and not im._mistaken(b, a), (a, b)
+    for theirs, line in (("m0ss", "m0ss. looks like moss, which is somebody else here"), ("fern", None)):
+        trust = {"nodes": [{"key": "me", "names": ["moss"]}, {"key": "k", "names": [theirs]}], "members": []}
+        im._trust_file = lambda config=None: ("path", trust, trust["nodes"][0])
+        im.change_trust = lambda path, change: change(trust, trust["nodes"][0])
+        im.Book = contextlib.nullcontext
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            im.cmd_allow(im.argparse.Namespace(prefix=theirs + ".", to=None))
+        said = out.getvalue().splitlines()
+        assert trust["nodes"][1]["names"] == [theirs, theirs + "."], trust
+        assert said[0].startswith("allowed: ") and said[1:] == ([line] if line else []), said
+    print("ok: allow says when the names look like somebody else's here")
+
+
 def old_words():
     # A node from before "current" has only the /api/room paths and says "room": the client works with it, and with a node
     # that has both. A refusal is not asked again under the old name.
@@ -3033,6 +3054,7 @@ if __name__ == "__main__":
     remove_computer()
     wake_currents()
     lost_peers()
+    allow_look_alike()
     old_name()
     old_words()
     downloads()
