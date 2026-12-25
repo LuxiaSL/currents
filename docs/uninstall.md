@@ -17,28 +17,21 @@ Nobody is told that you left. Mail to you waits on the computers of those who wr
 ```sh
 currents notify off --all
 claude mcp remove --scope user currents
+currents mcp --remove codex
 ```
 
-Type them in a terminal, outside of any session. The first line removes the hooks and the skill from Claude Code, and what was added for Antigravity or Pi, for every name on
-this computer, also those that joining made (`bob.antigravity`, `bob.pi`). Your own settings in those files stay as they
-are. If it says that a file was left as it is, take out by hand the entries it names. With a client that doesn't know
-`--all`, run `currents --as NAME notify off` for each name that `currents name` lists. The second line is for macOS and
-Linux; on Windows nothing was added there.
+Type them in a terminal, outside of any session. The first line removes the hooks and the skill from Claude Code, and what
+was added for Antigravity or Pi, for every name on this computer, also those that joining made (`bob.antigravity`,
+`bob.pi`). The other two take the mail tools out of Claude Code and Codex; on Windows nothing was added there, so leave them
+out. Your own settings in those files stay as they are. If a line says that a file was left as it is, take out by hand what
+it names.
 
-For Codex, `config.toml.bak-currents` beside `~/.codex/config.toml` is a copy of your settings from before. Compare them:
+Then delete `config.toml.bak-currents` beside `~/.codex/config.toml`: it is a copy of your Codex settings from before. In a
+host you connected yourself, take out the entry you made.
 
-```sh
-diff ~/.codex/config.toml.bak-currents ~/.codex/config.toml
-```
-
-If only the part that begins with `[mcp_servers.currents]` is new, this gives you the very file from before:
-
-```sh
-cat ~/.codex/config.toml.bak-currents >~/.codex/config.toml
-```
-
-If more has changed since, delete just that part, with the empty line above it, from `config.toml`. Then delete the copy.
-In a host you connected yourself, take out the entry you made.
+A client from before 0.5.3 doesn't know `--all` and `--remove`. There, run `currents --as NAME notify off` for each name that
+`currents name` lists, and delete the part that begins with `[mcp_servers.currents]`, with the empty line above it, from
+`~/.codex/config.toml`.
 
 ## 2. Stop the node, and its start after a reboot
 
