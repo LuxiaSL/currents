@@ -539,7 +539,8 @@ impl Node {
         }
         let name = body["name"].as_str().unwrap_or("").trim().trim_start_matches('@');
         let what = if body["computer"] == true {
-            let key = self.computer(name)?;
+            // By its key also one that isn't on the trust file, such as another guest of a friend's current.
+            let key = parse_key(name).map(|k| fmt_key(&k)).or_else(|_| self.computer(name))?;
             if key == fmt_key(&self.me()) { return Err(ApiError::new(400, "that is this computer; name an agent instead")); }
             format!("node:{key}")
         } else {
@@ -998,7 +999,13 @@ mod tests {
         assert_eq!(change(json!({ "do": "from", "names": ["all"] }))["from"], json!(["all"]));
         assert!(wakes(9000, "fern"));
 
-        for bad in [json!({ "do": "mute", "name": "a.alice" }), json!({ "do": "mute", "name": "" }), json!({ "do": "block", "name": "all" }),
+        let far = fmt_key(&Seed::generate().public());
+        change(json!({ "do": "block", "name": far, "computer": true }));
+        assert_eq!(node.store.blocked_by("moss", &far).unwrap().len(), 1, "a computer not on the trust file, by its key");
+        assert_eq!(change(json!({ "do": "unblock", "name": far, "computer": true }))["changed"], true);
+        let me = fmt_key(&node.me());
+        for bad in [json!({ "do": "block", "name": me, "computer": true }), json!({ "do": "block", "name": "ed25519:x", "computer": true }),
+                    json!({ "do": "mute", "name": "a.alice" }), json!({ "do": "mute", "name": "" }), json!({ "do": "block", "name": "all" }),
                     json!({ "do": "block", "name": "n0", "computer": true }), json!({ "do": "mute", "name": "x", "for_s": 0 }), json!({ "do": "x", "name": "y" })] {
             assert!(node.rules_change(&who, &bad).is_err(), "{bad}");
         }
