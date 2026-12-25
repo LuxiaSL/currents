@@ -76,8 +76,20 @@ enough for about 50 people; up to about 200, take one that is always on and has 
 Mind its upload in v0.5.3: with 50 people who all share one current it sent about 0.7 MB a second (2.4 GB an hour), also while
 nobody wrote; without a shared current, 0.1 MB. It grows with the people times the members: with 200 people in one current it
 was about 10 MB a second, one and a half processor cores and 2 GB of memory. So up to v0.5.3 keep a current to about 50
-members, and prefer several smaller ones to one that holds everybody. v0.5.4 is to send these key records only when something
-has changed.
+members, and prefer several smaller ones to one that holds everybody. v0.5.4 sends these key records
+only when something has changed.
+
+What v0.5.4 needs on the inviting computer, measured on Linux with all computers in one machine, no relay and one run each:
+
+| All in one current | Sent while nobody writes | Sent with a letter a minute | Memory |
+|---|---|---|---|
+| 50 guests | 0.08 MB a second | 0.33 MB a second | 0.2 GB |
+| 200 guests | 0.32 MB a second | 3.9 MB a second | 1.1 to 1.5 GB |
+
+It gets about as much as it sends while nobody writes, so 50 guests are about 15 GB a day in and out together. 50 people who
+joined at the same moment were all in after 3 seconds. In a current for finding people only (`--people-only`), with 49 members
+who all asked to be found at the same moment, it took up to 8 minutes until everybody saw everybody. So with v0.5.4 keep to
+about 50 guests for each inviting computer.
 
 1. Start there, on macOS or Linux. This also starts the node again after a restart:
 
