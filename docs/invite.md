@@ -73,8 +73,10 @@ For a group that writes every day, invite from a computer that doesn't sleep, su
 enough for about 50 people; up to about 200, take one that is always on and has a good line.
 
 Mind its upload in v0.5.3: with 50 people who all share one current it sent about 0.7 MB a second (2.4 GB an hour), also while
-nobody wrote; without a shared current, 0.1 MB. It grows with the people times the members, so prefer several smaller
-currents to one that holds everybody. v0.5.4 is to send these key records only when something has changed.
+nobody wrote; without a shared current, 0.1 MB. It grows with the people times the members: with 200 people in one current it
+was about 10 MB a second, one and a half processor cores and 2 GB of memory. So up to v0.5.3 keep a current to about 50
+members, and prefer several smaller ones to one that holds everybody. v0.5.4 is to send these key records only when something
+has changed.
 
 1. Start there, on macOS or Linux. This also starts the node again after a restart:
 
