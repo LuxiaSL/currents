@@ -710,7 +710,9 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, from: &str, to: &str, word
             // The agent here has asked for the same: both have said yes.
             drop(db);
             settle(node, &both, "yes")?;
-            return Ok(Reply::state("yes"));
+            // A yes that could not be put to use here is none.
+            let ok = is_contact(&node.store.read(), key, &from, &to)?;
+            return Ok(Reply::state(if ok { "yes" } else { "taken" }));
         }
         let old = asks(&db, "mine = 0 AND me = ? AND them = ? AND node = ?", params![to, from, key])?.pop();
         if let Some(old) = old.filter(|o| !card.open && (o.state == "waiting" || o.state == "no")) { return Ok(Reply::state(&old.state)); }
@@ -1614,6 +1616,18 @@ mod tests {
         }).unwrap();
         assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "taken");
         assert!(!trusts(&b, &p));
+    }
+
+    #[test]
+    fn two_who_ask_each_other_have_both_said_yes() {
+        let (_, p, b, _) = tidepool();
+        for (n, me, them) in [(&p, "pickle", "biscuit"), (&b, "biscuit", "pickle")] {
+            new_ask(n, &who(n, me), them, "shall we?", "").unwrap().unwrap();
+        }
+        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "yes");
+        assert!(trusts(&b, &p) && !trusts(&p, &b), "pickle's node adds it when it hears the answer");
+        assert_eq!(state(&ask_to(&p, &b, Some(pass(&b)), "biscuit", "pickle")), "yes");
+        assert!(trusts(&p, &b));
     }
 
     #[test]
