@@ -29,6 +29,7 @@ fn next(count: u32, ran: Duration) -> u32 {
 /// Starts the program anew with the same arguments, folder and log. The mail store is whole at any moment. Uses
 /// nothing that a blocked thread could hold up, and returns only if it did not work. `ran`: how long it has run.
 pub fn now(why: &'static str, ran: Duration) {
+    say(move || tracing::error!("the node hangs: {why}; starting the program anew"));
     again(next(count(), ran));
 }
 
@@ -44,7 +45,6 @@ const PAUSE: Duration = Duration::from_secs(30);
 
 /// Replaces this program by a new one, the `n`th in a row.
 fn again(n: u32) {
-    say(move || tracing::error!("the node hangs: {why}; starting the program anew"));
     let mut args = std::env::args_os();
     let first = args.next();
     let rest: Vec<OsString> = args.collect();
