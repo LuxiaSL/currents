@@ -3077,6 +3077,18 @@ def codex_queue():
                 if m:
                     assert im.tool_command("read", {"batch": m[2], "latest": 5}) == (["read", "--batch=" + m[2]], "")
             assert "the MCP server currents, batch" in im.codex_wake_text(ident, msgs, dict(target, by_itself=True))
+            # A window from before v0.5.4 can't pass the batch: its read gets the letters of the lines nobody has read, once.
+            real, im.message = im.message, lambda ident, i: {"id": i}
+            try:
+                assert [m["id"] for m in im.read_for_old_tools(ident)] == ["m1", "m2"]
+                assert im.read_for_old_tools(ident) is None, "the same letters twice"
+                line = im.codex_wake_text(ident, msgs[:1], dict(target, by_itself=True))
+                im.read_batch(ident, line[-16:])
+                assert im.read_for_old_tools(ident) is None, "letters that were read by their batch"
+                im.codex_wake_text(ident, msgs, target)
+                assert im.read_for_old_tools(ident) is None, "a line with the command"
+            finally:
+                im.message = real
             wake = im.codex_wake_text(ident, msgs, target)
             assert "evil" not in wake and re.search(r" read --batch [0-9a-f]{16}$", wake) and "2 new messages for t.alice" in wake, wake
             python, sys.executable = sys.executable, "/home/First Last/python"

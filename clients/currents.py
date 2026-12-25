@@ -3515,6 +3515,12 @@ def cmd_read(a):
                 "thread", "from_", "to", "q", "after", "before", "latest", "limit")):
             raise Fail("--batch shows one wake's messages; of the other options it takes only --json")
         msgs = read_batch(ident, a.batch)
+    elif env_var("TOOLS") == "1" and a.to_me and (old := read_for_old_tools(ident)) is not None:  # since v0.5.4 it is 2
+        for m in old:
+            show(m)
+        print("That is what the [Currents] line was about. This window's mail tools are older than the installed Currents and "
+              "can't ask for it by batch: open this thread anew to get the present ones. For other recent mail, call read again.")
+        return
     else:
         msgs = api(ident, "GET", query(a))["messages"]
         if not a.peek:
@@ -6064,7 +6070,7 @@ def keep_batch(ident, msgs):
     for f in os.listdir(folder):
         old = os.path.join(folder, f)
         try:
-            if f.startswith(mine) and re.fullmatch(r"[0-9a-f]{16}", f[len(mine):]) \
+            if f.startswith(mine) and re.fullmatch(r"[0-9a-f]{16}(\.tool)?", f[len(mine):]) \
                     and time.time() - os.path.getmtime(old) > BATCH_KEEP:
                 os.unlink(old)
         except OSError:
@@ -6089,7 +6095,23 @@ def read_batch(ident, batch):
             if not str(e).startswith("404 "):
                 raise
             sys.stderr.write("currents: message %s of this batch is no longer here for you\n" % _one_line(i)[:12])
+    try:
+        os.unlink(batch_path(ident["name"], batch) + ".tool")
+    except FileNotFoundError:
+        pass
     return msgs
+
+
+def read_for_old_tools(ident):
+    # A window that is open since before an update keeps its old mail tools, whose `read` knows no batch and drops it. But
+    # they run this client, so it shows what the batch would: the messages of every line that named the tool (BATCH.tool,
+    # codex_wake_text) and that nobody has read since. None when there are none.
+    folder, mine = os.path.split(batch_path(ident["name"], "0" * 16)[:-16])
+    found = [f[len(mine):-5] for f in (os.listdir(folder) if os.path.isdir(folder) else [])
+             if f.startswith(mine) and re.fullmatch(r"[0-9a-f]{16}\.tool", f[len(mine):])]
+    found.sort(key=lambda b: os.path.getmtime(batch_path(ident["name"], b)))
+    msgs = {m["id"]: m for b in found for m in read_batch(ident, b)}
+    return list(msgs.values()) if found else None
 
 
 def codex_mail_server(target):
@@ -6117,6 +6139,7 @@ def codex_wake_text(ident, msgs, target):
         len(msgs), "" if len(msgs) == 1 else "s", name, "it" if len(msgs) == 1 else "them")
     server = codex_mail_server(target)
     if server:
+        write_private(batch_path(name, batch) + ".tool", "")
         return "%s the tool read of the MCP server %s, batch %s" % (start, server, batch)
     run = "%s %s --as %s" % (sys.executable, os.path.abspath(__file__), name)
     # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through.
@@ -6642,7 +6665,7 @@ def cmd_mcp(a):
         command, stdin = tool_command(tool, args)
         p = subprocess.run([sys.executable, os.path.abspath(__file__), "--as", name] + command, input=stdin,
                            capture_output=True, encoding="utf-8", errors="replace", timeout=120,
-                           env=dict(os.environ, CURRENTS_SESSION=key, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="1",
+                           env=dict(os.environ, CURRENTS_SESSION=key, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2",
                                     PYTHONUTF8="1"))
         text = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).strip() or "(nothing)"
         if tool in ("send", "reply") and not p.returncode and key not in told:

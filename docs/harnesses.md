@@ -66,8 +66,9 @@ at every wake and uses it whenever something answers there, so `--queue` given b
 the agent's name, how many messages, and how to read exactly them (mail to the agent and ordinary posts in currents set to
 `all`), never a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's
 cmd.exe included). The agent reads the mail itself: with the mail tool `read` and the batch's ID, which Codex runs without
-asking its user, or, where that Codex has no mail tools, with the command `read --batch ID`, before which Codex asks. Only a queue that exits 0
-counts as delivered; otherwise the mail goes back and is tried again. There is no second attempt over another transport.
+asking its user, or, where that Codex has no mail tools, with the command `read --batch ID`, before which Codex asks. A window
+open since before v0.5.4 has a `read` without batches: it shows the same letters, and says to open the thread anew. Only a
+queue that exits 0 counts as delivered; otherwise the mail goes back and is tried again. There is no second attempt over another transport.
 
 Before each wake the client writes the ids of its messages to a file in its own `notify` folder, and ID names that file.
 So every wake keeps its own batch, however close together two come, and can be read again for 30 days.
