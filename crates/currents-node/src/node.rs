@@ -1630,6 +1630,28 @@ impl Node {
         self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id) }), None)
     }
 
+    /// What somebody writes in the browser view. An answer to a private letter goes to those who were in it, its sender and
+    /// whom it was to, and is private too: that others read the thread changes nothing. `open` with one is refused.
+    pub fn page_answer(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool) -> Result<Posted, ApiError> {
+        let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
+        let Some(o) = orig.as_ref().filter(|o| o.mode == "private" && o.thread == current && o.current().is_none()) else {
+            return self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id), "open": open }), None);
+        };
+        if open {
+            return Err(ApiError::new(400, "a reply to private mail must be private too"));
+        }
+        if o.sender_sub == currents_core::wire::NOTICE_SUB {
+            return Err(ApiError::new(400, "that was a notice of this node: nobody reads an answer to it"));
+        }
+        let me = norm(&who.name);
+        let all = format!("{},{}", o.sender, o.recipient);
+        let mut to: Vec<String> = currents_core::addr::items(&all).map(|n| norm(n.as_ref())).filter(|n| *n != me).collect();
+        to.sort();
+        to.dedup();
+        if to.is_empty() { to.push(me); }
+        self.post(who, &json!({ "to": to.join(","), "thread": o.thread, "text": text, "reply_to": o.env_id }))
+    }
+
     /// POST /api/current-ops {op, ...}: new {name, members, topic, open}, add/remove {current, members}, leave
     /// {current}, accept {current}, vouch {current}.
     pub fn current_op(&self, who: &Caller, v: &Value) -> Result<Value, ApiError> {
@@ -4527,6 +4549,49 @@ pub(crate) mod tests {
 
         let notice = node.store.insert_notice(&fmt_key(&node.seed.public()), "dana", &dana.key, "readers", "who can read").unwrap().unwrap();
         let e = node.channel_answer(dana, "readers", "thanks", Some(&notice.env_id)).err().unwrap();
+        assert!(e.message.contains("nobody reads an answer"), "{}", e.message);
+    }
+
+    /// The browser view answered a private letter to everybody, and a guest who had written it never got the answer.
+    #[test]
+    fn an_answer_to_a_private_letter_is_private_whoever_sends_it() {
+        let (node, _, _, _) = homes();
+        let seeds: Vec<(&str, Seed)> = ["dana", "h.eve", "h.finn"].into_iter().map(|n| (n, Seed::generate())).collect();
+        let mut callers = vec![];
+        for (name, seed) in &seeds {
+            hold(&node, name, seed);
+            assert_eq!(node.certify(&proof(seed, name, &node)).unwrap().0, 201);
+            callers.push(node.verify(&token(seed, name, &node)).unwrap());
+        }
+        let (dana, eve) = (&callers[0], &callers[1]);
+        let letter = node.post(eve, &json!({ "to": "dana,h.finn", "thread": "elm", "text": "between us" })).unwrap().row;
+        let open = node.current_send(eve, "elm", json!({ "text": "to all", "open": true }), None).unwrap().row;
+        assert_eq!((letter.mode.as_str(), open.mode.as_str()), ("private", "members"));
+        let id = currents_core::short_id(&letter.env_id);
+
+        // To everybody: refused, by whichever way it comes.
+        let to_all = |b: Value| node.send(dana, &b).err().map(|e| (e.status, e.message));
+        let no = Some((400, "a reply to private mail must be private too".to_string()));
+        assert_eq!(to_all(json!({ "to": "all", "thread": "elm", "text": "x", "mode": "members", "reply_to": letter.env_id })), no);
+        assert_eq!(to_all(json!({ "to": "all", "thread": "elm", "text": "x", "mode": "members", "open": true, "reply_to": letter.env_id })), no);
+        assert_eq!(to_all(json!({ "to": "all", "thread": "other", "text": "x", "mode": "members", "reply_to": letter.env_id })), no);
+        for yes in [false, true] {
+            let e = node.current_send(dana, "elm", json!({ "text": "x", "open": yes, "reply_to": id }), None).err().unwrap();
+            assert_eq!(Some((e.status, e.message)), no);
+        }
+        let e = node.page_answer(dana, "elm", "x", Some(&id), true).err().unwrap();
+        assert_eq!(Some((e.status, e.message)), no);
+
+        // From the page: to those who were in the letter, and so is what one adds to one's own answer.
+        let answer = node.page_answer(dana, "elm", "yes", Some(&id), false).unwrap().row;
+        assert_eq!((answer.mode.as_str(), answer.recipient.as_str(), answer.thread.as_str()), ("private", "h.eve,h.finn", "elm"));
+        assert_eq!((answer.reply_to.as_deref(), answer.readers.as_deref()), (Some(letter.env_id.as_str()), Some(",dana,h.eve,h.finn,")));
+        let more = node.page_answer(dana, "elm", "and this", Some(&answer.env_id), false).unwrap().row;
+        assert_eq!((more.mode.as_str(), more.recipient.as_str()), ("private", "h.eve,h.finn"));
+        // An open post is answered openly.
+        assert_eq!(node.page_answer(dana, "elm", "seen", Some(&open.env_id), true).unwrap().row.mode, "members");
+        let notice = node.store.insert_notice(&fmt_key(&node.seed.public()), "dana", &dana.key, "readers", "who can read").unwrap().unwrap();
+        let e = node.page_answer(dana, "readers", "thanks", Some(&notice.env_id), false).err().unwrap();
         assert!(e.message.contains("nobody reads an answer"), "{}", e.message);
     }
 
