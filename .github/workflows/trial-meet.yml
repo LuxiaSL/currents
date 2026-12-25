@@ -31,7 +31,7 @@ jobs:
             old -> target
           save-if: false
       - run: cargo build --locked -p currents-node
-      - run: cargo test --locked people
+      - run: cargo test --locked people -- --nocapture
       - name: Python
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -45,8 +45,29 @@ jobs:
       - name: Logs
         if: failure()
         run: tail -n 40 "$RUNNER_TEMP"/people/*.log "$RUNNER_TEMP"/people/s/node/*.log || true
-      - name: All tests
-        if: ${{ !cancelled() }}
+
+  all:
+    name: all tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: older-nodes
+          workspaces: |
+            . -> target
+            old -> target
+          save-if: false
+      - run: cargo build --locked -p currents-node
+      - name: Python
         run: |
-          cargo test --locked
-          "$RUNNER_TEMP/venv/bin/python" tests/run.py --jobs 4 --bin target/debug/currents-node
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt 'websockets>=12,<17'
+      - run: cargo test --locked
+      - name: All suites
+        if: ${{ !cancelled() }}
+        run: '"$RUNNER_TEMP/venv/bin/python" tests/run.py --jobs 4 --bin target/debug/currents-node'
