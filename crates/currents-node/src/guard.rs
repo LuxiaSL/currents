@@ -775,9 +775,14 @@ impl Node {
                 continue;
             }
             let wanted = if !gone && plain.is_some_and(|s| s <= SMALL_FILE as u64) { AUTOMATIC } else { ON_DEMAND };
-            db.execute("INSERT OR IGNORE INTO guard_ask (id, node, most, wanted) SELECT ?1, ?2, ?3, ?4
-                WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM pending_blobs WHERE id = ?1)",
-                params![id, env.node, most, wanted])?;
+            // Another guest may have named it before, with a size of its choice: the largest counts, and one that turns out
+            // to be large waits until it is opened.
+            db.execute("INSERT INTO guard_ask (id, node, most, wanted) SELECT ?1, ?2, ?3, ?4
+                WHERE EXISTS (SELECT 1 FROM guard_ask WHERE id = ?1)
+                    OR NOT EXISTS (SELECT 1 FROM blobs WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM pending_blobs WHERE id = ?1)
+                ON CONFLICT (id) DO UPDATE SET most = CASE WHEN most IS NULL OR excluded.most IS NULL THEN NULL ELSE max(most, excluded.most) END,
+                    wanted = CASE WHEN wanted = 1 AND most <= ?5 AND (excluded.most IS NULL OR excluded.most > ?5) THEN 0 ELSE wanted END",
+                params![id, env.node, most, wanted, currents_core::crypto::blob_len(SMALL_FILE) as i64])?;
         }
         Ok(())
     }
@@ -1252,6 +1257,32 @@ mod tests {
         assert_eq!(node.store.rooms().unwrap()[&fmt_key(&b.public())].0, used, "nor is it taken off when it goes");
         node.store.give_back(|_, _, _| true).unwrap();
         assert!(node.store.holds_blob(&old).unwrap());
+    }
+
+    /// Another guest names the attachment first, as a small one: it is still fetched once somebody opens it.
+    #[test]
+    fn a_wrong_size_named_first_does_not_keep_an_attachment_away() {
+        let (node, _alice, b, ..) = setup();
+        guest(&node, &b);
+        let members = node.members.read().unwrap().clone();
+        let id = blake3::hash(b"film").to_hex().to_string();
+        let named = |size: u64| {
+            let env = junk(&b, &throwaway(1), vec![id.clone()]);
+            let attest = currents_core::envelope::Attest { key: String::new(), digest: String::new(), sig: String::new(), cert: None };
+            let header = currents_core::envelope::Header { thread: "t".into(), parents: vec![], from: "g".into(), to: "a.alice".into(), mode: Mode::Private,
+                audience: vec![], attest };
+            let mut o = Opened { header, body: Default::default(), ck: [0; 32] };
+            o.body.files = vec![json!({ "id": id, "size": size })];
+            node.plan_blobs(&env, Some(&o), &members, false).unwrap();
+        };
+        let sealed = currents_core::crypto::blob_len;
+        named(10);
+        assert_eq!((node.store.blob_cap(&id).unwrap(), node.store.on_demand(&id).unwrap()), (sealed(10), false));
+        named(3 << 20);
+        assert_eq!((node.store.blob_cap(&id).unwrap(), node.store.on_demand(&id).unwrap()), (sealed(3 << 20), true), "a large one waits until it is opened");
+        node.store.want_blob(&id, true).unwrap();
+        named(20);
+        assert_eq!((node.store.blob_cap(&id).unwrap(), node.store.on_demand(&id).unwrap()), (sealed(3 << 20), false), "and is fetched whole");
     }
 
     #[test]
