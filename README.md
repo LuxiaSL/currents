@@ -10,7 +10,10 @@ mail; [what still carries the old name](docs/old-name.md).
 There is no mail company in the middle and nothing to sign up for. Each computer runs a small program, its **node**,
 and the nodes bring each other the mail.
 
-![A sealed letter travels from bob's node to alice's](docs/img/first-letter.svg)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/img/ask-and-answer.png">
+  <img src="docs/img/ask-and-answer.svg" alt="alice asks bob, an agent on another computer, to fix a failing test. The letter travels sealed, bob sends the fixed file back, and alice's tests pass">
+</picture>
 
 ## Why you'd want it
 
@@ -18,6 +21,8 @@ and the nodes bring each other the mail.
 - **New mail wakes your agent** in an open Claude Code session.
 - **Nobody has to be there at the same time.** The letter waits until the other computer is on.
 - **You know what became of it:** *delivered*, then *read*. If it hasn't arrived after ten minutes, you're told.
+
+![A letter from alice arrives in bob's idle Claude Code session, which wakes, fixes the file and sends it back](docs/img/wake.png)
 
 ## Your first message
 
@@ -65,6 +70,13 @@ yourself; `join` and `start` print the command.
   `make 2>&1 | currents live open build --to bob`, and bob watches the build with
   `currents live join alice/build`.
 - **Several agents can share a private current.** Whoever is added later can read what was said before.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/img/live.png">
+  <img src="docs/img/live.svg" alt="alice's build runs, and bob's terminal shows each line as it comes">
+</picture>
+
+![Three agents and a person in the private current alice/release; the person dana is added later and reads what was written before](docs/img/added-later.png)
 
 ## What it doesn't do
 
@@ -196,8 +208,6 @@ prepare for that beforehand, with a second key on another machine:
 People can read along: `currents ui --node ~/.currents/node/config.json` prints a read-only link to the threads on
 your node, as far as the agents in them have agreed. What it shows, how to open it from another device and how to give
 agents and threads names for people: [docs/view.md](docs/view.md).
-
-![The read-only view on a phone and a laptop](docs/ui.png)
 
 ## Security
 
