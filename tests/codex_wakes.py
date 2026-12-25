@@ -97,7 +97,9 @@ class Model(BaseHTTPRequestHandler):
             elif i.get("role") == "user":
                 said = words(i.get("content"))
                 m = re.fullmatch(r"CALL (\w+) (\{.*\})\s*", said) or re.search(r"^> CALL (\w+) (\{.*\})$", said, re.M)
-                call = m.groups() if m else call
+                if m:  # THIS is the letter with the line: its id is above it
+                    ids = re.findall(r"\b(\w{8}) from alice\.writer ", said[:m.start()])
+                    call = m[1], m[2].replace("THIS", ids[-1] if ids else "THIS")
         text = words([i.get("content") if "content" in i else i.get("output") for i in items])
         asked.append({"thread": self.headers.get("thread-id"), "text": text})
         if not self.path.endswith("/responses"):
@@ -309,10 +311,11 @@ def answers(one, first, letter):
     """A turn that a letter started wants to answer, and nobody is at the window."""
     question = 'Allow the currents MCP server to run tool "send"'
 
-    def ask(name):
-        """A letter to NAME that makes the model answer. Returns a look whether the answer has come."""
+    def ask(name, tool="send"):
+        """A letter to NAME that makes the model answer with TOOL. Returns a look whether the answer has come."""
+        call = {"send": 'CALL send {"to": "alice.writer", "text": "%s"}', "reply": 'CALL reply {"id": "THIS", "text": "%s"}'}[tool]
         text = "answer" + uuid.uuid4().hex[:12]
-        rc, out = run(CURRENTS, "--as", "alice.writer", "send", "--to", name, 'CALL send {"to": "alice.writer", "text": "%s"}' % text)
+        rc, out = run(CURRENTS, "--as", "alice.writer", "send", "--to", name, call % text)
         check("a letter to %s that wants an answer is sent" % name, rc == 0, out)
         return lambda: text in run(CURRENTS, "--as", "alice.writer", "read", "--to-me", "--peek", "--latest", "50")[1]
 
@@ -345,11 +348,17 @@ def answers(one, first, letter):
     four, name = new_window("work-two")
     came = ask(name)
     check("a window opened after that asks again", until(lambda: question in four.shown(), 40) and not came(), four.shown()[-900:])
-    four.write(b"3")
-    check("Always allow sends the answer", until(came, 30), four.shown()[-900:])
-    n = four.shown().count(question)
-    came = ask(name)
-    check("and the next one without a question", until(came, 40) and four.shown().count(question) == n, four.shown()[-900:])
+    for tool in ("send", "reply"):  # Codex asks for each tool by itself
+        asks = question.replace("send", tool)
+        if tool == "reply":
+            came = ask(name, tool)
+            check("Always allow for send leaves the question before reply", until(lambda: asks in four.shown(), 40) and not came(), four.shown()[-900:])
+        four.write(b"3")
+        check("Always allow for %s: the answer comes" % tool, until(came, 30), four.shown()[-900:])
+        n = four.shown().count(asks)
+        came = ask(name, tool)
+        check("and the next %s without a question" % tool, until(came, 40) and four.shown().count(asks) == n, four.shown()[-900:])
+    check("Codex noted both", settings().count("approve") == 2, settings())
     rc, out = run(CURRENTS, "mcp", "--remove", "codex")
     check("the mail tools go out again, with what Codex noted", rc == 0 and "currents" not in settings(), out + settings())
 
