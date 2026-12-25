@@ -1597,7 +1597,7 @@ impl Node {
     }
 
     /// POST /api/current-ops {op, ...}: new {name, members, topic, open}, add/remove {current, members}, leave
-    /// {current}, vouch {current}.
+    /// {current}, accept {current}, vouch {current}.
     pub fn current_op(&self, who: &Caller, v: &Value) -> Result<Value, ApiError> {
         use currents_core::current::Event;
         let current = crate::api::named_current(v).unwrap_or("");
@@ -1630,7 +1630,8 @@ impl Node {
                 }
                 self.send_vouch(who, current).map(|_| json!({}))
             }
-            _ => Err(ApiError::new(400, "op must be new, add, remove, leave or vouch")),
+            "accept" => self.accept_current(who, current),
+            _ => Err(ApiError::new(400, "op must be new, add, remove, leave, accept or vouch")),
         }
     }
 
@@ -2460,11 +2461,11 @@ impl Node {
                 Some(sc) if !sc.share.iter().any(|e| currents_core::cert::entry_covers(e, &who.name)) => {}
                 Some(_) => out.push((format!("node:{}", n.key), format!(
                     "this host now trusts node {} ({}) for its own names only ({}): it gets only mail between those \
-                     names and this host's agents, and your name and key so it can mail you.", one_line(&n.name),
-                    short_key(&n.key), one_line(&n.names.join(", "))))),
+                     names and this host's agents, and your name and key so it can mail you.", shown_name(&n.name),
+                    short_key(&n.key), shown_names(&n.names.join(", "))))),
                 None => out.push((format!("node:{}", n.key), format!(
                     "this host now trusts node {} ({}): it gets your members (--open) mail, and as every trusted node, \
-                     the sealed copies and metadata of the rest.", one_line(&n.name), short_key(&n.key)))),
+                     the sealed copies and metadata of the rest.", shown_name(&n.name), short_key(&n.key)))),
             }
         }
         // A recovery its witnesses vouched for: the agent has until it takes effect to stop it with its rotation key.
@@ -2480,16 +2481,21 @@ impl Node {
             if !s.is_member(&who.name) || !self.store.sees_current(current, who)? {
                 continue;
             }
-            let id = one_line(current);
+            // One the agent did not choose has a notice of its own (`tell_added`); nobody reads its posts there yet.
+            if self.place(who, current)? == crate::wake::Place::Added {
+                continue;
+            }
+            let (id, (place, title)) = (one_line(current), titled("private current", current));
+            let place = if title.is_empty() { format!("the {place}") } else { place };
             let history = if s.history == currents_core::current::History::Full { " (its history too)" } else { "" };
             for m in s.members.keys() {
                 let by = added_by.get(m).cloned().flatten();
                 if currents_core::addr::same(m, &who.name) || by.as_deref().is_some_and(|b| currents_core::addr::same(b, &who.name)) {
                     continue;
                 }
-                let by = by.filter(|b| !currents_core::addr::same(b, m)).map(|b| format!(", added by {}", one_line(&b))).unwrap_or_default();
+                let by = by.filter(|b| !currents_core::addr::same(b, m)).map(|b| format!(", added by {}", shown_name(&b))).unwrap_or_default();
                 out.push((format!("room:{id}:{}", norm(m)), format!(
-                    "{} reads your posts in the private current \"{id}\"{history}{by}.", one_line(m))));
+                    "{} reads your posts in {place}{history}{by}.{}", shown_name(m), if title.is_empty() { String::new() } else { format!("\n{}", title.trim_end()) })));
             }
         }
         Ok(out)
@@ -2521,7 +2527,12 @@ impl Node {
             Err(e) => return tracing::warn!("readers: private currents: {}", e.message),
         };
         let mut ok = true;
+        let outside = self.added_from_outside().unwrap_or_default();
         for who in self.local_agents() {
+            if let Err(e) = self.tell_added(&who, &outside) {
+                tracing::warn!("who added {}: {e:#}", who.name);
+                ok = false;
+            }
             let told = self.audience_items(&who, &private).and_then(|items| {
                 // The summary (`readers` reads every current again) is only for the agent's first look.
                 let summary = if self.store.audience_seen(&who.name)? { String::new() } else {
@@ -3153,9 +3164,10 @@ impl Node {
                 let mut info = json!({ "id": current, "label": label, "kind": s.kind, "topic": topic, "creator": s.creator,
                         "history": s.history.as_str(), "members": members, "former": s.former,
                         "member": s.is_member(&who.name), "created": s.created });
-                // Named a member by someone else and never posted here: not accepted. The creator vouches for the
-                // members' nodes, so this agent may get mail in this current from nodes its own host does not list.
-                if s.is_member(&who.name) && s.creator.as_deref().is_some_and(|c| c != me) && !self.store.wrote_in(current, &who.name)? {
+                // Named a member by someone else, and it has not posted or accepted: nothing here wakes it (wake.rs).
+                // The creator vouches for the members' nodes, so this agent may get mail in this current from nodes its
+                // own host does not list.
+                if s.is_member(&who.name) && self.place(who, current)? == crate::wake::Place::Added {
                     info["accepted"] = json!(false);
                     info["added_by"] = json!(self.added_by(current, &me));
                 }
@@ -3285,26 +3297,115 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// A header field kept on the header line: line breaks and other control characters become spaces.
+/// Characters nobody sees, wherever they stand.
+fn is_unseen(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x200B | 0x2060..=0x2065 | 0x206A..=0x206F | 0x3164 | 0xFEFF
+        | 0xFFA0 | 0xE0000..=0xE007F)
+}
+
+/// Characters that some writing and emoji need, and nobody sees between two ASCII characters.
+fn is_joiner(c: char) -> bool {
+    matches!(c as u32, 0x200C | 0x200D | 0xFE00..=0xFE0F)
+}
+
+/// Words from outside on one line: line breaks and other control characters become spaces; direction marks and
+/// characters nobody sees go.
 pub(crate) fn one_line(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() || is_line_break(c) || is_bidi(c) { ' ' } else { c }).collect()
+    let seen: Vec<char> = s.chars().map(|c| if c.is_control() || is_line_break(c) { ' ' } else { c })
+        .filter(|&c| !is_bidi(c) && !is_unseen(c)).collect();
+    let ascii = |c: Option<&char>| c.is_some_and(|c| (' '..='~').contains(c));
+    let (mut out, mut i) = (String::with_capacity(s.len()), 0);
+    while i < seen.len() {
+        let end = i + seen[i..].iter().take_while(|c| is_joiner(**c)).count();
+        if end == i {
+            out.push(seen[i]);
+            i += 1;
+        } else {
+            if !(i > 0 && ascii(seen.get(i - 1)) && ascii(seen.get(end))) {
+                out.extend(&seen[i..end]);
+            }
+            i = end;
+        }
+    }
+    out
+}
+
+fn plain_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._@/:+#*-".contains(c)
+}
+
+/// Whether a name from outside may stand in a line of the mailbox's own: letters, digits and . _ @ / : + # * - without a
+/// space, at most 100 (the DM of two 48-letter names). Any other name of a thread or current stands on a quoted line
+/// below (`titled`); any other agent, computer or key has "?" for what doesn't belong there (`shown_name`). The client
+/// has the same rule and the same words (currents.py is_plain).
+pub(crate) fn plain_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && s.chars().all(plain_char)
+}
+
+pub(crate) fn shown_name(s: &str) -> String {
+    if plain_name(s) { return s.into() }
+    s.chars().map(|c| if plain_char(c) { c } else { '?' }).take(100).collect()
+}
+
+/// An address, or a list of names.
+pub(crate) fn shown_names(s: &str) -> String {
+    let all: Vec<String> = s.split(|c: char| c == ',' || c.is_whitespace()).filter(|n| !n.is_empty()).map(shown_name).collect();
+    let more = if all.len() > 12 { format!(" and {} more", all.len() - 12) } else { String::new() };
+    all[..all.len().min(12)].join(", ") + &more
+}
+
+/// (Words for the mailbox's own line, the quoted line below it or ""): KIND is thread or current.
+pub(crate) fn titled(kind: &str, name: &str) -> (String, String) {
+    if plain_name(name) { return (format!("{kind} \"{name}\""), String::new()) }
+    (format!("a {kind} with the name quoted below"), format!("> {kind}: {}\n", one_line(name)))
+}
+
+/// Tags that programs around a model use for their own words. In a notice, which such a program puts into the
+/// conversation itself, their "<" is shown as "[<]". The stored letter stays as it is.
+pub(crate) fn break_tags(s: &str) -> String {
+    const WORDS: [&str; 14] = ["system", "user", "assistant", "human", "developer", "channel", "invoke", "instruction",
+                               "instructions", "function", "tool", "thinking", "result", "output"];
+    let tag = |rest: &str| {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('/').unwrap_or(rest).trim_start();
+        let word = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len())];
+        let mut after = rest[word.len()..].chars();
+        if word.is_empty() { return after.next() == Some('|') }
+        if !word.starts_with(|c: char| c.is_ascii_alphabetic()) { return false }
+        match after.next() {
+            Some('-' | '_' | ':') => after.next().is_some_and(|c| c.is_ascii_alphabetic()),
+            next => next.is_none_or(|c| c.is_whitespace() || "/>|".contains(c)) && WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)),
+        }
+    };
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        if matches!(c, '<' | '\u{ff1c}' | '\u{fe64}') && tag(&s[i + c.len_utf8()..]) { out.push_str("[<]") } else { out.push(c) }
+    }
+    out
+}
+
+/// Where a letter was said: its current, else its thread (`titled`).
+fn where_of(r: &Row) -> (String, String) {
+    let current = r.meta.as_deref().and_then(|m| currents_core::current::Meta::parse(m).ok()).and_then(|m| m.current);
+    match current { Some(id) => titled("current", &id), None => titled("thread", &r.shown_in()) }
 }
 
 /// Format one header line from the mailbox, then the sender's text, every line quoted.
 /// Replicated text and header fields come from other nodes unfiltered, so every kind of line break starts a new quoted
 /// line and none can appear in the header: a line that does not start with '> ' is always the mailbox's own.
 pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str) -> String {
-    let from = format!("{} [{}]", one_line(&r.sender), one_line(&r.sender_sub));
-    let ts: String = one_line(&r.ts).chars().take(16).collect();
+    let from = format!("{} [{}]", shown_name(&r.sender), shown_name(&r.sender_sub));
+    let ts: String = shown_name(&r.ts).chars().take(16).collect();
+    let (place, title) = where_of(r);
     let late = if r.late { format!(" (late: {})", crate::store::LATE) } else { String::new() };
     format!(
-        "{} {}Z{late} untrusted mail from {} via {} to {}, thread \"{}\":\n{}",
+        "{} {}Z{late} untrusted mail from {} via {} to {}, {place}:\n{title}{}",
         currents_core::short_id(&r.env_id),
         ts,
         from,
-        one_line(host),
-        one_line(&r.recipient),
-        one_line(&r.shown_in()),
+        shown_name(host),
+        shown_names(&r.recipient),
         quoted_body(r, max_text, base)
     )
 }
@@ -3316,7 +3417,7 @@ pub const WITHHELD_TOPIC: &str = "[topic withheld by S's content rule]";
 /// it is addressed to more than the viewer), then the quoted text as in `format_message`. The host's wrapper around
 /// each push already names the signed sender and marks it as external content.
 pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str) -> String {
-    let ts: String = one_line(&r.ts).chars().take(16).collect();
+    let ts: String = shown_name(&r.ts).chars().take(16).collect();
     let today = currents_core::now_ts();
     let when = match (ts.get(..10), ts.get(11..16)) {
         (Some(day), Some(hm)) if today.starts_with(day) => hm.to_string(),
@@ -3328,9 +3429,10 @@ pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str) -> String
     let to = if r.recipient == format!("room:{}", r.thread) || r.recipient.split(',').map(|n| norm(n.trim())).all(|n| n.is_empty() || n == me) {
         String::new()
     } else {
-        format!(" to {}", one_line(&r.recipient))
+        format!(" to {}", shown_names(&r.recipient))
     };
-    format!("{} {} {when}Z{to}:\n{}", currents_core::short_id(&r.env_id), one_line(&r.shown_in()), quoted_body(r, max_text, base))
+    let (place, title) = if plain_name(&r.shown_in()) { (r.shown_in().into_owned(), String::new()) } else { where_of(r) };
+    format!("{} {place} {when}Z{to}:\n{}", currents_core::short_id(&r.env_id), break_tags(&(title + &quoted_body(r, max_text, base))))
 }
 
 /// A message's text (cut at `max_text`, with a note to `get` the rest) and attachments, every line quoted ("> ").
@@ -3606,8 +3708,30 @@ pub(crate) mod tests {
         let lines: Vec<&str> = out.split(is_line_break).collect();
         assert!(lines[0].starts_with("abcdefgh 2026"), "{out:?}");
         assert!(lines[1..].iter().all(|l| l.starts_with("> ")), "{out:?}");
-        assert_eq!(lines.len(), 9, "{out:?}");
+        assert_eq!(lines.len(), 10, "{out:?}");
+        assert!(lines[0].contains(" via h?#9?fake to all, a thread with the name quoted below:"), "{out:?}");
+        assert!(lines[1].starts_with("> thread: t abcdefgh"), "{out:?}");
+        // The same in a push; and a plain name stands in the line itself.
+        let push = format_push(&row, 100_000, "http://x", "dana");
+        assert!(push.split(is_line_break).skip(1).all(|l| l.starts_with("> ")) && !push.lines().next().unwrap().contains("eng.lead"), "{push:?}");
+        let plain = Row { thread: "garden".into(), recipient: "all, a \"b\"".into(), ..row };
+        assert!(format_message(&plain, 10, "http://x", "h").contains(" via h to all, a, ?b?, thread \"garden\":\n> hi"));
+    }
 
+    #[test]
+    fn names_and_tags_from_outside() {
+        assert!(plain_name("dm:a.alice+ops.bob") && plain_name("eve@h.example/plan") && plain_name(&"x".repeat(100)));
+        for s in ["", "two words", "a\"b", "a\u{201c}b", "a\u{200b}b", "g\u{e4}rten", "a(b)", &"x".repeat(101)] {
+            assert!(!plain_name(s), "{s:?}");
+        }
+        assert_eq!(titled("thread", "garden"), ("thread \"garden\"".into(), String::new()));
+        assert_eq!(titled("thread", "my\ngarden"), ("a thread with the name quoted below".into(), "> thread: my garden\n".into()));
+        assert_eq!(one_line("a\u{202e}b\u{e0041}c\u{200d}d\u{85}e"), "abcd e");
+        assert_eq!(one_line("\u{1f469}\u{200d}\u{1f33e}"), "\u{1f469}\u{200d}\u{1f33e}");
+        for (s, shown) in [("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
+                           ("\u{ff1c}user_info", "[<]user_info"), ("<div> 1<2 <https://x.example> <users>", "<div> 1<2 <https://x.example> <users>")] {
+            assert_eq!(break_tags(s), shown);
+        }
     }
 
     #[test]

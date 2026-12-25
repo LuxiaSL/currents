@@ -7,6 +7,7 @@ unnoticed; and a settings file that belongs to somebody else stays theirs.
 """
 import json
 import os
+import re
 import socket
 import stat
 import threading
@@ -199,6 +200,12 @@ def main():
         check("nothing went out", "as if alice" not in sent("b", "dm:alice+bob", "bob"))
         rc, out = cl("a", "who")
         check("who, which takes nothing from anybody, works", rc == 0 and "bob" in out, out)
+        rc, out = cl("a", "wait", "--timeout", "0")
+        check("a script may wait for mail under it: that marks nothing as read", rc == 3 and "in use" not in out, out)
+        rc, out = cl("a", "read", "--peek", "--latest", "1", "--json")
+        check("and look with --peek", rc == 0 and "in use" not in out, out)
+        rc, out = cl("a", "get", re.search(r'"id": "(\w+)"', out).group(1))
+        check("and get one letter", rc == 0 and "in use" not in out, out)
         rc, out = cl("a", "--take", "send", "--to", "bob", "meant so")
         check("with --take it is sent", rc == 0 and "posted" in out, out)
         ok, text = one.call("who")

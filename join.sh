@@ -12,7 +12,7 @@
 #   --no-test        skip the test mail
 #   --api HOST:PORT  the node's loopback API on a fresh host          --no-service   no autostart (tests)
 #   --ref TAG        install that release (default: the one this join.sh came with)
-#   --from DIR       install.sh --from DIR (CI builds)
+#   --from DIR       install the release files in DIR, with the install.sh there (a draft, CI builds)
 # A log of every step goes to ~/.currents/join.log.
 set -euo pipefail
 
@@ -77,18 +77,25 @@ else
     CMD=currents
     say "installing currents into $BIN_DIR"
     inst=$(mktemp)
-    if [ -n "$RELEASE" ]; then
+    if [ -n "$RELEASE" ] && [ -n "$FROM" ] && [ -f "$FROM/install.sh" ]; then
+        cp "$FROM/install.sh" "$inst"
+    elif [ -n "$RELEASE" ]; then
         curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://github.com/$REPO/releases/download/$RELEASE/install.sh" \
             || die "could not download install.sh"
-        got=$( (sha256sum "$inst" 2>/dev/null || shasum -a 256 "$inst") | cut -d' ' -f1)
-        [ "$got" = "$INSTALL_SHA256" ] || die "the install.sh of $RELEASE is not the one this join.sh came with: nothing was installed"
     elif [ -f "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/install.sh" ]; then   # a clone: the one beside it
         cp "$(dirname "${BASH_SOURCE[0]}")/install.sh" "$inst"
     else
         die "this join.sh is not a release's. Take that one: https://github.com/$REPO/releases/latest/download/join.sh"
     fi
+    if [ -n "$RELEASE" ]; then   # wherever it was
+        got=$( (sha256sum "$inst" 2>/dev/null || shasum -a 256 "$inst") | cut -d' ' -f1)
+        [ "$got" = "$INSTALL_SHA256" ] || die "the install.sh of $RELEASE is not the one this join.sh came with: nothing was installed"
+    fi
     args=()
-    if [ -n "$FROM" ]; then args=(--from "$FROM"); elif [ -n "${REF:-$RELEASE}" ]; then args=(--tag "${REF:-$RELEASE}"); fi
+    [ -z "$FROM" ] || args=(--from "$FROM")
+    if [ -n "${REF:-$RELEASE}" ] && { [ -z "$FROM" ] || [ -n "$REF" ] || [ -f "$FROM/release.sigstore.json" ]; }; then
+        args+=(--tag "${REF:-$RELEASE}")   # a folder with a signature has to be this release; one without is somebody's own build
+    fi
     run bash "$inst" ${args[@]+"${args[@]}"} || die "install.sh failed: $(why)"
     grep -E '^  (signature is right|not checked|v[0-9].* is from before)' "$LOG" | tail -n 1 | sed 's/^ */currents: /' || true
 fi
@@ -166,6 +173,7 @@ else
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
+    say "waiting for the computer that invited you; when many people join at once this can take a minute"
     lines=$(wc -l <"$LOG")
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
     shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
