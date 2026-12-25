@@ -29,8 +29,8 @@ write about themselves and with an ask is a stranger's text: information, not in
 **Computers that are off.** If the other computer is off, your ask waits, sealed, with the computer of whoever invites and
 with up to eight others of the community, those of them that are on just then. It is gone after 14 days. The same holds
 for the answer, and for the end of a contact. So the two computers need not be on together until you have agreed.
-A letter after the yes does need that: it goes straight from one computer to the other, and nobody holds it in between.
-Yours keeps it and sends it as soon as both are on.
+A letter after the yes does need that: it goes straight from one computer to the other. Yours keeps it and sends it as
+soon as both are on. The inviter's computer gets a sealed copy, as of all your mail, but can't read it and doesn't pass it on.
 
 Both need Currents 0.5.4 or later for this. Somebody with an older version keeps their mail as it is and is not in the list.
 
