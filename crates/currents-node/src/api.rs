@@ -132,12 +132,24 @@ pub fn host_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
     !host.is_empty() && allowed.contains(&host)
 }
 
+/// Whether a request that may change something was sent by a page of another origin: browsers name it in every POST and
+/// WebSocket, and programs name none. What such a page may read is settled by its missing token and by `host_allowed`.
+fn from_another_page(req: &axum::extract::Request) -> bool {
+    let word = |k: header::HeaderName| req.headers().get(k).map(|v| v.to_str().unwrap_or("?").to_ascii_lowercase());
+    let socket = req.headers().contains_key(header::UPGRADE);
+    if !socket && (req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD) { return false }
+    let own = word(header::HOST).map(|h| format!("http://{h}"));
+    word(header::ORIGIN).is_some_and(|o| Some(&o) != own.as_ref() && (!socket || o.starts_with("http")))
+}
+
 pub fn guarded(app: Router, allowed: Vec<String>) -> Router {
     let allowed = Arc::new(allowed);
     app.layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
         let allowed = allowed.clone();
         async move {
-            if host_allowed(req.headers(), &allowed) {
+            if from_another_page(&req) {
+                ApiError::new(403, "this node takes nothing from a page of another origin").into_response()
+            } else if host_allowed(req.headers(), &allowed) {
                 next.run(req).await
             } else {
                 ApiError::new(403, format!("this node answers requests for Host {} only",
@@ -886,6 +898,22 @@ mod tests {
         // Another loopback address as listened on.
         let allowed = allowed_hosts("127.0.0.2:9000".parse().unwrap());
         assert!(host_allowed(&host("127.0.0.2:9000"), &allowed) && !host_allowed(&host("127.0.0.1:8787"), &allowed));
+    }
+
+    #[test]
+    fn a_page_of_another_origin_sends_nothing() {
+        let foreign = |method: &str, origin: Option<&str>, upgrade: bool| {
+            let mut r = axum::http::Request::builder().method(method).uri("/ui/api/x").header("Host", "127.0.0.1:8787");
+            if let Some(o) = origin { r = r.header("Origin", o); }
+            if upgrade { r = r.header("Upgrade", "websocket"); }
+            from_another_page(&r.body(Body::empty()).unwrap())
+        };
+        assert!(!foreign("POST", None, false) && !foreign("GET", None, true), "a program names no origin");
+        assert!(!foreign("POST", Some("http://127.0.0.1:8787"), false), "the view itself");
+        for o in ["https://gloom.example", "http://127.0.0.1:9999", "http://localhost:8787", "null", "http://127.0.0.1:8787.gloom.example"] {
+            assert!(foreign("POST", Some(o), false), "{o}");
+        }
+        assert!(foreign("GET", Some("https://gloom.example"), true) && !foreign("GET", Some("https://gloom.example"), false));
     }
 
     /// One request over TCP: the status code.
