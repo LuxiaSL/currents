@@ -3807,9 +3807,12 @@ def currents_waiting(ident, modes, quiet, waking=None):
 def notify_collect(ident, path, modes, seen=0, claims=None):
     # This agent's mail its settings per current keep, then posts in currents set to all while the notice has room.
     # CLAIMS (a list) gets each cursor move, the notify cursor's and the currents', so a notice not taken can be put
-    # back. Mail that doesn't wake (that_wake) is passed over: it stays unread.
-    msgs, more = notify_claim(ident, path, seen, claims)
-    msgs = that_wake(ident, [m for m in msgs if notify_keeps(m, ident["name"], modes)])
+    # back. Mail that doesn't wake (that_wake) is passed over: it stays unread. However much of it there is, what wakes
+    # behind it comes now.
+    msgs, more = [], True
+    while more and not msgs:
+        msgs, more = notify_claim(ident, path, seen, claims)
+        msgs = that_wake(ident, [m for m in msgs if notify_keeps(m, ident["name"], modes)])
     for current in sorted(r for r, mode in modes.items() if mode == "all"):
         if len(msgs) >= NOTIFY_MAX:
             break
