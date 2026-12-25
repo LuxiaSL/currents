@@ -76,8 +76,8 @@ const HELD_BYTES_FOR_ONE: i64 = 20 << 20;
 const HOLDERS: usize = 8;
 /// What comes with one answer: as many bytes, and at least one.
 const HANDED: usize = 1 << 20;
-/// The longest list that goes with the answer to a join.
-pub const MAX_HANDED: usize = 256 << 10;
+/// What goes with the answer to a join. Released nodes read 64 KB of that and fail with more, after the invite is spent.
+const MAX_HANDED: usize = 56 << 10;
 /// How many ids one request or answer names.
 const NAMED: usize = 2000;
 
@@ -510,6 +510,13 @@ fn open_list(node: &Node, id: &str, only: bool) -> Result<()> {
     if only { Ok(()) } else { follow(node) }
 }
 
+/// Whether the creator in the list's name is at the node that keeps it. Anybody can write "moss/plan" into a list of
+/// their own, and it would read as moss's.
+fn names_its_own(node: &Node, id: &str) -> bool {
+    let Some(creator) = creator_of(current_of(id)).filter(|_| valid_list(id)) else { return false };
+    node.members.read().unwrap().nodes.iter().any(|n| n.key == home_of(id) && n.covers(creator))
+}
+
 /// The list of `current` if that is for finding people only: kept here, or one this node is in.
 pub fn only_list(node: &Node, current: &str) -> Result<Option<String>> {
     if !current.contains('/') { return Ok(None); }
@@ -602,17 +609,19 @@ pub fn joined(node: &Node, tx: &Connection, current: &str, names: &[String], key
     Ok(())
 }
 
-/// What a node that has just joined gets with the answer: its pass and the list as it is now, if that is small.
+/// What a node that has just joined gets with the answer: its pass, and the list as it is now if that is small.
 pub fn for_newcomer(node: &Node, current: &str, key: &str) -> Option<Value> {
     let id = list_id(&me(node), current);
     if !group(&node.store.read(), &id).ok()?.is_some_and(|c| c.only) { return None; }
-    let r = serde_json::to_value(own_news(node, key, &id, 0, None).ok()?).ok()?;
-    (r.to_string().len() <= MAX_HANDED).then_some(r)
+    let mut r = own_news(node, key, &id, 0, None).ok()?;
+    if serde_json::to_vec(&r.list).ok()?.len() > MAX_HANDED { r.list = None; }
+    serde_json::to_value(r).ok()
 }
 
 /// The same, at the node that joined with node `from`.
 pub fn from_inviter(node: &Node, from: &str, current: &str, v: &Value) {
     let id = list_id(from, current);
+    if !names_its_own(node, &id) { return; }
     let r = serde_json::from_value::<Reply>(v.clone()).map_err(ApiError::from).and_then(|r| took(node, &id, true, false, r, &[]));
     if let Err(e) = r { tracing::warn!("people: the list that came with the invite: {}", e.message); }
 }
@@ -976,7 +985,12 @@ fn whole_list(key: &str) -> Result<(), ApiError> {
 
 fn own_news(node: &Node, key: &str, id: &str, have: u64, cards: Option<Vec<Card>>) -> Result<Reply, ApiError> {
     let no = || bad(403, "not in this current");
-    if group(&node.store.read(), id)?.is_none() {
+    let there = group(&node.store.read(), id)?;
+    if there.as_ref().is_some_and(|c| !c.only) && members_at(&node.store.read(), id, key)?.is_empty() {
+        // Perhaps added to the current just now.
+        follow(node)?;
+    }
+    if there.is_none() {
         // The first of its members who looks.
         if !valid_list(id) || !by_current(node, id)?.is_some_and(|w| w.iter().any(|(_, k)| k == key)) { return Err(no()); }
         open_list(node, id, false)?;
@@ -1039,7 +1053,7 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
             settle(node, &both, "yes")?;
             // A yes that could not be put to use here is none.
             let ok = is_contact(&node.store.read(), key, &from, &to)?;
-            return Ok(Reply::state(if ok { "yes" } else { "taken" }));
+            return Ok(Reply::state(if ok { "yes" } else { "waiting" }));
         }
         let old = asks(&db, "mine = 0 AND me = ? AND them = ? AND node = ?", params![to, from, key])?.pop();
         if let Some(old) = old.filter(|o| !card.open && (o.state == "waiting" || o.state == "no")) { return Ok(Reply::state(&old.state)); }
@@ -1189,7 +1203,7 @@ pub fn heard(node: &Node, peer: &PublicKey, versions: &BTreeMap<String, u64>) {
     for (id, v) in versions.iter().take(64) {
         if home_of(id) == mine || !valid_list(id) || have.get(id).is_some_and(|x| x >= v) { continue; }
         if !have.contains_key(id) {
-            if home_of(id) != key { continue; }
+            if home_of(id) != key || !names_its_own(node, id) { continue; }
             if !full && !accepted(id) {
                 if let Err(e) = offered(node, id, *v) { tracing::warn!("people: {e:#}"); }
                 continue;
@@ -1275,6 +1289,11 @@ fn take_page(node: &Node, id: &str, p: Page) -> Result<Vec<Place>> {
     Ok(o.into_iter().filter(|n| !known.iter().any(|k| k.node == n.node && norm(&k.name) == norm(&n.name))).map(|x| (norm(&x.name), x.node)).collect())
 }
 
+fn no_longer(node: &Node, id: &str, name: &str) {
+    news_notice(node, name, &format!("You are no longer in the list of the current {}, so nobody finds you there any more. Those you agreed with can \
+        still write to you, and you to them.", current_of(id)));
+}
+
 /// This node was put out of a current, or its owner took the creator's node off the trust file.
 fn leave(node: &Node, id: &str) -> Result<()> {
     {
@@ -1294,8 +1313,7 @@ fn leave(node: &Node, id: &str) -> Result<()> {
     };
     if let Some(pass) = was.and_then(|c| c.pass) {
         for a in here(node).iter().filter(|a| pass.covers(&a.name)) {
-            news_notice(node, &a.name, &format!("You are no longer in the list of the current {}, so nobody finds you there any more. Those you agreed with can \
-                still write to you, and you to them.", current_of(id)));
+            no_longer(node, id, &a.name);
         }
     }
     Ok(())
@@ -1396,12 +1414,18 @@ fn took(node: &Node, id: &str, own: bool, whole: bool, r: Reply, sent: &[(String
 
 /// Keeps the pass, and at the first one of a current for finding people tells its agents here that they are in it.
 fn welcome(node: &Node, pass: &Pass) -> Result<()> {
-    let first = {
+    let (first, before) = {
         let db = node.store.conn();
+        let before = group(&db, &pass.list)?.and_then(|c| c.pass);
         let first = db.execute("INSERT OR IGNORE INTO people_lists (grp) VALUES (?)", [&pass.list])? > 0;
         db.execute("UPDATE people_lists SET only = ?, pass = ? WHERE grp = ?", params![pass.only, serde_json::to_string(pass)?, pass.list])?;
-        first
+        (first, before)
     };
+    for name in before.iter().flat_map(|p| &p.names).filter(|n| !pass.covers(n)) {
+        // Others of this computer are still in it.
+        node.store.conn().execute("DELETE FROM people_cards WHERE grp = ? AND me = ?", [&pass.list, &norm(name)])?;
+        no_longer(node, &pass.list, name);
+    }
     if first && pass.only {
         let current = current_of(&pass.list);
         for a in here(node).iter().filter(|a| pass.covers(&a.name)) {
@@ -2685,6 +2709,9 @@ mod tests {
         assert!((1..=NEWS_THAT_WAKES).contains(&n), "{n} messages");
         assert!(told(&b, "bun").iter().all(|t| !t.contains("pickle/obey")));
         assert!(!accept(&b, &who(&b, "biscuit"), "pickle/nothing").unwrap());
+        // Nor does it offer one that reads as moss's.
+        heard(&b, &p.me(), &BTreeMap::from([(list_id(&me(&p), "moss/plan"), 5)]));
+        assert!(!accept(&b, &who(&b, "biscuit"), "moss/plan").unwrap());
         assert!(accept(&b, &who(&b, "biscuit"), "pickle/obey0").unwrap());
         assert_eq!(asks_for(&b, &id).unwrap().1, me(&p));
         fetch_list(&p, &b, &id);
@@ -2706,6 +2733,8 @@ mod tests {
         follow(&k).unwrap();
         for n in [&p, &b] { fetch(&k, n); }
         assert!(!pass(&b).covers("bun") && pass(&b).covers("biscuit"));
+        assert!(told(&b, "bun").iter().any(|t| t.contains("no longer in the list")));
+        assert!(!told(&b, "biscuit").iter().any(|t| t.contains("no longer in the list")));
         assert!(ask_to(&p, &b, Some(old.clone()), "bun", "pickle").error.is_some());
         assert_eq!(state(&ask_to(&p, &b, Some(old), "biscuit", "pickle")), "waiting", "its other name is as it was");
         // And no pass is good for ever.
@@ -2733,7 +2762,7 @@ mod tests {
     #[test]
     fn a_current_for_finding_people_shows_nobody_and_takes_no_posts() {
         let (k, p, b, _) = tidepool();
-        let post = p.current_send(&who(&p, "pickle"), "moss/tidepool", json!({ "text": "hello all" }), None).unwrap_err();
+        let post = p.current_send(&who(&p, "pickle"), "moss/tidepool", json!({ "text": "hello all" }), None).map(|_| ()).unwrap_err();
         assert!(post.message.contains("finding people only"), "{}", post.message);
         assert_eq!(p.current_op(&who(&p, "pickle"), &json!({ "op": "add", "current": "moss/tidepool", "members": ["zebra"] })).unwrap_err().status, 403);
         assert_eq!(k.current_op(&who(&k, "moss"), &json!({ "op": "add", "current": "moss/tidepool", "members": ["zebra"] })).unwrap_err().status, 404);

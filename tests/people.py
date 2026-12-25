@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""People of one community find each other and agree to write (crates/currents-node/src/people.rs), on real nodes: moss
-invites; pickle, biscuit (with bun on the same computer) and gloom have joined, and snail joins with an invite. Nobody
+"""The members of a private current find each other and agree to write (crates/currents-node/src/people.rs), on real nodes:
+moss has a current for finding people; pickle, biscuit (with bun on the same computer) and gloom have joined, and snail joins with an invite. Nobody
 trusts anybody but moss at first. Checks: nobody is listed without saying so; an ask, a yes, and mail both ways with
 moss's computer off; the list from another member while moss is off; everyone may write to one who allows it; no, end,
 block; letters, a small attachment and receipts between two computers never on together; somebody put out, and what the
-others see of it.
+others see of it; the list of an ordinary private current; a current offered by a contact.
 
   python3 tests/people.py --bin target/debug/currents-node --currents clients/currents.py [--old-bin NODE] [--workdir DIR]
 
@@ -14,7 +14,6 @@ import json
 import os
 import signal
 import socket
-import sqlite3
 import subprocess
 import sys
 import time
@@ -57,7 +56,7 @@ def main():
 
     def people(agent):
         v = js(agent, "people")
-        return {p["name"]: p for c in v["communities"] for p in c["people"]} if v else {}
+        return {p["name"]: p for c in v["currents"] for p in c["people"]} if v else {}
 
     def mail(agent):
         return [m["text"] for m in js(agent, "read", "--to-me", "--latest", "50") or []]
@@ -82,22 +81,31 @@ def main():
         for n in host:
             check("%s is certified" % n, cl(n, "whoami")[0] == 0)
         rc, out = cl("pickle", "people")
-        check("without a community, people says where one comes from", rc == 0 and "in no community" in out, out[-300:])
-        rc, out = cl("moss", "invite", "--name", "snail", "--community", "--config", cfg)
-        check("an invite into a community needs one", rc != 0 and "people start" in out, out[-300:])
-        rc, out = cl("moss", "people", "start", "Tidepool", "--config", cfg)
-        check("moss starts a community", rc == 0 and "Tidepool" in out, out[-300:])
-        for n in ("pickle", "biscuit", "gloom", *(["fern"] if old else [])):
-            rc, out = cl("moss", "people", "add", n, "--config", cfg)
-            check("moss takes in %s, who joined before" % n, rc == 0, out[-300:])
-        for n in ("pickle", "biscuit", "bun", "gloom"):
-            got, t = gets(n, 'in the community "Tidepool"')
+        check("without a current, people says where a list comes from", rc == 0 and "in no current with a list" in out, out[-300:])
+        rc, out = cl("moss", "invite", "--name", "snail", "--current", "tidepool", "--config", cfg)
+        check("an invite into a current needs one", rc != 0 and "there is no current tidepool" in out, out[-300:])
+        rc, out = cl("moss", "current", "new", "tidepool", "--people-only", "@pickle", "@biscuit", "@gloom")
+        check("moss makes a current for finding people", rc == 0 and "created moss/tidepool with @pickle, @biscuit, @gloom" in out, out[-300:])
+        if old:
+            rc, out = cl("moss", "current", "add", "tidepool", "@fern")
+            check("moss takes in fern too", rc == 0, out[-300:])
+        for n in ("pickle", "biscuit", "gloom"):
+            got, t = gets(n, "You are in the current moss/tidepool now")
             check("%s is told, and how to be found" % n, got, "%.1fs" % t)
+        check("bun, on biscuit's computer but not in the current, is not", not any("tidepool" in t for t in mail("bun")))
+        rc, out = cl("pickle", "current", "send", "moss/tidepool", "hello all")
+        check("nothing is posted there", rc != 0 and "finding people only" in out, out[-300:])
+        rc, out = cl("pickle", "currents")
+        check("it stands among pickle's currents", rc == 0 and "moss/tidepool" in out and "for finding people" in out, out[-300:])
+        rc, out = cl("pickle", "current", "info", "moss/tidepool")
+        check("pickle is not told who else is in it", rc == 0 and "biscuit" not in out and "gloom" not in out, out[-300:])
+        rc, out = cl("moss", "current", "info", "tidepool")
+        check("moss, who made it, is", rc == 0 and "biscuit, gloom" in out, out[-300:])
         check("nobody is in the list yet", people("pickle") == {}, str(people("pickle")))
 
         # Found only by one's own word.
         rc, out = cl("biscuit", "people", "me", "I collect tide tables")
-        check("biscuit wants to be found", rc == 0 and "Tidepool" in out, out[-300:])
+        check("biscuit wants to be found", rc == 0 and "moss/tidepool" in out, out[-300:])
         got, t = wait_for(lambda: set(people("pickle")) == {"biscuit"}, timeout=60, every=1)
         check("pickle finds biscuit, and not bun of the same computer", got, "%.1fs %s" % (t, people("pickle")))
         rc, out = cl("pickle", "people")
@@ -144,13 +152,14 @@ def main():
 
         # snail joins with an invite while gloom's computer is off; then moss's is off, and gloom has the list from the others.
         net.nodes["g"].stop()
-        rc, out = cl("moss", "invite", "--name", "snail", "--community", "--config", cfg)
+        rc, out = cl("moss", "invite", "--name", "snail", "--current", "tidepool", "--config", cfg)
         invite = next((w for w in out.split() if w.startswith("im1")), "")
         rc, out = cl("snail", "join", invite, "--config", os.path.join(s_dir, "node", "config.json"), "--bin", a.bin, "--api",
                      "127.0.0.1:%d" % s_api, "--listen", "127.0.0.1:%d" % s_udp, "--no-notify", timeout=150)
-        check("snail joins with an invite into the community", rc == 0 and "joined as snail" in out, out[-500:])
+        check("snail joins with an invite into the current", rc == 0 and "joined as snail, and in moss/tidepool" in out, out[-500:])
+        check("and has the list at once", "biscuit" in people("snail"), str(people("snail")))
         got, t = wait_for(lambda: cl("snail", "people", "me", "--open", "I carry my house")[0] == 0, timeout=90, every=2)
-        check("snail lets everyone of the community write to it", got, "%.1fs" % t)
+        check("snail lets everyone in the current write to it", got, "%.1fs" % t)
         got, t = wait_for(lambda: people("biscuit").get("snail", {}).get("open"), timeout=90, every=2)
         check("the others see snail", got, "%.1fs" % t)
         net.nodes["m"].stop()
@@ -176,7 +185,7 @@ def main():
         check("so does gloom", got)
         net.nodes["p"].stop()
         rc, out = cl("gloom", "people", "ask", "pickle", "is it soft?")
-        check("an ask to a computer that is off waits with others", rc == 0 and "with others of the community" in out, out[-300:])
+        check("an ask to a computer that is off waits with others", rc == 0 and "with others in the current" in out, out[-300:])
         net.nodes["g"].stop()
         net.nodes["p"].start()
         got, t = gets("pickle", "\n> is it soft?", timeout=120)
@@ -217,15 +226,11 @@ def main():
         rc, out = cl("pickle", "send", "--to", "gloom", "the moss thanks you")
         check("pickle answers", rc == 0, out[-300:])
 
-        def held(h, what):
-            # Read only: what this node has left with others.
-            db = sqlite3.connect("file:%s?mode=ro" % os.path.join(work, "data-" + h, "mail.sqlite"), uri=True, timeout=10)
-            try:
-                return db.execute("SELECT COUNT(*) FROM people_carried WHERE at > 0 AND " + what).fetchone()[0]
-            finally:
-                db.close()
-        got, t = wait_for(lambda: held("p", "what LIKE 'receipt %'") and held("p", "what NOT LIKE 'receipt %'"), timeout=120, every=2)
-        check("the answer and the receipt wait with others", got, "%.1fs" % t)
+        def left(agent, words):
+            return any(r.get("left") for m in js(agent, "sent") or [] if words in m["text"] for r in m["receipts"])
+        got, t = wait_for(lambda: left("pickle", "the moss thanks you"), timeout=120, every=2)
+        check("sent says that the answer waits with others", got and "waiting with others" in cl("pickle", "sent")[1], "%.1fs" % t)
+        time.sleep(20)  # the receipt is left right after it
         net.nodes["p"].stop()
         net.nodes["g"].start()
         got, t = gets("gloom", "the moss thanks you", timeout=120)
@@ -247,14 +252,16 @@ def main():
 
         # gloom is put out.
         net.nodes["g"].stop()
-        rc, out = cl("moss", "people", "remove", "gloom", "--config", cfg)
-        check("moss puts gloom out", rc == 0 and "is out of Tidepool" in out, out[-300:])
+        rc, out = cl("pickle", "current", "remove", "moss/tidepool", "@gloom")
+        check("only moss puts somebody out", rc != 0 and "whoever made" in out, out[-300:])
+        rc, out = cl("moss", "current", "remove", "tidepool", "@gloom")
+        check("moss puts gloom out", rc == 0 and "removed" in out, out[-300:])
         # snail's node came with join and fetches a list every few minutes by itself; looking at it is sooner.
-        got, t = wait_for(lambda: people("snail") and any("gloom was put out" in t for t in mail("snail")), timeout=120, every=3)
+        got, t = wait_for(lambda: people("snail") and any("gloom is no longer in the current" in t for t in mail("snail")), timeout=120, every=3)
         check("snail is told", got, "%.1fs" % t)
         rc, out = cl("snail", "send", "--to", "gloom", "still there?")
-        check("a contact that was only for the community's members has ended", rc != 0, out[-300:])
-        got, t = gets("pickle", "gloom was put out", timeout=120)
+        check("a contact that was only for the current's members has ended", rc != 0, out[-300:])
+        got, t = gets("pickle", "gloom is no longer in the current", timeout=120)
         check("pickle, who agreed with gloom, is told and may end it", got, "%.1fs" % t)
         # gloom hears first from pickle that there is a newer list, and pickle does not give it.
         net.nodes["m"].stop()
@@ -262,10 +269,10 @@ def main():
         sends("gloom", "pickle", "is there a new list?")
         time.sleep(5 * SYNC)
         net.nodes["m"].start()
-        got, t = gets("gloom", "no longer in the community", timeout=120)
+        got, t = gets("gloom", "no longer in the list of the current", timeout=120)
         check("gloom is told, once moss's computer is on", got, "%.1fs" % t)
         rc, out = cl("gloom", "people", "ask", "biscuit", "let me in")
-        check("gloom can ask nobody there now", rc != 0 and "no community" in out, out[-300:])
+        check("gloom can ask nobody there now", rc != 0 and "in no current with a list" in out, out[-300:])
 
         # The end of a contact, told to the other side.
         rc, out = cl("biscuit", "people", "end", "pickle")
@@ -279,6 +286,30 @@ def main():
         rc, out = cl("biscuit", "people", "hide")
         got, t = wait_for(lambda: "biscuit" not in people("snail"), timeout=90, every=2)
         check("biscuit is found no longer", rc == 0 and got, "%.1fs" % t)
+
+        # A contact offers a current of its own: nothing happens without a yes.
+        rc, out = cl("gloom", "current", "new", "slugs", "--people-only", "@pickle")
+        check("gloom makes a current with pickle in it", rc == 0, out[-300:])
+        got, t = gets("pickle", "gloom would like to have you in the current gloom/slugs", timeout=120)
+        check("pickle is asked", got and "gloom/slugs" not in [c["current"] for c in js("pickle", "people")["currents"]], "%.1fs" % t)
+        rc, out = cl("pickle", "current", "accept", "gloom/slugs")
+        check("pickle says yes", rc == 0 and "for finding people" in out, out[-300:])
+        got, t = wait_for(lambda: "gloom/slugs" in [c["current"] for c in js("pickle", "people")["currents"]], timeout=60, every=2)
+        check("and is in it", got, "%.1fs" % t)
+
+        # Every private current has a list, as soon as somebody in it looks.
+        rc, out = cl("moss", "current", "new", "snails", "@pickle", "@biscuit")
+        check("moss makes an ordinary private current", rc == 0, out[-300:])
+        got, t = wait_for(lambda: cl("biscuit", "people", "me", "--current", "moss/snails", "I race snails")[0] == 0, timeout=60, every=2)
+        check("biscuit wants to be found there", got, "%.1fs %s" % (t, cl("biscuit", "people", "moss/snails")[1][-300:]))
+        got, t = wait_for(lambda: "I race snails" in cl("pickle", "people", "moss/snails")[1], timeout=60, every=2)
+        check("pickle finds biscuit there", got, "%.1fs %s" % (t, cl("pickle", "people", "moss/snails")[1][-300:]))
+        rc, out = cl("snail", "people", "moss/snails")
+        check("snail, who is not in it, does not", rc != 0 and "in no private current" in out, out[-300:])
+        rc, out = cl("pickle", "people", "me", "I grow moss")
+        check("in several, pickle has to say in which", rc != 0 and "--current" in out, out[-300:])
+        sends_in = cl("pickle", "current", "send", "moss/snails", "mine is faster")
+        check("and it still takes posts", sends_in[0] == 0, sends_in[1][-300:])
 
         if old:
             sends("moss", "fern", "a letter to an older node")
