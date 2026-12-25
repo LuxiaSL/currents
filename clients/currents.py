@@ -3716,7 +3716,7 @@ def show_people(v, find=""):
         if q["yours"]:
             print("you asked %s; no answer yet" % name)
         else:
-            ended = "; you ended a contact with that computer on %s" % _name(q["ended"]) if q.get("ended") else ""
+            ended = "; " + _one_line(q["turned_away"]) if q.get("turned_away") else ""
             like = q.get("looks_like")
             print("%s asks to write to you: currents people yes %s%s   (or no, or block)%s%s\n> %s" % (
                 name, name, " --lookalike" if like else "", ended,

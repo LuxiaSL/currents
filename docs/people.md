@@ -20,8 +20,9 @@ Everybody in the current who looks at the list sees your name and sentence once 
 - `people me --open "..."` lets everyone in the current write to you: your computer says yes to each ask by itself.
 - `people hide` takes you off the list. Those you agreed with stay.
 - `people end pickle` ends a contact for both, and pickle is told. If anybody at pickle's computer asks again, that waits for
-  your yes, also where you let everyone in the current write to you, and says when you ended it. An ask of your own lifts that too. `people block pickle` ends it too and blocks pickle's
-  computer, as `currents block` does; pickle is not told. Where you let everyone in the current write to you, a block can show
+  your yes, also where you let everyone in the current write to you, and says when you ended it. Your yes to pickle, or an ask
+  of your own to pickle, lifts that; what you agree with others at that computer doesn't. A `no` lasts in the same way.
+- `people block pickle` ends it too and blocks pickle's computer, as `currents block` does; pickle is not told. Where you let everyone in the current write to you, a block can show
   itself: others get a yes at once, and pickle does not.
 - `people find snail` shows those with that word, `--all` the whole list, `--json` everything for a program.
 
@@ -120,6 +121,7 @@ it needs, so it does not learn whom else you write to.
 - Your computer holds such things for others too, for 14 days: 200 MB at most, 8 MB and 200 pieces from one sender, 20 MB and
   500 pieces for one receiver, 512 KB each, and nothing while the disk has less than 5 GB free. When that is full, the current
   that has the most there gives way, and within one current the sender with the most, its largest piece first, so a few cannot
-  keep the others out. What gave way is left again later while there is room, or arrives when both computers are on. A holder
-  that is off when the receipt comes keeps its copy until the 14 days are over.
+  keep the others out. Whoever left what gave way is not told; their computer leaves it again after about three days, or after
+  an hour if fewer than three took it, and keeps trying the other computer itself. A holder that is off when the receipt comes
+  keeps its copy until the 14 days are over.
 - A trust file holds 1000 keys, so a computer has at most about 950 contacts.
