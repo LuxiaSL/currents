@@ -5906,7 +5906,7 @@ def cmd_notify_status(a):
         wakes, why, do = wake_state(key, name, book)
         program = key.partition(":")[0]
         what = {"pi": "a Pi session", "antigravity": "an Antigravity conversation"}.get(program) or session_words(book, key)
-        if not wakes and program == "claude-code" and not session_runs(book, key):
+        if program == "claude-code" and not session_runs(book, key):  # also while its waiter is still ending
             wakes, why, do = False, "the session has ended; mail waits until it is resumed", ""
         state = "new mail wakes it" if wakes else "new mail does not wake it" if wakes is False else "new mail wakes it when its turn ends"
         print("%s, %s: %s%s" % (_one_line(name), what, state, (" (%s)" if wakes else ": %s") % _one_line(why) if why else ""))
@@ -6078,6 +6078,9 @@ def cmd_notify_hook(a):
     kind = event.get("hook_event_name")
     try:
         sid = str(event.get("session_id") or "")
+        named = os.environ.get("CLAUDE_PID") or ""
+        if kind in ("SessionStart", "Stop") and named.isdigit() and not proc_start(int(named)):
+            return  # Claude Code ended before this hook began (`claude -p`): nobody is left to wake
         key, pid = "claude-code:" + (sid if _SESSION_ID.fullmatch(sid) else "unknown-session"), claude_pid()
         with Book() as book:
             seen_session(book, key, pid, goes_on=event.get("source") == "clear")
@@ -6174,6 +6177,13 @@ def notify_other_programs(ident):
             sys.stderr.write("currents: could not set up %s: %s\nThen run: currents --as %s notify on %s\n" % (
                 program, e, ident["name"], program))
     return done
+
+
+def cmd_notify_others(a):
+    # For join.sh on a computer that has joined already: what join does for Pi and Antigravity.
+    name = a.as_ or main_name()
+    if name and not notify_is_off(name):
+        notify_other_programs({"name": name})
 
 
 def join_notify(a, ident):
@@ -6949,6 +6959,8 @@ def main():
     p.set_defaults(fn=cmd_notify_status)
     p = nsub.add_parser("keep", help="the job that keeps attached sessions' waiters running (attach sets it up)")
     p.set_defaults(fn=cmd_notify_keep)
+    p = nsub.add_parser("others", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_notify_others)
     p = nsub.add_parser("claude-folders", help=argparse.SUPPRESS)
     p.set_defaults(fn=lambda a: print("\n".join(claude_dirs())))
     p = nsub.add_parser("install", help="hooks so new mail reaches your agent (join installs claude-code by default)")
