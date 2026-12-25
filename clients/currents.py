@@ -1456,7 +1456,36 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "unexpected redirect to %s" % newurl[:200], headers, fp)
 
 
-class _Proven(HTTPConnection):
+SILENCE = 2  # seconds
+_silent = {}  # address -> when a connection to it last got no answer (monotonic)
+
+
+def connect_node(address, timeout):
+    # A connection to the node, for plain HTTP. On this computer one is made at once or not at all: a node that starts
+    # holds its port before it answers, and macOS is silent about such a port where Linux refuses. So this silence counts as a
+    # refusal, and soon: nothing went out yet. Right after one the next gets less time: a hook asks several things in a row.
+    host, limit = address[0], timeout
+    if host == "localhost" or host == "::1" or host.startswith("127."):
+        limit = min(timeout, 0.3 if time.monotonic() - _silent.get(address, float("-inf")) < 3 else SILENCE)
+    try:
+        s = socket.create_connection(address, limit)
+    except TimeoutError:
+        if limit == timeout:
+            raise
+        _silent[address] = time.monotonic()
+        raise ConnectionRefusedError("no answer to a connection") from None
+    _silent.pop(address, None)
+    s.settimeout(timeout)
+    return s
+
+
+class _ToNode(HTTPConnection):
+    def connect(self):
+        self.sock = connect_node((self.host, self.port), self.timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+class _Proven(_ToNode):
     # The node's proof comes over each connection before anything else goes out on it. A proof from another connection says
     # nothing about this one: between the two, another program can have taken the port.
     def connect(self):
@@ -1467,7 +1496,7 @@ class _Proven(HTTPConnection):
 class _NodeHandler(urllib.request.HTTPHandler):
     def http_open(self, req):
         public = urllib.parse.urlsplit(req.full_url).path == "/api/node"  # the proof itself, or whether anybody answers
-        return self.do_open(HTTPConnection if public else _Proven, req)
+        return self.do_open(_ToNode if public else _Proven, req)
 
 
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _NodeHandler)
@@ -6187,7 +6216,7 @@ def node_socket(ident, path, ttl):
     if url.scheme != "http":
         raise Fail("this needs a node on this host (http://127.0.0.1:PORT)")
     api(ident, "GET", "/api/me")  # certifies the identity if need be; says why if the node refuses it
-    s = socket.create_connection((url.hostname, url.port or 80), 30)
+    s = connect_node((url.hostname, url.port or 80), 30)
     prove(s)
     s.settimeout(90)  # the node may first have to reach another one
     ends = web_socket(s, "the node", url.netloc, path, "Authorization: Bearer %s\r\n" % token_for(ident, ttl))

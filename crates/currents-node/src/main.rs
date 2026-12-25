@@ -94,7 +94,9 @@ fn revoke(path: &Path, name: &str) -> Result<()> {
     let st = currents_core::statement(node::REVOKE_REQUEST, Some(&cfg.members()?.network), &[name, &fmt_key(&seed.public()), &ts]);
     let body = serde_json::json!({ "name": name, "ts": ts, "sig": currents_core::b64u(&seed.sign(&st)) }).to_string();
     let addr = cfg.api_listen.replace("localhost:", "127.0.0.1:");
-    let mut conn = std::net::TcpStream::connect(&addr).with_context(|| format!("connecting to the node at {addr} (is it running?)"))?;
+    let at = loopback(&cfg.api_listen, "api_listen")?;
+    // A limit, as macOS says nothing while a node that starts holds its port.
+    let mut conn = std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_secs(15)).with_context(|| format!("connecting to the node at {addr} (is it running?)"))?;
     write!(conn, "POST /api/revocations HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
                   Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
     let mut resp = String::new();
@@ -154,7 +156,7 @@ async fn run(path: &Path) -> Result<()> {
     let listen = loopback(&cfg.api_listen, "api_listen")?;
     let ui_listen = cfg.ui_listen.as_deref().map(|a| loopback(a, "ui_listen")).transpose()?;
     let mut tries = if restart::count() > 0 { 100 } else { 0 };
-    // Ours from here on, but open only once the node can answer: until then a client is refused and knows to wait.
+    // Ours from here on, but open only once the node can answer: until then no client gets a connection.
     let reserved = loop {
         match port::reserve(listen) {
             // The program before this one is just ending.

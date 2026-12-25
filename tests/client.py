@@ -2498,6 +2498,38 @@ def restarting():
         said, _ = fails()
         assert "does not prove" in said and len(posts) == 2, (said, posts)
         down()
+        # A node that starts holds its port before it opens it: refused, or on macOS silence. That is said soon either way.
+        with socket.socket() as held:
+            if os.name != "nt":
+                held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as the node; connections of before may still close
+            held.bind(("127.0.0.1", port))
+            im.REFUSED_WAIT = 0
+            said, took = fails()
+            assert "cannot reach" in said and "may be restarting" in said and took < 5, (said, took)
+        # Silence as on macOS, on every system: a command waits and sends once, and a hook's requests in a row are soon over.
+        create, opens = socket.create_connection, time.monotonic() + 3
+
+        def silence(address, timeout, *more):
+            if time.monotonic() < opens:
+                time.sleep(min(timeout, max(0, opens - time.monotonic())))
+                raise TimeoutError("timed out")
+            return create(address, timeout, *more)
+        im._silent.clear()
+        up(impostor=False)
+        n = len(posts)
+        try:
+            socket.create_connection, im.REFUSED_WAIT = silence, 30
+            assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == n + 1, posts
+            assert time.monotonic() - opens < 3
+            im.REFUSED_WAIT, opens, t = 0, time.monotonic() + 60, time.monotonic()
+            for _ in range(5):
+                assert "no answer to a connection" in fails()[0]
+            assert time.monotonic() - t < 6 and len(posts) == n + 1, (time.monotonic() - t, posts)
+        finally:
+            socket.create_connection, im.REFUSED_WAIT = create, 30
+        posts.pop()
+        im._silent.clear()
+        down()
         # The same between two requests, when nothing was refused and the node had proved its key a moment ago.
         up(impostor=False)
         im._node_info.clear()
