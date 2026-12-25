@@ -2225,6 +2225,20 @@ impl Store {
         Ok(senders.iter().any(|s| currents_core::addr::same(s, name)))
     }
 
+    /// Whether the agent `sub` has a message in `thread` that everyone may read.
+    pub fn wrote_openly(&self, thread: &str, sub: &str) -> Result<bool> {
+        Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members')",
+                                 [thread, sub], |r| r.get(0))?)
+    }
+
+    /// The ids of all currents with membership events here, for this node's own use: who may know of one is not looked at.
+    pub fn currents_with_events(&self) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT DISTINCT thread FROM messages WHERE kind = 'event'")?;
+        let ids = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
     pub fn mark_read(&self, viewer: &Caller, thread: &str, id: i64) -> Result<()> {
         let db = self.conn();
         db.execute("INSERT INTO room_reads (viewer, thread, last_id) VALUES (?, ?, ?) ON CONFLICT(viewer, thread) \

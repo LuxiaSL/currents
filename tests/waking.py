@@ -273,6 +273,12 @@ def main():
         check("one session's off leaves the hooks to the others", rc == 0 and hooked(work_dir) and "turned off" in status("alice.plan"), out)
         rc, out = cl("notify", "on")
         check("outside a session, notify on asks for the program", rc == 1 and "name the program" in out, out)
+        rc, out = cl("--as", "alice", "notify", "on", "claude-code")
+        check("and takes it: Claude Code", rc == 0 and hooked(work_dir) and "new mail for alice" in out, out)
+        rc, out = cl("--as", "alice", "notify", "on", "pi")
+        check("Pi", rc == 0 and "name the program" not in out, out)
+        rc, out = cl("--as", "alice", "notify", "on", "codex")
+        check("Codex, which needs the thread", rc == 1 and "name the thread" in out, out)
 
         if a.job or os.environ.get("CI"):
             label = "org.currents.test-%d" % os.getpid()

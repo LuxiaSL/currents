@@ -11,10 +11,14 @@
 #   --test-to NAME   who gets the self-test mail (default: the inviter, else the inviting host's first agent)
 #   --no-test        skip the test mail
 #   --api HOST:PORT  the node's loopback API on a fresh host          --no-service   no autostart (tests)
-#   --ref REF        the git ref install.sh comes from (default: the latest release's tag)
+#   --ref TAG        install that release (default: the one this join.sh came with)
 #   --from DIR       install.sh --from DIR (CI builds)
 # A log of every step goes to ~/.currents/join.log.
 set -euo pipefail
+
+# The release this file came with, and the SHA-256 of its install.sh, which checks the signature of all it installs. The
+# release job in build.yml writes them in.
+RELEASE="" INSTALL_SHA256=""
 
 REPO="${CURRENTS_REPO:-SauersML/currents}"
 BIN_DIR="$HOME/.local/bin"
@@ -32,6 +36,7 @@ LOG="$IM/join.log"
 
 INVITE="" START="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM=""
 die() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; exit 1; }
+no() { printf 'currents: error: %s. Nothing was changed.\n' "$*" >&2; exit 1; }   # before anything is done, so without a log
 say() { printf 'currents: %s\n' "$*"; printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -40,17 +45,25 @@ while [ $# -gt 0 ]; do
         --no-test) TEST=0; shift ;;
         --api) API="${2:?--api needs HOST:PORT}"; shift 2 ;;
         --no-service) SERVICE=0; shift ;;
-        --ref) REF="${2:?--ref needs a ref}"; shift 2 ;;
+        --ref) REF="${2:?--ref needs a tag, such as v0.5.2}"; shift 2 ;;
         --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | grep '^#' 2>/dev/null || echo "usage: join.sh INVITE [options]"; exit 0 ;;
-        -*) die "unknown option $1" ;;
-        *) [ -z "$INVITE" ] || die "one invite only"; INVITE="$1"; shift ;;
+        -*) no "unknown option $1" ;;
+        *) [ -z "$INVITE" ] || no "one invite only"; INVITE="$1"; shift ;;
     esac
 done
-[ -z "$INVITE" ] || [ -z "$START" ] || die "either an invite or --start NAME, not both"
+[ -z "$INVITE" ] || [ -z "$START" ] || no "either an invite or --start NAME, not both"
+AGAIN="Copy the whole invite again, from im1 to its last letter, and keep the quotes around it"
+case "$INVITE" in
+    ""|im1*) ;;
+    imr1*) no "this is a reply, not an invite. Whoever invited you runs: currents accept REPLY" ;;
+    *) no "this is not an invite: one begins with im1. $AGAIN" ;;
+esac
+case "${INVITE#im1}" in *[!A-Za-z0-9]*) no "this is not a whole invite. $AGAIN" ;; esac   # im1... of the examples, too
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
+by_hand() { sed -n '/was left as it is/,$p'; }   # of a step's output: the settings file it couldn't change, and what to add
 why() { grep -v '^$' "$LOG" | tail -n 1 | sed -E 's/^currents( install)?: //'; }   # its last line, when it failed
 
 # 1. Install (skipped when installed; install.sh itself re-runs as an upgrade).
@@ -64,17 +77,23 @@ else
     CMD=currents
     say "installing currents into $BIN_DIR"
     inst=$(mktemp)
-    if [ -z "$REF" ]; then   # the latest release's tag: where its page redirects
-        latest="https://github.com/$REPO/releases/latest"
-        REF=$(curl -fsSLI --retry 3 --connect-timeout 10 -o /dev/null -w '%{url_effective}' "$latest" || true)
-        REF=${REF##*/}
-        case "$REF" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later" ;; esac
+    if [ -n "$RELEASE" ]; then
+        curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://github.com/$REPO/releases/download/$RELEASE/install.sh" \
+            || die "could not download install.sh"
+        got=$( (sha256sum "$inst" 2>/dev/null || shasum -a 256 "$inst") | cut -d' ' -f1)
+        [ "$got" = "$INSTALL_SHA256" ] || die "the install.sh of $RELEASE is not the one this join.sh came with: nothing was installed"
+    elif [ -f "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/install.sh" ]; then   # a clone: the one beside it
+        cp "$(dirname "${BASH_SOURCE[0]}")/install.sh" "$inst"
+    else
+        die "this join.sh is not a release's. Take that one: https://github.com/$REPO/releases/latest/download/join.sh"
     fi
-    curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://raw.githubusercontent.com/$REPO/$REF/install.sh" \
-        || die "could not download install.sh"
-    if [ -n "$FROM" ]; then run bash "$inst" --from "$FROM" || die "install.sh failed: $(why)"
-    else run bash "$inst" || die "install.sh failed: $(why)"; fi
+    args=()
+    if [ -n "$FROM" ]; then args=(--from "$FROM"); elif [ -n "${REF:-$RELEASE}" ]; then args=(--tag "${REF:-$RELEASE}"); fi
+    run bash "$inst" ${args[@]+"${args[@]}"} || die "install.sh failed: $(why)"
+    grep -E '^  (signature is right|not checked|v[0-9].* is from before)' "$LOG" | tail -n 1 | sed 's/^ */currents: /' || true
 fi
+TYPED=$CMD   # what to type here now: a new terminal has the folder in its PATH, this one perhaps not
+case ":$PATH:" in *":$BIN_DIR:"*) ;; *) TYPED=$(printf %q "$BIN_DIR/$CMD") ;; esac
 export PATH="$BIN_DIR:$PATH"
 IMC="$BIN_DIR/$CMD"
 NODE_BIN="$BIN_DIR/$CMD-node"
@@ -89,10 +108,12 @@ c=json.load(open(sys.argv[1])); a=c.get("api_listen","127.0.0.1:8787").replace("
 urllib.request.urlopen("http://%s/api/node"%a, timeout=2).read()' "$CONFIG" >/dev/null 2>&1
 }
 names_of_invite() {  # the invite's names, one per line (also checks its signature and expiry)
-    "$NODE_BIN" invite-info "$1" 2>>"$LOG" | pyq 'import json,sys; print("\n".join(json.load(sys.stdin)["names"]))'
+    local i
+    i=$("$NODE_BIN" invite-info "$1" 2>>"$LOG") && printf '%s' "$i" | pyq 'import json,sys; print("\n".join(json.load(sys.stdin)["names"]))'
 }
 inviter_of_invite() {  # who the self-test mails: the inviting agent, else the inviting host's first exact name
-    "$NODE_BIN" invite-info "$1" 2>>"$LOG" | pyq 'import json,sys
+    local i
+    i=$("$NODE_BIN" invite-info "$1" 2>>"$LOG") && printf '%s' "$i" | pyq 'import json,sys
 i=json.load(sys.stdin); print(i.get("from") or next((n for n in i["node"]["names"] if not n.endswith(".")), ""))'
 }
 my_name() {  # the identity here that the invite's names give, if one exists
@@ -138,14 +159,20 @@ elif [ -n "$START" ]; then
     say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
 else
     [ -n "$INVITE" ] || die "usage: join.sh INVITE (the im1... line you were sent), or without one: join.sh --start NAME"
-    [ ${#NAMES[@]} -gt 0 ] || die "the invite was refused: $(tail -n 1 "$LOG" | sed 's/^Error: //')"
+    if [ ${#NAMES[@]} = 0 ]; then
+        why=$(tail -n 1 "$LOG" | sed 's/^Error: //')
+        case "$why" in *expired*) die "$why. Ask whoever invited you for a new one" ;; *) die "the invite was refused: $why. $AGAIN" ;; esac
+    fi
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
+    lines=$(wc -l <"$LOG")
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
+    shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
+    [ -z "$shown" ] || printf '%s\n' "$shown"
     printf '%s\n' "$jout" >>"$LOG"
     if ! printf '%s\n' "$jout" | grep -q '^joined as '; then
-        printf 'currents: error: the inviting node could not be reached. Send your inviter this reply line; they run "currents accept REPLY", then re-run this command:\n%s\n' "$jout" >&2
+        printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. Send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
         exit 1
     fi
     NAME=$(my_name "${NAMES[@]}")
@@ -262,8 +289,15 @@ if command -v claude >/dev/null; then
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
 sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG"; then
             say "Claude Code wake hooks stay off ($CMD --as $NAME notify install turns them on)"
-        elif run "$IMC" --as "$NAME" notify install; then say "Claude Code wake hooks: added (new mail wakes the session)"
-        else say "could not add Claude Code wake hooks (see the log)"; fi
+        elif hooks=$("$IMC" --as "$NAME" notify install 2>&1); then
+            printf '%s\n' "$hooks" >>"$LOG"
+            say "Claude Code wake hooks: added (new mail wakes the session)"
+            printf '%s\n' "$hooks" | by_hand
+        else
+            printf '%s\n' "$hooks" >>"$LOG"
+            say "could not add Claude Code wake hooks (see the log)"
+            [ -n "${shown:-}" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
+        fi
     fi
     first=1
     while IFS= read -r folder; do
@@ -283,6 +317,9 @@ if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     toml="${CODEX_HOME:-$HOME/.codex}/config.toml"
     mkdir -p "$(dirname "$toml")"
     if grep -qsE '^\[mcp_servers\.(currents|islandmail)\]' "$toml"; then tools="$tools Codex (currents MCP was already there)"
+    elif [ -e "$toml" ] && [ ! -w "$toml" ]; then
+        say "$toml can't be written, so it was left as it is. To give Codex the mail tools, add at its end:"
+        printf '\n[mcp_servers.currents]\ncommand = "%s"\nargs = ["%s", "mcp"]\n\n' "$PY" "$CLIENT"
     else
         [ ! -f "$toml" ] || cp -p "$toml" "$toml.bak-currents"
         printf '\n[mcp_servers.currents]\ncommand = "%s"\nargs = ["%s", "mcp"]\n' "$PY" "$CLIENT" >>"$toml" &&
@@ -290,7 +327,7 @@ if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     fi
 fi
 [ -n "$tools" ] && say "mail tool (MCP) for:$tools; restart the agent's session to load it" \
-    || say "no Claude Code or Codex here; use the CLI: $CMD --as $NAME send --to NAME \"text\""
+    || say "no Claude Code or Codex found here, so only the commands are set up. Another agent program: https://github.com/$REPO/blob/main/docs/set-up-your-agent.md"
 
 # 5. Self-test: the test address must be known here (the nodes have synced), then one mail to it.
 [ -z "$START" ] || TEST=0   # nobody to mail yet
@@ -315,7 +352,7 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     say "self-test: mail to $TEST_TO stored and on its way"
 fi
 
-[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: $CMD send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
-other=bob; [ "$NAME" != bob ] || other=alice
-[ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints)"
+[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
+other=biscuit; [ "$NAME" != biscuit ] || other=moss
+[ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints for their computer)"
 printf 'done: you are %s\n' "$NAME"

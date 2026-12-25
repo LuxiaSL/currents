@@ -9,6 +9,11 @@ on:
   schedule:
     - cron: "23 8 * * *"
   workflow_dispatch:
+    inputs:
+      pack:
+        description: "Also pack and sign the files as for a release, as a trial: kept as an artifact of this run, no release"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -127,9 +132,16 @@ jobs:
           host_python=$(command -v python3 || command -v python)
           "$host_python" -m venv "$RUNNER_TEMP/mail-test"
           if [ -d "$RUNNER_TEMP/mail-test/Scripts" ]; then py="$RUNNER_TEMP/mail-test/Scripts/python"; else py="$RUNNER_TEMP/mail-test/bin/python"; fi
-          "$py" -m pip install -r clients/requirements.txt 'websockets>=12,<17'
+          "$py" -m pip install -r clients/requirements.txt
+          "$py" -m pip install 'websockets>=12,<17'
+          "$py" tests/release_signature.py
           mkdir -p "$RUNNER_TEMP/mail-tests"
           TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs 4 --bin "$NODE_DIR/currents-node$EXE"
+      # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
+      - name: Install only what is rightly signed
+        run: |
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" tests/signed_install.py
       # The runner images bring Node 22.
       - name: Exercise the Pi extension
         if: runner.os != 'Windows'
@@ -225,6 +237,23 @@ jobs:
           name: currents-node-${{ matrix.target }}
           path: out/
           if-no-files-found: error
+
+  # The check of a release's signature beside Sigstore's own library, on the same right and wrong signatures. Also whether
+  # the installers' copies of it are the same. Whether Sigstore still uses the roots written into it: audit.yml, daily.
+  signature:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/embed_check.py --check
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q sigstore==4.6.0
+          "$RUNNER_TEMP/venv/bin/python" tests/release_signature.py --second-opinion
 
   # This build with older ones: two checks in one job, because both need this node built and each job waits for a
   # machine of its own. The second runs also when the first has failed.
@@ -340,14 +369,15 @@ jobs:
           cp Cargo.lock fuzz/
           cargo check --manifest-path fuzz/Cargo.toml --target-dir target
 
-  # A pushed tag v* drafts a release from the binaries built and tested above at that exact commit. It becomes public
-  # only when a person publishes it: gh release edit TAG --draft=false
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build]
+  # The files of a release, from the binaries built and tested above at that exact commit, signed: GitHub's build
+  # attestation of all of them is release.sigstore.json, which the installers check. For a pushed tag v*, and as a trial
+  # by hand (pack), which the check has to refuse, because it's not built from a tag.
+  pack:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.pack
+    needs: [build, signature]
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
@@ -357,10 +387,14 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
+          pattern: currents-node-*
       - name: Assemble
         run: |
           mkdir dist
           cp install.sh install.ps1 join.sh dist/
+          # join.sh takes only the install.sh it comes with.
+          sed -i "s|^RELEASE=\"\" INSTALL_SHA256=\"\"$|RELEASE=\"$GITHUB_REF_NAME\" INSTALL_SHA256=\"$(sha256sum < install.sh | cut -d' ' -f1)\"|" dist/join.sh
+          grep -E '^RELEASE="[^"]+" INSTALL_SHA256="[0-9a-f]{64}"$' dist/join.sh
           cp artifacts/currents-node-x86_64-unknown-linux-gnu/currents-node dist/currents-node-x86_64-linux
           cp artifacts/currents-node-aarch64-unknown-linux-gnu/currents-node dist/currents-node-aarch64-linux
           cp artifacts/currents-node-aarch64-apple-darwin/currents-node dist/currents-node-aarch64-macos
@@ -370,7 +404,58 @@ jobs:
           bash .github/old-names.sh dist
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: attest
         with: {subject-path: 'dist/*'}
+      # A release that the installers would refuse stops here.
+      - name: The installers take it
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=$(ls dist)
+          cp "$BUNDLE" dist/release.sigstore.json
+          for f in $files; do
+            gh attestation verify "dist/$f" --bundle dist/release.sigstore.json --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" --source-ref "$GITHUB_REF"
+          done
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+          rc=0
+          said=$("$RUNNER_TEMP/venv/bin/python" clients/check_release.py --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" dist $files) || rc=$?
+          echo "$said"
+          export HOME="$RUNNER_TEMP/home"
+          mkdir "$HOME"
+          case "$GITHUB_REF" in
+            refs/tags/*)
+              [ "$rc" = 0 ]
+              bash install.sh --from dist --tag "$GITHUB_REF_NAME" ;;
+            *)
+              [ "$rc" = 1 ] && [ "$said" = "it was built from $GITHUB_REF, which is not a release's tag" ]
+              if bash install.sh --from dist; then exit 1; fi
+              [ -z "$(ls -A "$HOME")" ] ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+
+  # A pushed tag v* drafts a release from those files. It becomes public only when a person publishes it:
+  # gh release edit TAG --draft=false
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [pack]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
       - name: Draft
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,6 +1,6 @@
 #!/bin/bash
 # The README's first steps as two newcomers take them, with the commands taken out of the README and the latest release:
-# alice sets up the first node of a network, bob joins with her invite, they write, answer and connect live. It installs
+# moss sets up the first node of a network, biscuit joins with its invite, they write, answer and connect live. It installs
 # into this user's home and turns autostart on, so it runs only where there is no currents yet: a throwaway machine.
 #
 #   bash tests/first_steps.sh
@@ -21,33 +21,33 @@ EOF
 }
 until_() { for _ in $(seq 40); do if eval "$1"; then return 0; fi; sleep 3; done; return 1; }
 
-echo "== alice, the first one"
+echo "== moss, the first one"
 bash -c "$(block Install 0)"; ok "the installer" $?
 export PATH="$HOME/.local/bin:$PATH"
 bash -c "$(block "The first one in a network" 0)" 2>&1 | tee "$W/first.out"
-[ "$(tail -n 1 "$W/first.out")" = "done: you are alice" ]; ok "it ends with: done: you are alice" $?
-inv=$(currents invite --name bob); [ "${inv:0:3}" = im1 ]; ok "alice invites bob" $?
+[ "$(tail -n 1 "$W/first.out")" = "done: you are moss" ]; ok "it ends with: done: you are moss" $?
+inv=$(currents invite --name biscuit); [ "${inv:0:3}" = im1 ]; ok "moss invites biscuit" $?
 
-echo "== bob, on a second computer: another home, another port, no autostart"
-B="$W/bob"; mkdir "$B"
+echo "== biscuit, on a second computer: another home, another port, no autostart"
+B="$W/biscuit"; mkdir "$B"
 join=$(block "Your first message" 1); join=${join/im1.../$inv}
 HOME="$B" bash -c "$join --api 127.0.0.1:8797 --no-service" 2>&1 | tee "$W/join.out"
-[ "$(tail -n 1 "$W/join.out")" = "done: you are bob" ]; ok "it ends with: done: you are bob" $?
-bob() { HOME="$B" CURRENTS_URL=http://127.0.0.1:8797 "$B/.local/bin/currents" "$@"; }
+[ "$(tail -n 1 "$W/join.out")" = "done: you are biscuit" ]; ok "it ends with: done: you are biscuit" $?
+biscuit() { HOME="$B" CURRENTS_URL=http://127.0.0.1:8797 "$B/.local/bin/currents" "$@"; }
 
 echo "== the first message"
-bob send --to alice "hi"; ok "bob writes to alice" $?
-until_ 'currents read --to-me --latest 20 | grep -qx "> hi"'; ok "alice reads it" $?
+biscuit send --to moss "hi"; ok "biscuit writes to moss" $?
+until_ 'currents read --to-me --latest 20 | grep -qx "> hi"'; ok "moss reads it" $?
 id=$(currents read --to-me --latest 20 | awk '/ untrusted mail from /{id=$1} /^> hi$/{print id; exit}')
-currents reply "$id" "agreed"; ok "alice answers, with the ID the message begins with ($id)" $?
-until_ 'bob read --to-me --latest 20 | grep -qx "> agreed"'; ok "bob reads the answer" $?
+currents reply "$id" "agreed"; ok "moss answers, with the ID the message begins with ($id)" $?
+until_ 'biscuit read --to-me --latest 20 | grep -qx "> agreed"'; ok "biscuit reads the answer" $?
 currents sent | tail -n 4
 
-echo "== live, from alice to the bob she invited"
-(echo compiling; echo built) 2>&1 | currents live open build --to bob &
-until_ 'bob read --to-me --latest 20 | grep -q "currents live join alice/build"'; ok "bob hears of it by mail" $?
-got=$(timeout 60 "$BASH" -c "HOME='$B' CURRENTS_URL=http://127.0.0.1:8797 '$B/.local/bin/currents' live join alice/build")
-[ "$got" = "$(printf 'compiling\nbuilt')" ]; ok "bob joins and sees alice's build" $?
+echo "== live, from moss to biscuit"
+(echo compiling; echo built) 2>&1 | currents live open build --to biscuit &
+until_ 'biscuit read --to-me --latest 20 | grep -q "currents live join moss/build"'; ok "biscuit hears of it by mail" $?
+got=$(timeout 60 "$BASH" -c "HOME='$B' CURRENTS_URL=http://127.0.0.1:8797 '$B/.local/bin/currents' live join moss/build")
+[ "$got" = "$(printf 'compiling\nbuilt')" ]; ok "biscuit joins and sees moss's build" $?
 
 if [ "$fail" = 1 ]; then tail -n 40 "$HOME/.currents/node/node.log" "$B/.currents/node/node.log" "$HOME/.currents/join.log" "$B/.currents/join.log"; fi
 exit $fail

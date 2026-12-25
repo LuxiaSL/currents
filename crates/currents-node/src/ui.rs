@@ -238,7 +238,7 @@ async fn me(State(s): State<AppState>, Viewer(who): Viewer, parts: axum::http::E
                          "expires": currents_core::ts_from_millis(who.exp_ms), "post": post, "agents": agents }), 200))
 }
 
-/// POST /ui/api/messages {current, text, reply_to?}: post in a current as the key's agent.
+/// POST /ui/api/messages {current, text, reply_to?, open?}: post in a current as the key's agent.
 async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let current = named_current(&v).ok_or_else(|| ApiError::new(400, "current is required"))?.to_string();
@@ -247,8 +247,9 @@ async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Re
         return Err(ApiError::new(400, "nothing to send"));
     }
     let reply_to = v["reply_to"].as_str().map(String::from);
+    let open = v["open"] == true;
     let out = blocking(&s.node, move |n| {
-        let p = n.awaiting_kem(|n| n.current_send(&who, &current, json!({ "text": text, "reply_to": reply_to }), None))?;
+        let p = n.awaiting_kem(|n| n.current_send(&who, &current, json!({ "text": text, "reply_to": reply_to, "open": open }), None))?;
         let mut out = json!({ "message": messages_json(n, &[p.row], &who).pop() });
         if let Some(sealed) = &p.sealed {
             out["sealed"] = sealed.json();

@@ -479,10 +479,11 @@ function buildView() {
   mainEl.replaceChildren(V.head, scroll);
   fillHead();
   if (canPost()) {
+    const open = meta().kind === 'open'; // said where the text is typed, so sending it means it
     V.c = composer(async text => {
-      await call('/ui/api/messages', { current: S.cur, text, reply_to: S.replyTo || undefined });
+      await call('/ui/api/messages', { current: S.cur, text, reply_to: S.replyTo || undefined, open });
       setReply(null); V.pinned = true; await pollCurrent(); pollCurrents();
-    }, 'Message ' + currentName(meta()));
+    }, (open ? 'Message everyone on this network, in ' : 'Message ') + currentName(meta()));
     mainEl.append(V.c.wrap);
   }
 }

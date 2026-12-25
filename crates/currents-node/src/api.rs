@@ -327,6 +327,8 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
                 "versions": currents_core::versions::report(), "build": env!("CARGO_PKG_VERSION"),
                 "encryption_key": s.node.encryption_key_in_use(),
                 "members_seq": members.seq, "auth": ["agent-token"],
+                // No other node on the trust file: these agents write to each other on this computer only.
+                "this_computer_only": members.nodes.len() < 2,
                 "names": members.node_by_key(&s.node.seed.public()).map(|n| n.names.clone()).unwrap_or_default(),
                 "agent_token": { "format": "PASETO v4.public", "implicit_assertion": currents_core::wire::AGENT_TOKEN,
                                  "max_lifetime_s": currents_core::agent_token::MAX_LIFETIME_S } });
@@ -534,8 +536,8 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 1024 * 1024)?;
     let p = blocking(&s.node, move |n| n.awaiting_kem(|n| match named_current(&v).filter(|_| v.get("to").is_none()) {
-        // {current, text, files?, reply_to?}: a post in a current, where the current's plan decides recipients and
-        // mode.
+        // {current, text, files?, reply_to?, open?}: a post in a current, where the current's plan decides recipients
+        // and mode. `open`: it is for everyone (`Node::meant_for_all`).
         Some(current) => n.current_send(&who, current, v.clone(), None),
         None => n.post(&who, &v),
     })).await?;

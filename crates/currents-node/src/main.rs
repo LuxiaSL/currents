@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use currents_core::keys::fmt_key;
-use currents_node::{api, config, invite, net, node, private_fs, store};
+use currents_node::{api, config, invite, net, node, port, private_fs, restart, store};
 
 const IDENTITIES_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -18,7 +18,12 @@ const USAGE: &str = "usage:\n  currents-node run CONFIG.json\n  currents-node ke
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let out = match args.first().map(|s| s.as_str()) {
-        Some("run") if args.len() == 2 => return run(Path::new(&args[1])).await,
+        Some("run") if args.len() == 2 => {
+            let config = Path::new(&args[1]);
+            let done = run(config).await;
+            if let (Err(e), true) = (&done, restart::count() > 0 && config.exists()) { restart::after_failed_start(e).await; }
+            return done;
+        }
         Some("keygen") if args.len() == 2 => {
             let s = currents_core::keys::Seed::generate();
             config::write_seed(Path::new(&args[1]), &s)?;
@@ -133,7 +138,11 @@ fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
 }
 
 async fn run(path: &Path) -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref())).init();
+    use tracing_subscriber::{filter::dynamic_filter_fn, layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    // iroh logs an error when a network closes that is being closed on purpose. At any other time it is a real one.
+    let real = dynamic_filter_fn(|m, _| m.target() != "iroh::socket::transports::relay" || !net::closing());
+    tracing_subscriber::registry().with(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
+        .with(tracing_subscriber::fmt::layer().with_filter(real)).init();
     // A panic ends only the task it happens in. The log must say so, also where nobody keeps what goes to stderr.
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
@@ -144,7 +153,16 @@ async fn run(path: &Path) -> Result<()> {
     let cfg = config::Config::load(path)?;
     let listen = loopback(&cfg.api_listen, "api_listen")?;
     let ui_listen = cfg.ui_listen.as_deref().map(|a| loopback(a, "ui_listen")).transpose()?;
-    let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
+    let mut tries = if restart::count() > 0 { 100 } else { 0 };
+    let listener = loop {
+        match tokio::net::TcpListener::bind(listen).await {
+            // The program before this one is just ending.
+            Err(_) if tries > 0 => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!("binding {listen}: {}", port::taken(listen)),
+            l => break l.with_context(|| format!("binding {listen}"))?,
+        }
+        tries -= 1;
+    };
     private_fs::create_dir(&cfg.data_dir)?;
     anyhow::ensure!(cfg.data_dir.symlink_metadata()?.is_dir(), "data_dir must be a directory");
     private_fs::restrict_dir(&cfg.data_dir)?;
