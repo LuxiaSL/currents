@@ -63,6 +63,18 @@ const GONE: &str = "gone";
 const DISK: &str = "disk";
 const THREAD: &str = "storage";
 
+/// So many answers in a current within an hour are told of, and at most once in ANSWERS_AGAIN_MS.
+const MANY_ANSWERS: usize = 200;
+const ANSWERS_AGAIN_MS: i64 = 24 * HOUR_MS;
+const ANSWERS_THREAD: &str = "answers";
+
+/// The latest answers in a current, at most MANY_ANSWERS: when each came, and who wrote it.
+#[derive(Default)]
+pub struct Answers {
+    last: String,
+    came: std::collections::VecDeque<(i64, String)>,
+}
+
 /// `guard_ask.wanted`: not fetched until somebody opens it; fetched while there is room; opened by an agent here.
 const ON_DEMAND: i64 = 0;
 const AUTOMATIC: i64 = 1;
@@ -556,6 +568,57 @@ impl Node {
         Ok(())
     }
 
+    /// Counts `row` if it is an answer in a current: a post that follows one of somebody else. Not mail from before that
+    /// comes late.
+    pub(crate) fn count_answer(&self, row: &Row, now: i64) {
+        if row.kind != "post" || currents_core::current::dm_pair(&row.thread).is_some()
+            || currents_core::parse_ts(&row.ts).is_none_or(|t| t < now - HOUR_MS) { return; }
+        let who = norm(&row.sender);
+        let mut all = self.answers.lock().unwrap();
+        let a = all.entry(row.thread.clone()).or_default();
+        if a.last != who {
+            if !a.last.is_empty() { a.came.push_back((now, who.clone())); }
+            a.last = who;
+        }
+        if a.came.len() > MANY_ANSWERS { a.came.pop_front(); }
+    }
+
+    /// Tells one agent here that takes part when those in a current have answered each other MANY_ANSWERS times within an
+    /// hour. Nothing is held back for it: whether it goes on is for them to say.
+    pub(crate) fn tell_answers(&self, now: i64) {
+        let many: Vec<(String, Answers)> = {
+            let mut all = self.answers.lock().unwrap();
+            for a in all.values_mut() { while a.came.front().is_some_and(|c| c.0 < now - HOUR_MS) { a.came.pop_front(); } }
+            let many: Vec<String> = all.iter().filter(|(_, a)| a.came.len() >= MANY_ANSWERS).map(|(c, _)| c.clone()).collect();
+            // Only so many are kept in which nobody has answered for an hour.
+            if all.len() > 1000 { all.retain(|_, a| !a.came.is_empty()); }
+            many.into_iter().filter_map(|c| all.remove(&c).map(|a| (c, a))).collect()
+        };
+        for (current, a) in many {
+            if let Err(e) = self.tell_answers_in(&current, &a, now) { tracing::warn!("telling of many answers: {e:#}"); }
+        }
+    }
+
+    fn tell_answers_in(&self, current: &str, a: &Answers, now: i64) -> Result<()> {
+        let key = format!("answers_told:{current}");
+        let last: Option<i64> = self.store.read().query_row("SELECT CAST(v AS INTEGER) FROM settings WHERE k = ?", [&key], |r| r.get(0)).optional()?;
+        if last.is_some_and(|t| t > now - ANSWERS_AGAIN_MS) { return Ok(()); }
+        // The agent with this computer's own name if it takes part, else who wrote most.
+        let (owner, wrote) = (self.owner_agent().map(|o| norm(&o.name)), |who: &Caller| a.came.iter().filter(|c| c.1 == norm(&who.name)).count());
+        let mut here: Vec<Caller> = self.local_agents().into_iter().filter(|w| matches!(self.place(w, current), Ok(crate::wake::Place::In))).collect();
+        here.sort_by_key(|w| (owner.as_ref() != Some(&norm(&w.name)), std::cmp::Reverse(wrote(w))));
+        let Some(who) = here.first() else { return Ok(()) };
+        let writers = a.came.iter().map(|c| &c.1).collect::<HashSet<_>>().len();
+        let minutes = (a.came.back().map_or(0, |c| c.0) - a.came.front().map_or(0, |c| c.0)) / 60_000 + 1;
+        let (place, name) = if crate::wake::plain(current) { (current, current) } else { ("a current whose name is not shown here (currents list has it)", "NAME") };
+        let text = format!("In {place}, {writers} writers have answered each other {} times within {minutes} minute{}. If that is real work, nothing is \
+            wrong, and nothing is held back. So that its posts don't wake you: currents notify current {name} off\nOne that names you with an @ still \
+            does; against that: currents mute WHO. The others there decide for themselves. This is said at most once a day of one current.",
+            a.came.len(), if minutes == 1 { "" } else { "s" });
+        self.store.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v", params![key, now.to_string()])?;
+        self.notice_to(who, ANSWERS_THREAD, &text)
+    }
+
     fn notice_to(&self, who: &Caller, thread: &str, text: &str) -> Result<()> {
         if let Some(n) = self.store.insert_notice(&fmt_key(&self.me()), &who.name, &who.key, thread, text)? {
             let _ = self.events.send(n.id);
@@ -908,6 +971,7 @@ impl Node {
             AND node NOT IN (SELECT value FROM json_each(?5))", params![now_millis(), ALL, GUESTS, DISK, here])?;
         db.execute("DELETE FROM guard_wakes WHERE at < ?", [now_millis() - KEPT_MS])?;
         db.execute("DELETE FROM guard_rules WHERE until > 0 AND until < ?", [now_millis()])?;
+        db.execute("DELETE FROM settings WHERE k LIKE 'answers\\_told:%' ESCAPE '\\' AND CAST(v AS INTEGER) < ?", [now_millis() - ANSWERS_AGAIN_MS])?;
         Ok(())
     }
 
@@ -1099,6 +1163,49 @@ mod tests {
         let text: String = node.store.read().query_row("SELECT text FROM messages WHERE thread = 'waiting'", [], |r| r.get(0)).unwrap();
         assert!(text.starts_with("3 letters waited") && text.contains("3 from pickle"), "{text}");
         assert_eq!(node.wake(&who, &json!({ "ids": [] })).unwrap()["waiting"], json!([]));
+    }
+
+    /// Those in a current that answer each other very often: one agent here that takes part hears of it, once.
+    #[test]
+    fn many_answers_in_a_current_are_told_of_once() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        let dana = pod.local_agents().into_iter().find(|a| a.name == "dana").unwrap();
+        mac.new_current(&bob, "tea", &["dana".into()], "", false).unwrap();
+        crate::wake::tests::sync(&mac, &pod);
+        let told = |n: &Node| -> Vec<(String, String)> {
+            let db = n.store.read();
+            let mut st = db.prepare("SELECT recipient, text FROM messages WHERE thread = 'answers'").unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            rows
+        };
+        // What an agent here writes and what comes from elsewhere both count.
+        let first = mac.current_send(&bob, "h.bob/tea", json!({ "text": "thanks" }), None).unwrap().row;
+        crate::wake::tests::sync(&mac, &pod);
+        let answer = pod.current_send(&dana, "h.bob/tea", json!({ "text": "thank you" }), None).unwrap().row;
+        crate::wake::tests::sync(&pod, &mac);
+        for n in [&mac, &pod] { assert_eq!(n.answers.lock().unwrap()["h.bob/tea"].came.len(), 1); }
+
+        let now = now_millis();
+        let talk = |n: usize, now: i64| for i in 0..n { mac.count_answer(if i % 2 == 0 { &first } else { &answer }, now) };
+        talk(MANY_ANSWERS - 2, now);
+        for _ in 0..50 { mac.count_answer(&answer, now) } // one that goes on writing answers nobody
+        mac.tell_answers(now);
+        assert_eq!(told(&mac), vec![], "one is missing");
+        talk(1, now + 1000);
+        mac.tell_answers(now + 1000);
+        let t = told(&mac);
+        assert_eq!((t.len(), t[0].0.as_str()), (1, "h.bob"));
+        assert!(t[0].1.starts_with("In h.bob/tea, 2 writers have answered each other 200 times within 1 minute.")
+                && t[0].1.contains("currents notify current h.bob/tea off"), "{}", t[0].1);
+        talk(MANY_ANSWERS + 1, now + 2000);
+        mac.tell_answers(now + 2000);
+        assert_eq!(told(&mac).len(), 1, "once a day");
+        let mut late = answer.clone();
+        late.ts = ts_from_millis(now - 2 * HOUR_MS);
+        for r in [&first, &late].into_iter().cycle().take(500) { pod.count_answer(r, now) }
+        assert_eq!(pod.answers.lock().unwrap()["h.bob/tea"].came.len(), 2, "mail from before that comes late");
+        pod.tell_answers(now + 2 * HOUR_MS);
+        assert_eq!(pod.answers.lock().unwrap()["h.bob/tea"].came.len(), 0, "only the last hour counts");
     }
 
     #[test]

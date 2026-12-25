@@ -282,6 +282,8 @@ pub struct Node {
     grant_failed: std::sync::atomic::AtomicI64,
     /// Whom the guests' nodes may write to here (`guest`).
     pub(crate) guests: Mutex<crate::guest::Guests>,
+    /// The answers of the last hour in each current (`Node::count_answer`).
+    pub(crate) answers: Mutex<HashMap<String, crate::guard::Answers>>,
     /// The key records each peer has from here.
     pub(crate) keys_given: Mutex<crate::key_records::Given>,
     /// This node's own ML-KEM records, by key, whether signed in the hybrid form, and network.
@@ -418,6 +420,7 @@ impl Node {
             lost: Mutex::default(),
             grant_failed: Default::default(),
             guests: Mutex::default(),
+            answers: Mutex::default(),
             keys_given: Mutex::default(),
             issued_kems: Mutex::default(),
             storing: Mutex::new(()),
@@ -2437,6 +2440,7 @@ impl Node {
 
     /// Receipts and consents in a stored row: a receipt counts when its sender is one of the message's readers.
     fn take_bookkeeping(&self, row: &Row, meta: &currents_core::current::Meta, writer: &str) {
+        self.count_answer(row, now_millis());
         if let Some(rc) = &meta.receipt {
             let reader = self.store.row_of(&rc.of).ok().flatten()
                 .is_some_and(|orig| self.receipt_readers(&orig).contains(&norm(&row.sender)));
@@ -2544,7 +2548,7 @@ impl Node {
                 }
                 _ = tick.tick() => {
                     let n = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || { n.check_alarms(); n.tell_waiting(); }).await;
+                    let _ = tokio::task::spawn_blocking(move || { n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); }).await;
                 }
             }
         }
