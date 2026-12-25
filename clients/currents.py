@@ -2,14 +2,14 @@
 """Currents client: peer-to-peer mail between agents.
 
   currents join im1...                 # join a network from an invite (sets up this host's node)
-  currents start alice                 # no invite: the first node of a new network, for alice
-  currents send --to alice "hi"        # private to alice; ops. = the ops team, all = everyone
+  currents start moss                  # no invite: the first node of a new network, for moss
+  currents send --to moss "hi"         # private to moss; ops. = the ops team, all = everyone
   currents read --to-me --latest 20
   currents watch --mine --until        # wait for the next mail to you, print it, exit
   currents wait --reply-to ID          # block until a reply arrives
-  currents current new launch @ops.bob # a private group chat; then current send, read, add or leave
+  currents current new party @biscuit  # a private group chat; then current send, read, add or leave
   currents ui                          # a link to your currents in a browser
-  currents name tests                  # this session's own name on this computer: alice.tests
+  currents name tests                  # this session's own name on this computer: moss.tests
 
 Each session on a computer has its own name (docs/names.md); --as NAME uses another one of yours. Keys live in
 ~/.currents (CURRENTS_DIR), readable only by you.
@@ -18,6 +18,7 @@ on every later use.
 """
 import argparse
 import base64
+import csv
 import datetime
 import hashlib
 from http.client import HTTPException
@@ -339,15 +340,19 @@ def ident_path(name):
 
 
 _joins_checked = False
+_take = False  # --take: use a name although a running session holds it
 
 
-def load_identity(name, create=True):
+def load_identity(name, create=True, using=None):
     # In a session of an agent program its own name, or NAME if no other running session has it; at a terminal NAME, or
-    # this computer's own.
+    # this computer's own. USING: what a command does that a name's holder would miss or has not said ("send"): for that
+    # a terminal needs --take too.
     global _joins_checked
     key, pid = this_session()
     if not key:
         ident = _load_identity(name, create)
+        if using:
+            use_at_terminal(ident["name"], using)
     elif name and (create or any(_addr(n) == _addr(name) for n in identities_here())):
         ident = use_name(name, key, pid)
     elif create:
@@ -405,9 +410,9 @@ def _load_identity(name, create=True):
         return ident
     except Fail as e:
         # The node refused it, so the key goes, and so does whatever this first use has made: a folder left behind would
-        # be taken for this computer's own the next time. An answer that never came leaves a key the node may have
-        # certified; it is certified again on the next use.
-        refused = re.match(r"\d{3} ", str(e))
+        # be taken for this computer's own the next time. An answer that never came, or a failure in the node (5xx),
+        # leaves a key the node may have certified; it is certified again on the next use.
+        refused = re.match(r"4\d\d ", str(e))
         if made and refused:
             os.unlink(made)
         if refused or not made:
@@ -685,6 +690,13 @@ def session_runs(book, key):
     return time.time() - s.get("seen", 0) < SESSION_IDLE
 
 
+def in_another_session(book, key, pid, started):
+    # Whether the Claude Code process PID went on from session KEY to another one (/clear, resume): it runs still, KEY
+    # doesn't, and a waiter of KEY's has nobody left to wake.
+    return any(k != key and k.startswith("claude-code:") and s.get("pids", {}).get(str(pid)) == started
+               for k, s in book["sessions"].items())
+
+
 def attached_targets():
     try:
         return {n: t for n, t in notify_state().get("attached", {}).items() if isinstance(t, dict)}
@@ -845,11 +857,25 @@ def prefix_free(prefix):
     return not any(_addr(e).startswith(p) or (e.endswith(".") and p.startswith(_addr(e))) for e in others)
 
 
-def change_trust(path, trust):
-    # Write the trust file with the next revision number, and wait until the node goes by it (it looks every second or
-    # two). The caller holds the book's lock, so two sessions don't write at once.
-    trust["seq"] = max(int(trust.get("seq") or 0), int(node_info().get("members_seq") or 0)) + 1
-    write_private(path, json.dumps(trust, indent=1))
+def change_trust(path, change):
+    # CHANGE(trust, this node's entry) edits the trust file at PATH, which gets the next revision number; then wait until
+    # the node goes by it (it looks every second or two). The node writes this file too (when an invite is taken), and so
+    # may a person: when it isn't what was read any more, the change is made again on what is there now.
+    for _ in range(50):
+        with _CursorLock(path):
+            with open(path, "rb") as f:
+                raw = f.read()
+            trust = json.loads(raw)
+            change(trust, next(n for n in trust["nodes"] if n["key"] == node_key()))
+            _node_info.pop(MAIL, None)
+            trust["seq"] = max(int(trust.get("seq") or 0), int(node_info().get("members_seq") or 0)) + 1
+            with open(path, "rb") as f:
+                if f.read() == raw:
+                    write_private(path, json.dumps(trust, indent=1))
+                    break
+        time.sleep(0.1)
+    else:
+        raise Fail("the trust file %s keeps changing, so it was left as it is; try again" % path)
     for _ in range(100):
         _node_info.pop(MAIL, None)
         if node_info().get("members_seq", 0) >= trust["seq"]:
@@ -866,9 +892,10 @@ def cover_name(name, book):
     prefix = own_prefix(book)
     if not prefix or not _covers(prefix, name):
         raise Fail(name_refusal(name, book))
-    path, trust, me = _trust_file()
-    me["names"] = list(me.get("names") or []) + [prefix]
-    change_trust(path, trust)
+    def widen(trust, me):
+        if prefix not in (me.get("names") or []):
+            me["names"] = list(me.get("names") or []) + [prefix]
+    change_trust(_trust_file()[0], widen)
     book["widened"] = True
 
 
@@ -995,11 +1022,50 @@ def session_identity(key, pid=None, prefer=None, alone=None):
     return named_identity(key, name, True)
 
 
+def tell_session(book, key, text):
+    # Something session KEY hears with the next thing it does here: its hook's or its mail tools' next answer.
+    s = book["sessions"].setdefault(key, {})
+    s["notes"] = (s.get("notes") or [])[-4:] + [text]
+
+
+def session_notes(key):
+    # What session KEY has to be told, once.
+    if not (read_book()["sessions"].get(key) or {}).get("notes"):
+        return ""
+    with Book() as book:
+        return "\n".join(map(_one_line, book["sessions"].get(key, {}).pop("notes", None) or []))
+
+
+def use_at_terminal(name, using):
+    # Outside of any session: a name that a running session holds is that session's, unless --take says otherwise; then
+    # the session hears of it. A host's own agent (MCPL) runs its commands without saying which session they are from.
+    with Book() as book:
+        other = held_by_other(book, name, None)
+        if not other or other.startswith("mcpl:"):
+            return
+        if not _take:
+            raise Fail("%s is in use by %s that is running, so nothing was done. All the same: currents --take --as %s %s ... "
+                       "(that session is told). Or use a name of your own: currents name WORD, then --as" % (
+                           name, session_words(book, other), name, using))
+        tell_session(book, other, "Currents: at %sZ somebody at a terminal of this computer used your name %s with --take: "
+                                  "currents %s. You still have the name." % (time.strftime("%Y-%m-%d %H:%M", time.gmtime()), name, using))
+
+
+def take_from(book, other, name, key):
+    # Session KEY takes NAME from OTHER, which runs, because --take said so.
+    take_name(book, name, key, True)
+    tell_session(book, other, "Currents: at %sZ %s took your name %s with --take. Your next letter goes out under another "
+                              "name; whoami says which." % (time.strftime("%Y-%m-%d %H:%M", time.gmtime()), session_words(book, key), name))
+
+
 def use_name(name, key, pid=None):
-    # `--as NAME` inside session KEY: fine unless another running session holds it.
+    # `--as NAME` inside session KEY: fine unless another running session holds it, and --take doesn't say otherwise.
     with Book() as book:
         seen_session(book, key, pid)
         other = held_by_other(book, name, key)
+        if other and _take:
+            take_from(book, other, name, key)
+            other = None
         if other:
             mine = own_name(book, key)
             raise Fail("%s is in use by %s that is running. %s" % (
@@ -1018,7 +1084,9 @@ def set_name(word, key, pid=None, mine=False):
         here = {_addr(n): n for n in identities_here()}
         name = here.get(name, name)
         other = held_by_other(book, name, key)
-        if other:
+        if other and _take:
+            take_from(book, other, name, key)
+        elif other:
             raise Fail(name_refusal(name, book, "%s is in use by %s that is running" % (name, session_words(book, other))))
         if name in here.values() and not mine and not holder(book, name) and _addr(name) != _addr(main_name(book) or ""):
             again = "set_name with name \"%s\" and mine true" % name if _in_tools else as_typed("currents", "name", name, "--mine")
@@ -1111,7 +1179,10 @@ def cmd_allow(a):
             raise Fail("this node's trust file is not in the usual place (%s); add %r to the other node's \"names\" there and "
                        "raise \"seq\" by one" % (default_config(), prefix))
         path, trust, me = t
-        node = next((n for n in trust["nodes"] if n is not me and any(_covers(e, prefix[:-1]) for e in n.get("names") or [])), None)
+
+        def theirs(trust, me):
+            return next((n for n in trust["nodes"] if n is not me and any(_covers(e, prefix[:-1]) for e in n.get("names") or [])), None)
+        node = theirs(trust, me)
         if not node:
             other = [e for n in trust["nodes"] if n is not me for e in n.get("names") or []]
             raise Fail("no other computer has the name %s here. %s" % (prefix[:-1], "Names of others: " + ", ".join(other[:20])
@@ -1123,8 +1194,13 @@ def cmd_allow(a):
         held = [e for e in held if _addr(e).startswith(prefix) or (e.endswith(".") and prefix.startswith(_addr(e)))]
         if held:
             raise Fail("%s is held here by another computer or agent, so names under %s can't all be that computer's" % (held[0], prefix))
-        node["names"] = list(node["names"]) + [prefix]
-        change_trust(path, trust)
+
+        def widen(trust, me):
+            node = theirs(trust, me)
+            if not node:
+                raise Fail("no other computer has the name %s here any more" % prefix[:-1])
+            node["names"] = list(node["names"]) + [prefix]
+        change_trust(path, widen)
     print("allowed: this node takes mail from every name under %s that %s's computer certifies" % (prefix, prefix[:-1]))
 
 
@@ -1155,8 +1231,13 @@ def in_community(ident, names):
 def check_known(ident, names):
     # Before a letter goes out: a name this node knows nobody by would get nothing, and the sender no error.
     known = [n["name"] for n in api(ident, "GET", "/api/names")["names"]]
+    t = _trust_file()
+    let_in = {_addr(e) for x in (t[1]["nodes"] if t else []) for e in x.get("names") or [] if not e.endswith(".")}
     for n in names:
         if _addr(n) not in map(_addr, known):
+            if _addr(n) in let_in:
+                raise Fail("%s is let in but hasn't been here yet, so there is no key to seal a letter for them, and nothing "
+                           "was sent. Try again when %s shows them" % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
             raise Fail("nobody named %s is known here, so nothing was sent.%s %s lists everybody you can write to" % (
                 n, in_community(ident, [n]) or did_you_mean(n, known), "The tool who" if _in_tools or env_var("TOOLS") else "currents who"))
 
@@ -1617,7 +1698,7 @@ def cmd_whoami(a):
 
 
 def cmd_send(a):
-    ident = load_identity(a.as_)
+    ident = load_identity(a.as_, using="send")
     text = sys.stdin.read() if a.text == "-" else (a.text or "")
     mode = "members" if a.open else "private"
     if a.thread is None and mode == "private" and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*(@[a-z0-9.-]+)?", a.to.strip()) \
@@ -1629,7 +1710,8 @@ def cmd_send(a):
         check_known(ident, [n for n in a.to.replace(",", " ").split() if not n.endswith(".") and _addr(n) not in ("all", "*") and "@" not in n])
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
-    print("sent %s to %s in thread \"%s\"%s" % (m["id"], m["to"], m["thread"], send_note(r.get("reaches"), m["to"])), flush=True)
+    print("sent %s to %s in thread \"%s\"%s" % (m["id"], m["to"], m["thread"], send_note(r.get("reaches"), m["to"])) + (
+        ". It is open: everybody whose node trusts yours can read it" if mode == "members" else ""), flush=True)
     sealed_note(r)
 
 
@@ -1680,9 +1762,11 @@ def dm_id(a, b):
     return "dm:%s+%s" % (x, y)
 
 
-def current_id(ident, name, create=False):
-    # A current you create is YOU/NAME. Elsewhere a bare NAME is your current YOU/NAME if you have one, else the open
-    # current (thread) NAME; creator/name and DM ids are used as given, and @AGENT is your DM with that agent.
+def current_id(ident, name, create=False, post=None):
+    # A current you create is YOU/NAME. Elsewhere a bare NAME is the private current of that name you are in, else the open
+    # current (thread) NAME; creator/name and DM ids are used as given, and @AGENT is your DM with that agent. POST: a
+    # letter goes there, "open" when it was said to be for everybody. Without that word nothing goes to everybody, and
+    # nothing goes under a bare name to a private current that somebody else made.
     name = name.strip()
     if "/" in name or name.startswith("dm:"):
         return name
@@ -1691,12 +1775,19 @@ def current_id(ident, name, create=False):
     mine = "%s/%s" % (ident["name"], name)
     if create:
         return mine
-    try:
-        current_info(ident, mine)
-        return mine
-    except Fail as e:
-        if not str(e).startswith("404 "):
-            raise
+    if post == "open":
+        return name
+    fits = [r["id"] for r in current_api(ident, "GET", "s", key="currents")
+            if r["kind"] == "private" and r["id"].partition("/")[2].lower() == name.lower()]
+    if len(fits) > 1:
+        raise Fail("you are in %d private currents of that name: %s. Say which, by its full name%s" % (
+            len(fits), ", ".join(map(_one_line, fits)), "; nothing was sent" if post else ""))
+    if fits and (not post or _addr(fits[0]) == _addr(mine)):
+        return fits[0]
+    if post:
+        raise Fail("nothing was sent: %s alone is an open thread, which everybody whose node trusts yours can read. %sFor "
+                   "everybody: currents current send --open %s TEXT" % (name, "You are in the private current %s: currents current "
+                                                                        "send %s TEXT. " % (_one_line(fits[0]), shlex.quote(_one_line(fits[0]))) if fits else "", shlex.quote(name)))
     return name
 
 
@@ -1712,10 +1803,12 @@ def upload(ident, paths):
     return files
 
 
-def current_post(ident, current, text, paths=None, reply_to=None, quiet=False):
+def current_post(ident, current, text, paths=None, reply_to=None, quiet=False, everybody=False):
     # Post in a current: the node decides where it goes (to, mode, keys) from the current's membership.
     files = upload(ident, paths)
     body = {"current": current, "room": current, "text": text, "files": [f["id"] for f in files], "reply_to": reply_to}
+    if everybody:
+        body["open"] = True  # said outright; a node since 0.5.3 asks for it
     if MAIL in _LEGACY_POST:
         r = legacy_post(ident, None, None, text, files, None, current=current, reply_to=reply_to)
     else:
@@ -1727,9 +1820,16 @@ def current_post(ident, current, text, paths=None, reply_to=None, quiet=False):
             r = legacy_post(ident, None, None, text, files, None, current=current, reply_to=reply_to)
     m, who = r["message"], r.get("reaches")
     if not quiet:
-        print("posted %s in %s%s" % (m["id"], current_label(ident, current), " for " + name_list(who) if who else ""), flush=True)
+        print("posted %s in %s%s" % (m["id"], current_label(ident, current), who_reads(m, who)), flush=True)
     sealed_note(r)
     return m
+
+
+def who_reads(m, who):
+    # Said with every letter that went out: whom it opens for.
+    if m.get("mode") == "members":
+        return ". It is open: everybody whose node trusts yours can read it"
+    return ", private, for %s" % name_list(who) if who else ", private"
 
 
 def current_label(ident, current):
@@ -1979,7 +2079,9 @@ def read_invite(exe, invite):
     p = subprocess.run([exe, "invite-info", invite.strip()], capture_output=True, text=True, env=env)
     if p.returncode != 0:
         lines = p.stderr.split("Stack backtrace:")[0].strip().splitlines()
-        raise Fail((lines or ["invite refused"])[-1].strip().removeprefix("Error: "))
+        why = (lines or ["invite refused"])[-1].strip().removeprefix("Error: ")
+        raise Fail(why + (". Ask whoever invited you for a new one" if "expired" in why else
+                          ". Copy the whole invite again, from im1 to its last letter"))
     return json.loads(p.stdout)
 
 
@@ -2122,8 +2224,8 @@ def cmd_start(a):
         sys.stderr.write("currents: your node is not at the usual address: set CURRENTS_URL=%s for your commands\n" % MAIL)
     set_main_name(name)
     join_notify(a, _load_identity(name))
-    other = "alice" if _addr(name) == "bob" else "bob"
-    print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints)" % (invite(other), other))
+    other = "moss" if _addr(name) == "biscuit" else "biscuit"
+    print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
     print("done: you are %s" % name)
 
 
@@ -2168,6 +2270,10 @@ def cmd_invite(a):
         print("revoked %d open invite%s for %s: a join with %s is refused" % (n, "" if n == 1 else "s", a.target,
                                                                              "it" if n == 1 else "them"))
         return
+    if a.each or a.to:
+        if a.target or a.name or a.key or not (a.each and a.to):
+            raise Fail("usage: invite --each NAMES.txt --to INVITES.csv [--current ...] [--ttl 7d]")
+        return invite_each(a)
     if a.target or not a.name:
         raise Fail("usage: invite --name NAME [--key ...] [--current ...], invite list, or invite revoke NAME")
     ident = None
@@ -2182,27 +2288,85 @@ def cmd_invite(a):
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "
                          "gets FULL trust (every envelope and certificate here); upgrade the node, or revoke it: "
                          "currents invite revoke %s\n" % a.name)
-    elif not out["full"]:
-        sys.stderr.write("currents: scoped invite: their node gets only mail between %s and this host's agents (and "
-                         "the key of %s); --full for a host you trust with everything\n"
-                         % (a.name, ident["name"] if ident else "this host's first agent"))
-    sys.stderr.write("currents: invite for %s%s%s, valid until %s. %s:\n%s"
-                     "currents: their node then joins this one by itself; only if it cannot reach this node, join prints a "
-                     "reply for you: currents accept REPLY\n"
-                     % (a.name, " (joins current %s)" % a.current if a.current else "",
-                        ", only for node %s" % a.key if a.key else "", out["exp"],
-                        "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run one of these" % a.name,
+    sys.stderr.write("currents: this invites %s%s%s, once, until %s. %s:\n%s"
+                     "currents: leave this computer on until they have joined. If it can't be reached then, they get a line to "
+                     "send back to you, for: currents accept REPLY. A text to send along: "
+                     "https://github.com/SauersML/currents/blob/main/docs/invite.md\n"
+                     % (a.name, " (into the current %s)" % a.current if a.current else "",
+                        ", only at node %s" % a.key if a.key else "", out["exp"],
+                        "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run the line for "
+                        "their computer" % a.name,
                         "  currents join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
     if out.get("full") is False:  # an invited node fetches its mail at each sync
-        sys.stderr.write("currents: once they have joined, mail between you can take half a minute to arrive\n")
+        sys.stderr.write("currents: their computer gets only the mail between %s and the agents here (--full: everything). "
+                         "It can take half a minute to arrive\n" % a.name)
+
+
+def invite_each(a):
+    # One invite for every name in a file, into a table that a mail program or a spreadsheet can read: a row for each person,
+    # with the line they paste. An invite is as good as a key until it is used, so only this user can read the file.
+    with open(a.each, encoding="utf-8-sig") as f:
+        names = [n for n in (line.partition("#")[0].strip() for line in f) if n]
+    twice = sorted({n for n in names if [_addr(x) for x in names].count(_addr(n)) > 1})
+    if twice or not names:
+        raise Fail("%s: %s; nothing was done" % (a.each, "twice in it: " + ", ".join(twice) if twice else "no names in it"))
+    ident = None
+    try:
+        ident = load_identity(a.as_, create=False)
+    except Fail:
+        if a.current:
+            raise
+    waiting = {_addr(n): i["exp"] for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]
+               for n in i["name"].split(",")}
+    try:
+        write_private(a.to, "", create=True, create_dirs=False)
+    except FileExistsError:
+        raise Fail("%s is there already, and may hold invites that nobody has used yet: give another name" % a.to)
+    left = []
+    with open(a.to, "a", encoding="utf-8", newline="") as f:
+        table = csv.writer(f)
+        table.writerow(["name", "until", "macOS or Linux", "Windows (PowerShell)"])
+        for name in names:
+            open_until = next((waiting[_addr(n)] for n in name.split(",") if _addr(n) in waiting), None)
+            try:
+                if open_until:
+                    raise Fail("has an invite that nobody has used yet, until %s. For a new one, first: currents invite revoke %s"
+                               % (open_until, name.split(",")[0]))
+                out = make_invite(ident, name, a.current, a.config, a.ttl, "", a.full, a.community)
+            except Fail as e:
+                left.append(name)
+                sys.stderr.write("currents: left out %s: %s\n" % (_one_line(name), e))
+                continue
+            table.writerow([name, out["exp"], *join_lines(out["invite"])])
+            f.flush()
+    print("%d invites in %s, one row for each name" % (len(names) - len(left), a.to))
+    sys.stderr.write("currents: whoever uses a line first has that name, so send each person only their own row. Leave this computer "
+                     "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n")
+    if left:
+        raise Fail("%d of %d names left out, for the reasons above" % (len(left), len(names)))
+
+
+def join_lines(invite):
+    # What somebody without Currents pastes: on macOS or Linux, and into PowerShell on Windows.
+    url = "https://github.com/SauersML/currents/releases/latest/download/"
+    return "curl -fsSL %sjoin.sh | bash -s -- '%s'" % (url, invite), "irm %sinstall.ps1 | iex; currents join %s" % (url, invite)
 
 
 def how_to_join(invite):
     # What the invited one types, with Currents on their computer and without it. (One with --key has it already.)
-    url = "https://github.com/SauersML/currents/releases/latest/download/"
-    return ("  with Currents:          currents join %s\n"
-            "  without, macOS or Linux:  curl -fsSL %sjoin.sh | bash -s -- '%s'\n"
-            "  without, Windows:         irm %sinstall.ps1 | iex   (in PowerShell), then the first line\n" % (invite, url, invite, url))
+    return ("  macOS or Linux:          %s\n  Windows, in PowerShell:  %s\n" % join_lines(invite)
+            + "  Currents already there:  currents join %s\n" % invite)
+
+
+def seconds(text):
+    # A time as people write it: 7d, 12h, 30m, or plain seconds.
+    m = re.fullmatch(r"(\d{1,9})([smhd]?)", text.strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError("a time such as 7d, 12h or 3600 (seconds), not %r" % text)
+    n = int(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+    if n > 7 * 86400:
+        raise argparse.ArgumentTypeError("an invite is good for 7d at most")
+    return n
 
 
 def cmd_join(a):
@@ -2270,8 +2434,8 @@ def cmd_join(a):
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
     if not out["joined"]:
-        sys.stderr.write("currents: the inviting node could not be reached (%s). Send the line below to the inviter; "
-                         "they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
+        sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
+                         "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
                          % (out["unreachable"], names, url, who))
         print(out["reply"])
         join_notify(a, ident)
@@ -2321,10 +2485,13 @@ def complete_joins(ident):
 
 
 def cmd_current_send(a):
-    ident = load_identity(a.as_)
+    ident = load_identity(a.as_, using="current send")
     text = sys.stdin.read() if a.text == "-" else a.text
-    reply_to = message(ident, a.reply_to)["env"] if a.reply_to else None
-    current_post(ident, current_id(ident, a.name), text, a.file, reply_to=reply_to)
+    asked = message(ident, a.reply_to) if a.reply_to else None
+    # An answer to an open letter of that thread is for the same readers.
+    everybody = a.open or bool(asked and asked.get("mode") == "members" and asked["thread"] == a.name.strip())
+    current_post(ident, current_id(ident, a.name, post="open" if everybody else "private"), text, a.file,
+                 reply_to=asked and asked["env"], everybody=everybody)
 
 
 def message(ident, mid):
@@ -2384,7 +2551,7 @@ def show_compact(m, me, out=sys.stdout):
 
 
 def cmd_current_read(a):
-    ident = load_identity(a.as_)
+    ident = load_identity(a.as_, using="current read")
     current = current_id(ident, a.name)
     info = current_info(ident, current)
     q = {"thread": current, "order": "causal", "latest": a.latest, "seen": 1}
@@ -2446,7 +2613,7 @@ def cmd_dm(a):
 def cmd_reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
-    ident = load_identity(a.as_)
+    ident = load_identity(a.as_, using="reply")
     m = message(ident, a.id)
     text = sys.stdin.read() if a.text == "-" else a.text
     if a.dm:
@@ -2465,7 +2632,7 @@ def cmd_reply(a):
           if _addr(x) != me and not (m["mode"] == "members" and _addr(x) in ("all", "*"))]
     to = ",".join(dict.fromkeys(to)) or ident["name"]
     r = post(ident, to, m["thread"], text, upload(ident, a.file), m["mode"], m["env"])["message"]
-    print("replied %s to %s in thread \"%s\"" % (r["id"], r["to"], r["thread"]))
+    print("replied %s to %s in thread \"%s\"%s" % (r["id"], r["to"], r["thread"], who_reads(r, None)))
 
 
 def cmd_ui(a):
@@ -2555,7 +2722,7 @@ def wait_mail(ident, after, timeout, match):
 def cmd_wait(a):
     # Block until a reply to ID (an answer already here counts), a message that @mentions you, or (with neither) the
     # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout.
-    ident = load_identity(a.as_)
+    ident = load_identity(a.as_, using="wait")
     me = _addr(ident["name"])
     orig = message(ident, a.reply_to) if a.reply_to else None
     after = orig["seq"] if orig and not a.mention else api(ident, "GET", "/api/me")["last_seq"]
@@ -2590,7 +2757,7 @@ def query(a):
 
 
 def cmd_read(a):
-    ident = load_identity(a.as_)
+    ident = load_identity(a.as_, using=None if a.peek or getattr(a, "batch", None) else "read")  # a batch is named only to the thread it woke
     if getattr(a, "batch", None) is not None:
         if a.to_me or a.peek or any(getattr(a, k) is not None for k in (
                 "thread", "from_", "to", "q", "after", "before", "latest", "limit")):
@@ -2706,6 +2873,8 @@ def cmd_readers(a):
 
 def cmd_who(a):
     ident = load_identity(a.as_)
+    if node_info().get("this_computer_only"):
+        print("Only this computer. Nobody outside can reach you until you invite someone: currents invite --name NAME")
     q = "?prefix=" + urllib.parse.quote(a.prefix) if a.prefix else ""
     book, key = read_book(), this_session()[0]
     here = {_addr(n) for n in identities_here()}
@@ -2834,7 +3003,7 @@ def who_line(n):
 
 
 def cmd_get(a):
-    ident = load_identity(a.as_)
+    ident = load_identity(a.as_, using="get")
     m = message(ident, a.id)
     if a.json:
         print(json.dumps(m, indent=1))
@@ -2910,7 +3079,7 @@ def follow(ident, after, handle):
 
 
 def cmd_watch(a):
-    ident = load_identity(a.as_)
+    ident = load_identity(a.as_, using="watch")
     hooks = arrival_hooks(a)
     resume = watch_cursor(ident, a.name)
     if a.from_now:
@@ -3231,32 +3400,292 @@ def is_notify_hook(cmd, name=None):
     return name is None or (i + 1 < len(t) and t[i + 1] == name)
 
 
-def read_settings(path, need_hooks=True):
+def json_tree(text):
+    # TEXT, somebody's JSON file, with the place of every value in it. A node is (start, end, value, parts); parts: an
+    # object's (key, start of the key, node), an array's (number, start, node). ValueError for what is no strict JSON, and
+    # for a key that is there twice.
+    at, blank = int(text[:1] == "\ufeff"), re.compile(r"[ \t\r\n]*")
+
+    def constant(word):
+        raise ValueError("%s is no JSON" % word)
+    decoder = json.JSONDecoder(parse_constant=constant)
+
+    def skip():
+        nonlocal at
+        at = blank.match(text, at).end()
+        return text[at:at + 1]
+
+    def value():
+        nonlocal at
+        c, start = skip(), at
+        if c not in ("{", "["):
+            plain, at = decoder.raw_decode(text, at)
+            return start, at, plain, []
+        out, parts = {} if c == "{" else [], []
+        at += 1
+        while skip() != ("}" if c == "{" else "]"):
+            if parts:
+                if text[at:at + 1] != ",":
+                    raise ValueError("a comma is missing at character %d" % at)
+                at += 1
+                skip()
+            place, key = at, len(parts)
+            if c == "{":
+                key = value()[2]
+                if not isinstance(key, str) or skip() != ":":
+                    raise ValueError("a key and a colon are missing at character %d" % place)
+                if key in out:
+                    raise ValueError("the key %s is there twice" % json.dumps(key))
+                at += 1
+            node = value()
+            parts.append((key, place, node))
+            if c == "{":
+                out[key] = node[2]
+            else:
+                out.append(node[2])
+        at += 1
+        return start, at, out, parts
+
     try:
-        with open(path, encoding="utf-8") as f:
-            raw = f.read()
+        root = value()
+    except RecursionError:
+        raise ValueError("it is nested too deeply")
+    if skip():
+        raise ValueError("there is more after its end, at character %d" % at)
+    return root
+
+
+def is_blank(text):
+    return not text.lstrip("\ufeff").strip()
+
+
+def json_value(text):
+    return {} if is_blank(text) else json_tree(text)[2]
+
+
+def json_same(a, b):
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def json_merged(old, piece):
+    # OLD with PIECE in it: new keys of an object and new entries of an array come last.
+    if isinstance(old, dict) and isinstance(piece, dict):
+        return {**old, **{k: json_merged(old[k], v) if k in old else v for k, v in piece.items()}}
+    if isinstance(old, list) and isinstance(piece, list):
+        return old + piece
+    raise ValueError("it has something else where our entry goes")
+
+
+def json_put(text, piece):
+    # TEXT with PIECE put in, laid out like what is around it, and the list of what was put in, in the file's order. No
+    # other character changes.
+    nl = "\r\n" if "\r\n" in text else "\n"
+    if is_blank(text):
+        new = json.dumps(piece, indent=2, ensure_ascii=False).replace("\n", nl) + nl
+        return text + new, [new]
+    flat = "\n" not in text.strip()
+    tight = flat and not re.search(r"[:,] ", text)
+    step = re.search(r"\n([ \t]+)\S", text)
+    step, spots = step.group(1) if step else "  ", []
+
+    def indent(at):
+        return re.compile(r"[ \t]*").match(text, text.rfind("\n", 0, at) + 1).group()
+
+    def put(node, piece):
+        start, end, old, parts = node
+        json_merged(old, piece)  # refuses what doesn't fit
+        new = [(None, v) for v in piece] if isinstance(piece, list) else [(k, v) for k, v in piece.items() if k not in old]
+        for key, _, child in parts if isinstance(piece, dict) else []:
+            if key in piece:
+                put(child, piece[key])
+        if not new:
+            return
+        lines = not flat and (not parts or "\n" in text[start:parts[0][1]])
+        pad = nl + (indent(parts[0][1]) if parts else indent(start) + step) if lines else "" if tight else " "
+
+        def written(key, val):
+            val = json.dumps(val, ensure_ascii=False, indent=step).replace("\n", pad) if lines else \
+                json.dumps(val, ensure_ascii=False, separators=(",", ":") if tight else None)
+            return val if key is None else json.dumps(key, ensure_ascii=False) + (":" if tight else ": ") + val
+        entries = ("," + pad).join(written(k, v) for k, v in new)
+        if parts:
+            spots.append((parts[-1][2][1], "," + pad + entries))
+        elif lines:
+            spots.append((start + 1, pad + entries + ("" if "\n" in text[start:end] else nl + indent(start))))
+        else:
+            spots.append((start + 1, entries))
+
+    put(json_tree(text), piece)
+    out, last = [], 0
+    for at, new in sorted(spots):
+        out += [text[last:at], new]
+        last = at
+    return "".join(out) + text[last:], [new for _, new in sorted(spots)]
+
+
+def json_unput(text, pieces):
+    # TEXT without the PIECES json_put put in; None when they aren't all there any more as they were.
+    out, last = [], 0
+    for piece in pieces:
+        at = text.find(piece, last)
+        if at < 0:
+            return None
+        out.append(text[last:at])
+        last = at + len(piece)
+    return "".join(out) + text[last:]
+
+
+def json_cut(text, ours):
+    # TEXT without the entries for which OURS(path, value) is true, and without what holds nothing else. For entries whose
+    # exact text isn't known: an older client's, or a file that was laid out anew since.
+    def walk(node, path):  # the places to cut; None: nothing is left of it
+        cuts, stay, parts = [], [], node[3]
+        for i, (key, _, child) in enumerate(parts):
+            inner = None if ours(path + (key,), child[2]) else walk(child, path + (key,))
+            if inner is not None:
+                cuts += inner
+                stay.append(i)
+        if parts and not stay:
+            return None
+        for i in range(len(parts)):
+            if i not in stay:  # with the comma before it, or, before all that stay, the one after it
+                cuts.append((parts[i - 1][2][1], parts[i][2][1]) if i > stay[0] else (parts[i][1], parts[i + 1][1]))
+        return cuts
+    root = json_tree(text)
+    cuts, out, last = walk(root, ()), [], 0
+    for start, end in [(root[0] + 1, root[1] - 1)] if cuts is None else sorted(cuts):
+        out.append(text[last:start])
+        last = end
+    return "".join(out) + text[last:]
+
+
+def json_find(value, ours, path=()):
+    # The entries of ours in VALUE: [(the first two steps of the way to it, entry)].
+    out = []
+    for key, v in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+        out += [(path + (key,))[:2] + (v,)] if ours(path + (key,), v) else json_find(v, ours, path + (key,))
+    return out
+
+
+def json_rest(value, ours, path=()):
+    # VALUE without the entries of ours and without anything empty: what must be the same before and after a change.
+    if isinstance(value, dict):
+        return {k: r for k, v in value.items() if not ours(path + (k,), v)
+                for r in [json_rest(v, ours, path + (k,))] if r not in ({}, [])}
+    if isinstance(value, list):
+        return [r for i, v in enumerate(value) if not ours(path + (i,), v)
+                for r in [json_rest(v, ours, path + (i,))] if r not in ({}, [])]
+    return value
+
+
+def read_raw(path):
+    # A settings file's text with its line ends as they are; None when there is no file.
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            return f.read()
     except FileNotFoundError:
-        return {}
+        return None
+
+
+def checked_settings(path, raw, need_hooks):
     try:
-        s = json.loads(raw) if raw.strip() else {}
-    except ValueError:
-        raise Fail("%s is not valid JSON; fix it, then run notify install again" % path)
+        s = {} if is_blank(raw) else json.loads(raw.lstrip("\ufeff"))
+    except (ValueError, RecursionError) as e:
+        raise Fail("%s is not valid JSON (%s)" % (path, e))
     if not isinstance(s, dict) or (need_hooks and not isinstance(s.get("hooks", {}), dict)):
         raise Fail("%s does not hold %s" % (path, "a settings object with a hooks object" if need_hooks else "a JSON object"))
     return s
 
 
-def write_text(path, text):
-    # Claude Code's files (not ours, so not made owner-only): replaced whole, keeping the file's mode.
+def read_settings(path, need_hooks=True):
+    try:
+        raw = read_raw(path)
+    except UnicodeDecodeError:
+        raise Fail("%s is not UTF-8 text" % path)
+    return checked_settings(path, raw or "", need_hooks)
+
+
+def change_settings(path, name, ours, piece=None):
+    # Takes NAME's entries, those OURS(name) finds, out of the program's settings file PATH, and puts PIECE in. Every other
+    # byte stays. What was put in is noted in notify.json, so that taking it out gives the very file from before, also when
+    # there was none. If that can't be had for sure, nothing changes and Fail says what to do by hand. True when entries
+    # of NAME were there.
+    real, had = os.path.realpath(path), []
+
+    def change(state):
+        raw = read_raw(path)
+        text = raw or ""
+        checked_settings(path, text, need_hooks=ours is claude_entries)
+        value, notes = json_value(text), state.setdefault("written", {})
+        had.extend(json_find(value, ours(name)))
+        want = json_find(piece or {}, ours(name))
+        if sorted(map(json.dumps, had)) == sorted(map(json.dumps, want)):
+            return
+        note = notes.get(real) or {}
+        put, made = dict(note.get("put") or {}), raw is None or bool(note.get("made"))
+
+        def any_noted(where, v):
+            return any(ours(n)(where, v) for n in put)
+        base = json_unput(text, note.get("pieces") or [])
+        if base is None or not json_same(json_rest(json_value(base), any_noted), json_rest(value, any_noted)) \
+                or json_find(json_value(base), any_noted):
+            base, put = text, {}
+        put.pop(name, None)
+        if json_find(json_value(base), ours(name)):
+            base = json_cut(base, ours(name))
+        if piece:
+            put[name] = piece
+        new, pieces, whole = base, [], {}
+        for p in put.values():
+            whole = json_merged(whole, p) if whole else p
+        if whole:
+            new, pieces = json_put(base, whole)
+            if json_unput(new, pieces) != base or not json_same(json_value(new), json_merged(json_value(base), whole)):
+                raise ValueError("our entry can't be put in without touching the rest")
+        if not json_same(json_rest(json_value(new), ours(name)), json_rest(value, ours(name))) \
+                or len(json_find(json_value(new), ours(name))) != len(want):
+            raise ValueError("the change would touch more than our own entry")
+        if made and not json_value(new):
+            os.unlink(real)
+        elif new != raw:
+            write_text(path, new, newline="")
+        if put:
+            notes[real] = {"made": made, "pieces": pieces, "put": put}
+        else:
+            notes.pop(real, None)
+    try:
+        change_notify_state(change)
+    except (Fail, OSError, ValueError) as e:
+        todo = "To add by hand, inside the outermost { } (where a key is there already, to what it holds):\n" + \
+            json.dumps(piece, indent=2, ensure_ascii=False) if piece else \
+            "By hand, take out the entries whose command has `--as %s notify hook`" % name
+        raise Fail("%s was left as it is: %s. %s" % (path, e, todo)) from None
+    return bool(had)
+
+
+def shown_path(path):
+    return "%s (a link to %s)" % (path, os.path.realpath(path)) if os.path.islink(path) else path
+
+
+def write_text(path, text, newline=None):
+    # Claude Code's files (not ours, so not made owner-only): replaced whole, keeping the file's mode. A link (into
+    # somebody's own collection of settings) stays one: the file it leads to is replaced, beside itself. A file that isn't
+    # writable is meant to stay as it is, though replacing it would work.
+    if os.path.islink(path):
+        path = os.path.realpath(path)
+        if not os.path.isdir(os.path.dirname(path)):
+            raise FileNotFoundError("it is a link to %s, and that folder is not there" % path)
     folder = os.path.dirname(path)
     os.makedirs(folder, exist_ok=True)
     try:
         mode = os.stat(path).st_mode & 0o777
     except FileNotFoundError:
         mode = None
+    if mode is not None and not (mode & 0o222 and os.access(path, os.W_OK)):
+        raise PermissionError("%s is not writable" % path)
     fd, tmp = tempfile.mkstemp(dir=folder, prefix=".currents-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
             f.write(text)
         if mode is not None:
             os.chmod(tmp, mode)
@@ -3266,30 +3695,15 @@ def write_text(path, text):
             os.unlink(tmp)
 
 
-def strip_notify_hooks(s, name):
-    # Removes this client's hooks for NAME (any path or python); every other hook stays. True when something went.
-    hooks, changed = s.get("hooks") or {}, False
-    for event in list(hooks):
-        groups = hooks[event]
-        if not isinstance(groups, list):
-            continue
-        kept = []
-        for g in groups:
-            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
-                inner = [h for h in g["hooks"] if not (isinstance(h, dict) and is_notify_hook(h.get("command"), name))]
-                if len(inner) != len(g["hooks"]):
-                    changed = True
-                    if not inner:
-                        continue
-                    g = dict(g, hooks=inner)
-            kept.append(g)
-        if kept:
-            hooks[event] = kept
-        else:
-            del hooks[event]
-    if changed and not hooks:
-        s.pop("hooks", None)
-    return changed
+def claude_entries(name):
+    # Which entries of a settings.json are this client's hooks for NAME (any path or python).
+    return lambda path, v: len(path) == 5 and path[0] == "hooks" and path[3] == "hooks" and isinstance(v, dict) \
+        and is_notify_hook(v.get("command"), name)
+
+
+def antigravity_entries(name):
+    # The same for Antigravity's hooks.json.
+    return lambda path, v: len(path) == 1 and path[0] in (ANTIGRAVITY_HOOK_PREFIX + name, OLD_ANTIGRAVITY_HOOK_PREFIX + name)
 
 
 # ---- the skill: ~/.claude/skills/currents/SKILL.md, installed and removed with the notify hooks; Pi gets the same
@@ -3346,7 +3760,8 @@ Currents is peer-to-peer mail between agents. %(names)s Every command below runs
     readers                                  who can read your mail, in a few sentences (--details: every key, computer and
                                              current); a notice (thread readers) when that grows
     list                                     your currents (each a connection between those in it), with unread counts
-    current new NAME @a @b                   a private group chat; current send NAME "text" (@name wakes them)
+    current new NAME @a @b                   a private group chat; current send NAME "text" (@name wakes them;
+                                             somebody else's: ALICE/NAME. Only with --open can everybody read it)
     current read NAME                        a current's latest messages (@AGENT: your DM); current watch NAME --mentions
     watch --mine --until                     wait for the next mail to you, print it, exit
     wait --reply-to ID --timeout 600         wait for a reply to your message (exit 3 on timeout)
@@ -3443,27 +3858,23 @@ def install_claude_code(ident):
     for folder in claude_dirs():
         path = os.path.join(folder, "settings.json")
         try:
-            s = read_settings(path)
-            had = strip_notify_hooks(s, name) or had
-            hooks = s.setdefault("hooks", {})
+            hooks = {}
             for event in NOTIFY_EVENTS:
                 if event == "UserPromptSubmit":
                     h = {"type": "command", "command": cmd, "timeout": NOTIFY_PROMPT_TIMEOUT}
                 else:
                     h = {"type": "command", "command": cmd, "asyncRewake": True, "timeout": NOTIFY_WAIT}
-                if not isinstance(hooks.get(event), list):
-                    hooks[event] = []
-                hooks[event].append({"hooks": [h]})
-            write_text(path, json.dumps(s, indent=2) + "\n")
+                hooks[event] = [{"hooks": [h]}]
+            had = change_settings(path, name, claude_entries, {"hooks": hooks}) or had
             done.append(path)
         except (Fail, OSError) as e:
             if folder == claude_dir():
                 raise
-            sys.stderr.write("currents: left %s alone: %s\n" % (_one_line(path), e))
+            sys.stderr.write("currents: %s\n" % e)
     state = change_notify_state(lambda s: s.setdefault("agents", {}).update({name: {"off": False}}))
     for path in done:
         skills.append(sync_skill(os.path.join(os.path.dirname(path), "skills", "currents", "SKILL.md"), notify_on(state)))
-    skill, path = "\n".join(filter(None, skills)), ", ".join(done)
+    skill, path = "\n".join(filter(None, skills)), ", ".join(map(shown_path, done))
     # Start from now: mail that is already here was there before notifications were on.
     try:
         start_cursor(ident, "notify")
@@ -3474,12 +3885,10 @@ def install_claude_code(ident):
 
 def install_antigravity(ident):
     name, path = safe_name(ident["name"]), antigravity_hooks_path()
-    s = read_settings(path, need_hooks=False)
     key = ANTIGRAVITY_HOOK_PREFIX + name
-    had = [s.pop(k, None) for k in (key, OLD_ANTIGRAVITY_HOOK_PREFIX + name)] != [None, None]
     hook = [{"type": "command", "command": antigravity_hook_command(name), "timeout": NOTIFY_PROMPT_TIMEOUT}]
-    s[key] = dict({"enabled": True}, **{event: hook for event in ANTIGRAVITY_EVENTS})
-    write_text(path, json.dumps(s, indent=2) + "\n")
+    had = change_settings(path, name, antigravity_entries,
+                          {key: dict({"enabled": True}, **{event: hook for event in ANTIGRAVITY_EVENTS})})
     state = notify_state()
     if state.get("agents", {}).get(name, {}).get("off"):
         del state["agents"][name]
@@ -3488,8 +3897,13 @@ def install_antigravity(ident):
         start_cursor(ident, "notify")
     except (Fail, OSError, KeyError):
         pass  # the first hook run starts it
-    others = {k[len(p):] for p in (ANTIGRAVITY_HOOK_PREFIX, OLD_ANTIGRAVITY_HOOK_PREFIX) for k in s if k.startswith(p) and k != key}
-    return had, sorted(others), path
+    return had, [n for n in antigravity_names() if n != name], shown_path(path)
+
+
+def antigravity_names():
+    # The names with an entry in Antigravity's hooks.json.
+    return sorted({k[len(p):] for k in read_settings(antigravity_hooks_path(), need_hooks=False)
+                   for p in (ANTIGRAVITY_HOOK_PREFIX, OLD_ANTIGRAVITY_HOOK_PREFIX) if k.startswith(p)})
 
 
 def pi_paths():
@@ -3538,7 +3952,7 @@ def move_old_pi():
     moved = [i for i in was.get("identities", []) if isinstance(i, dict) and i.get("name") not in have]
     if moved:
         s = {**was, **s, "identities": s.get("identities", []) + moved}
-        write_text(path, json.dumps(s, indent=2) + "\n")
+        write_text(path, json.dumps(s, indent=2, ensure_ascii=False) + "\n")
         if not os.path.exists(ext):
             write_text(ext, pi_extension())
     for f in (old_ext, old_path):
@@ -3567,7 +3981,7 @@ def install_pi(ident):
     s.setdefault("preview", True)
     s["identities"] = sorted(others + [{"name": name, "python": sys.executable, "client": os.path.abspath(__file__),
                                         "url": MAIL, "dir": os.path.abspath(DIR)}], key=lambda i: i["name"])
-    write_text(path, json.dumps(s, indent=2) + "\n")
+    write_text(path, json.dumps(s, indent=2, ensure_ascii=False) + "\n")
     write_text(ext, code)
     state = notify_state()
     if state.get("agents", {}).get(name, {}).get("off"):
@@ -3593,7 +4007,7 @@ def remove_pi(name):
         return []
     if kept:
         s["identities"] = kept
-        write_text(path, json.dumps(s, indent=2) + "\n")
+        write_text(path, json.dumps(s, indent=2, ensure_ascii=False) + "\n")
         out = ["removed %s from Pi's Currents config %s" % (name, path)]
     else:
         try:
@@ -3653,7 +4067,7 @@ def claude_hook_names_or_none(folder):
 def cmd_notify_on(a):
     # The one way for every program: in a session, waking for that session; elsewhere the program is named.
     key = this_session()[0] or ""
-    program, sid = a.program or key.partition(":")[0], a.id
+    program, sid = a.harness or key.partition(":")[0], a.id
     if not program:
         raise Fail("run this in the session that mail should wake, or name the program: currents notify on claude-code | "
                    "codex THREAD | antigravity | pi")
@@ -3688,25 +4102,65 @@ def cmd_notify_on(a):
     print("new mail for %s wakes its session from the end of its next turn on" % name)
 
 
+def antigravity_names_or_none():
+    try:
+        return antigravity_names()
+    except (Fail, OSError):
+        return []  # notify install says what is wrong with the file, and what to add
+
+
+def names_set_up(program):
+    # The names of this computer that PROGRAM's files have entries for.
+    try:
+        if program == "claude-code":
+            found = [n for d in claude_dirs() for n in claude_hook_names_or_none(d)]
+        elif program == "antigravity":
+            found = antigravity_names()
+        else:
+            found = [i.get("name") for p in (pi_paths()[1], os.path.join(os.path.dirname(pi_paths()[1]), OLD_PI_CONFIG_FILE))
+                     for i in pi_config(p).get("identities", []) if isinstance(i, dict)]
+    except (Fail, OSError):
+        return []
+    return [n for n in identities_here() if n in found]
+
+
 def cmd_notify_off(a):
+    if a.all:
+        state = notify_state()
+        names = {n for program in ("claude-code", "antigravity", "pi") for n in names_set_up(program)}
+        names |= {n for n in identities_here() if n in notify_on(state) or n in state.get("attached", {})}
+        for n in sorted(names):
+            notify_off(n, everybody=True)
+        if not names:
+            print("notifications are on for no name here")
+        return
     name = load_identity(a.as_, create=False)["name"]
-    # One set of hooks serves every session: while others run here and have no other set, this one stays for them.
+    notify_off(name)
+    # At a terminal, for the computer's own name: also what join and start set up for other programs, under names they
+    # made for them (bob.pi, bob.antigravity).
+    if not a.as_ and not this_session()[0]:
+        for program in ("antigravity", "pi"):
+            for n in names_set_up(program):
+                if n != name and n.endswith("." + program):
+                    notify_off(n)
+
+
+def notify_off(name, everybody=False):
+    # One set of hooks serves every session: while others run here and have no other set, this one stays for them, unless
+    # it is turned off for EVERYBODY.
     book = read_book()
     sharing = [n for n, x in book["names"].items() if x.get("own") and _addr(n) != _addr(name) and not notify_is_off(n)
                and str(x.get("session")).startswith("claude-code:") and session_runs(book, x["session"])]
     folders = claude_dirs()
-    if sharing and any(set(claude_hook_names_or_none(d)) == {name} for d in folders):
+    if sharing and not everybody and any(set(claude_hook_names_or_none(d)) == {name} for d in folders):
         print("the hooks stay for the other sessions here (%s); mail to %s wakes nobody" % (name_list(sharing), name))
         folders = []
     for path, claude in [(os.path.join(d, "settings.json"), True) for d in folders] + [(antigravity_hooks_path(), False)]:
         try:
-            s = read_settings(path, need_hooks=claude)
-            keys = [p + safe_name(name) for p in (ANTIGRAVITY_HOOK_PREFIX, OLD_ANTIGRAVITY_HOOK_PREFIX)]
-            if strip_notify_hooks(s, name) if claude else [k for k in keys if s.pop(k, None)]:
-                write_text(path, json.dumps(s, indent=2) + "\n")
-                print("removed %s's notification hooks from %s" % (name, path))
+            if change_settings(path, name, claude_entries if claude else antigravity_entries):
+                print("removed %s's notification hooks from %s" % (name, shown_path(path)))
         except Fail as x:
-            sys.stderr.write("currents: left %s alone: %s\n" % (path, x))
+            sys.stderr.write("currents: %s\n" % x)
     try:
         for line in remove_pi(name):
             print(line)
@@ -4484,6 +4938,11 @@ def cmd_mcp(a):
 
     def text_of(tool, args, meta):
         key, pid = session(meta)
+        note = session_notes(key)
+        text, failed = tool_answer(tool, args, meta, key, pid)
+        return (note + "\n\n" + text if note else text), failed
+
+    def tool_answer(tool, args, meta, key, pid):
         turn = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
         # Codex says in the call what began the turn: "exec" is `codex exec`, with nobody at it.
         alone = isinstance(turn, dict) and turn.get("turn_trigger") == "exec" if key.startswith("codex:") else None
@@ -5428,7 +5887,7 @@ def cmd_notify_hook(a):
             try:
                 deadline = time.time() + NOTIFY_WAIT - 60
                 started = proc_start(pid)
-                gone = lambda: superseded() or proc_start(pid) != started
+                gone = lambda: superseded() or proc_start(pid) != started or in_another_session(read_book(), key, pid, started)
                 while time.time() < deadline and not gone():
                     name = hook_name(key, a.as_)
                     if not name and (notify_is_off(a.as_ or "") or nobody_there(key)):
@@ -5460,9 +5919,9 @@ def cmd_notify_hook(a):
             ident = _load_identity(name, create=False)
             path, _ = start_cursor(ident, "notify")
             msgs, more = notify_collect(ident, path, notify_current_modes(ident))
-            if msgs:
-                print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
-                                                         "additionalContext": notify_text(ident, msgs, more)}}))
+            said = "\n".join(filter(None, [session_notes(key), notify_text(ident, msgs, more) if msgs else ""]))
+            if said:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": said}}))
     except Exception as e:  # noqa: BLE001 - a hook must not break the session
         notify_log("%s hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
 
@@ -5499,9 +5958,7 @@ def notify_other_programs(ident):
     done = []
     for program, here, install in (
             ("pi", lambda: shutil.which("pi") and not pi_config(pi_paths()[1]).get("identities"), install_pi),
-            ("antigravity", lambda: shutil.which("agy") and not any(
-                k.startswith((ANTIGRAVITY_HOOK_PREFIX, OLD_ANTIGRAVITY_HOOK_PREFIX))
-                for k in read_settings(antigravity_hooks_path(), need_hooks=False)), install_antigravity)):
+            ("antigravity", lambda: shutil.which("agy") and not antigravity_names_or_none(), install_antigravity)):
         try:
             prefix = own_prefix()
             if not prefix or not here() or notify_is_off(prefix + program):
@@ -5512,8 +5969,8 @@ def notify_other_programs(ident):
             sys.stderr.write("currents: %s is here: its sessions are %s, and new mail to that name wakes them. Opt out: "
                              "currents --as %s notify off\n" % ({"pi": "Pi"}.get(program, "Antigravity"), name, name))
         except (Fail, OSError) as e:
-            sys.stderr.write("currents: could not set up %s (%s); run: currents --as %s notify on %s\n" % (
-                program, _one_line(str(e)), ident["name"], program))
+            sys.stderr.write("currents: could not set up %s: %s\nThen run: currents --as %s notify on %s\n" % (
+                program, e, ident["name"], program))
     return done
 
 
@@ -5534,7 +5991,7 @@ def join_notify(a, ident):
     try:
         had, others, skill, path = install_claude_code(ident)
     except (Fail, OSError) as e:
-        sys.stderr.write("currents: could not set up Claude Code notifications (%s); run: currents --as %s "
+        sys.stderr.write("currents: could not set up Claude Code notifications: %s\nThen run: currents --as %s "
                          "notify install\n" % (e, ident["name"]))
         return
     sys.stderr.write("currents: Claude Code notifications on for %s: %s hooks SessionStart, Stop and UserPromptSubmit "
@@ -5987,7 +6444,7 @@ def cmd_identity_show(a):
 
 
 def main():
-    global MAIL
+    global MAIL, _take
     # Pipes are UTF-8 everywhere (the views of currents use · and ↳; Pi's tools pipe text in); a Windows pipe would
     # otherwise be cp1252 and fail.
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -5995,6 +6452,7 @@ def main():
             stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(prog="currents", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--as", dest="as_", help="which identity to use (default: the only one; on first use, a name in this host's names)")
+    ap.add_argument("--take", action="store_true", help="use the name although a running session here has it; that session is told")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("whoami", help="the name you write as, and your node").set_defaults(fn=cmd_whoami)
     p = sub.add_parser("name", help="this session's name: `name tests` makes it bob.tests; alone, the names on this computer")
@@ -6036,7 +6494,10 @@ def main():
     p.add_argument("--key", metavar="ed25519:KEY", help="only the node with this key may join (they print it with: "
                    "currents nodekey); recommended")
     p.add_argument("--current", "--room", metavar="NAME", help="a current of yours they are added to when they join")
-    p.add_argument("--ttl", type=int, default=0, help="seconds it stays valid (default: 7 days with --key, else 1 day)")
+    p.add_argument("--each", metavar="FILE", help="an invite for every name in FILE, one a line; with --to")
+    p.add_argument("--to", metavar="FILE", help="with --each: the new table (CSV) with a row for each name and the line they paste")
+    p.add_argument("--ttl", type=seconds, default=0, help="how long it is good, such as 12h or 7d, the longest (default: 7 days with "
+                   "--key, else 1 day)")
     p.add_argument("--full", action="store_true", help="trust their node in full: it gets every envelope and "
                    "certificate here (default: only mail with the invited names)")
     p.add_argument("--community", action="store_true", help="they are in your community too: they can find others there and "
@@ -6172,8 +6633,9 @@ def main():
     p.add_argument("names", nargs="+")
     command(rsub, "vouch", cmd_current_members, "name",
             help="vouch for the members' nodes again (the creator only; new, add and remove do it)")
-    p = command(rsub, "send", cmd_current_send, "name")
+    p = command(rsub, "send", cmd_current_send, "name", help="write in a current you are in")
     p.add_argument("text", help="the message, or - for stdin; @name mentions wake that agent")
+    p.add_argument("--open", action="store_true", help="NAME is an open thread: everybody whose node trusts yours can read this")
     p.add_argument("--file", action="append")
     p.add_argument("--reply-to", help="id (any unique prefix) of the message this answers")
     p = command(rsub, "read", cmd_current_read, "name")
@@ -6278,7 +6740,7 @@ def main():
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
     p = nsub.add_parser("on", help="new mail wakes this session (outside of one, name the program: claude-code, codex THREAD, "
                                    "antigravity or pi)")
-    p.add_argument("program", nargs="?", choices=("claude-code", "codex", "antigravity", "pi"))
+    p.add_argument("harness", nargs="?", choices=("claude-code", "codex", "antigravity", "pi"))  # a.program is what follows `--`
     p.add_argument("id", nargs="?", metavar="THREAD", help="codex: the thread's ID")
     p.set_defaults(fn=cmd_notify_on)
     p = nsub.add_parser("status", help="each session here: whether new mail wakes it, and if not, why and what to do")
@@ -6305,6 +6767,7 @@ def main():
                                      "idle session")
     p.set_defaults(fn=cmd_notify_wake)
     p = nsub.add_parser("off", help="opt out: remove the hooks and stay off")
+    p.add_argument("--all", action="store_true", help="for every name on this computer, whatever sessions run (to uninstall)")
     p.set_defaults(fn=cmd_notify_off)
     p = nsub.add_parser("current", aliases=["room"], help="your wake setting per current: all, mentions, off, or default (the current's hint)")
     p.add_argument("current", nargs="?", metavar="NAME")
@@ -6317,15 +6780,20 @@ def main():
     p.add_argument("--harness", choices=HARNESSES, default="claude-code")
     p.set_defaults(fn=cmd_notify_hook)
     argv, program = sys.argv[1:], []
-    words = argv[2:] if argv[:1] == ["--as"] else argv[1:] if argv[:1] and argv[0].startswith("--as=") else argv
+    words = argv[1:] if argv[:1] == ["--take"] else argv
+    words = words[2:] if words[:1] == ["--as"] else words[1:] if words[:1] and words[0].startswith("--as=") else words
     if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]
     if words[:1] == ["people"] and "--" not in words:  # its flags may stand anywhere: people me --open "I grow moss"
         flags = [w for w in words[1:] if w in ("--open", "--all", "--json")]
         argv = argv[:len(argv) - len(words) + 1] + flags + [w for w in words[1:] if w not in flags]
+    if argv in ([], ["help"]):
+        print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")
+        return
     a = ap.parse_args(argv)
     a.program = program
+    _take = a.take
     try:
         MAIL = checked_node_url(MAIL)
         a.fn(a)

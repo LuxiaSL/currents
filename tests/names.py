@@ -287,19 +287,19 @@ def main():
         settle(again, "alice.tests")
         w6, w7 = six.hook("Stop"), again.hook("Stop")
         time.sleep(4)
-        cl("a", "--as", "alice.archive", "send", "--to", "alice.tests", "for tests")
+        cl("a", "--take", "--as", "alice.archive", "send", "--to", "alice.tests", "for tests")
         got, _ = wait_for(lambda: w7.poll() is not None, timeout=30)
         err = w7.stderr.read() if got else ""
         check("mail wakes the session it is for", got and w7.returncode == 2 and "for alice.tests:" in err and "> for tests" in err, err)
         check("and no other", w6.poll() is None)
-        cl("a", "--as", "alice.archive", "send", "--to", "alice", "for alice")
+        cl("a", "--take", "--as", "alice.archive", "send", "--to", "alice", "for alice")
         got, _ = wait_for(lambda: w6.poll() is not None, timeout=30)
         check("the other one by its own", got and w6.returncode == 2 and "> for alice" in w6.stderr.read())
         w8 = six.hook("Stop")
         time.sleep(3)
         six.tools.call("set_name", name="site")
         time.sleep(3)
-        cl("a", "--as", "alice.archive", "send", "--to", "alice.site", "for the site")
+        cl("a", "--take", "--as", "alice.archive", "send", "--to", "alice.site", "for the site")
         got, _ = wait_for(lambda: w8.poll() is not None, timeout=40)
         err = w8.stderr.read() if got else ""
         check("a waiting session that takes another name is woken under that one", got and "for alice.site:" in err, err)
@@ -308,12 +308,50 @@ def main():
         time.sleep(3)
         six.p.kill()
         six.p.wait()
-        cl("a", "--as", "alice.archive", "send", "--to", "alice.site", "kept")
+        cl("a", "--take", "--as", "alice.archive", "send", "--to", "alice.site", "kept")
         got, _ = wait_for(lambda: w9.poll() is not None, timeout=40)
         check("a waiter whose session has ended announces nothing", got and w9.returncode == 0, w9.returncode)
         seven = Claude(six.sid)
         p = seven.hook("UserPromptSubmit")
         check("that letter is there when the session is resumed", "> kept" in p.communicate(timeout=30)[0].replace("\\n", "\n"))
+
+        # Two windows, each waiting for mail. One does /clear twice (new session, same process), then the other is closed.
+        eight, nine = Claude(), Claude()
+        check("two windows: the first is alice", me(eight.tools) == "alice", me(eight.tools))
+        ok, text = nine.tools.call("set_name", name="cleared")
+        check("the second alice.cleared", ok and me(nine.tools) == "alice.cleared", text)
+        settle(eight, "alice")
+        settle(nine, "alice.cleared")
+        w10, before = eight.hook("Stop"), [nine.hook("Stop")]
+        time.sleep(4)
+        for turn in ("once", "twice"):
+            nine.opens(str(uuid.uuid4()))
+            before.append(nine.hook("SessionStart", source="clear"))
+            time.sleep(4)
+            check("cleared %s, it has its name" % turn, me(nine.tools) == "alice.cleared", me(nine.tools))
+        now = before.pop()
+        eight.close()
+        got, _ = wait_for(lambda: all(w.poll() is not None for w in before), timeout=40)
+        check("the waiters of the emptied sessions end", got and all(w.returncode == 0 for w in before), [w.poll() for w in before])
+        with open(os.path.join(folder("a"), "sessions.json")) as f:
+            held = json.load(f)["names"]["alice"]["session"]
+        check("the closed window's name stays its own", held == "claude-code:" + eight.sid, held)
+        ok, text = seven.tools.call("send", to="alice", text="for the closed window")
+        check("a letter goes to the closed window's name", ok, text)
+        time.sleep(20)
+        check("it wakes nobody, the cleared window neither", now.poll() is None and all(w.poll() == 0 for w in before + [w10]),
+              [w.poll() for w in before + [now, w10]])
+        ok, text = seven.tools.call("send", to="alice.cleared", text="for the cleared window")
+        got, _ = wait_for(lambda: now.poll() is not None, timeout=30)
+        err = now.stderr.read() if got else ""
+        check("which its own mail wakes", ok and got and now.returncode == 2 and "for alice.cleared:" in err and "> for the cleared window" in err
+              and "closed window" not in err, err or text)
+        ten = Claude(eight.sid)
+        check("the closed window's session, resumed, has its name again", me(ten.tools) == "alice", me(ten.tools))
+        out = ten.hook("UserPromptSubmit").communicate(timeout=30)[0]
+        check("and its letter", "> for the closed window" in out.replace("\\n", "\n"), out)
+        nine.close()
+        ten.close()
 
         # The other computer. Its node knew names under alice from the invite; bob's own second session is new to alice's.
         ok, text = again.tools.call("whoami")
@@ -326,7 +364,7 @@ def main():
         rc, out = cl("b", "name", "docs", CURRENTS_SESSION="other:1")
         check("bob's second session hears which computers don't take its mail yet, and what helps", rc == 0 and "bob.docs" in out
               and "currents allow bob." in out, out)
-        cl("b", "--as", "bob.docs", "send", "--to", "alice.tests", "from bob's second")
+        cl("b", "--take", "--as", "bob.docs", "send", "--to", "alice.tests", "from bob's second")
         time.sleep(45)
         check("alice's computer doesn't take it yet", "> from bob's second" not in again.tools.call("read")[1])
         rc, out = cl("a", "allow", "zoe.")
@@ -338,7 +376,7 @@ def main():
         got, dt = wait_for(lambda: "> from bob's second" in again.tools.call("read")[1], timeout=90, every=2)
         check("and the letter arrives", got, "%.0fs %s" % (dt, again.tools.call("read")[1]))
         ok, text = again.tools.call("send", to="bob.docs", text="answer to the second")
-        got, dt = wait_for(lambda: "> answer to the second" in cl("b", "--as", "bob.docs", "read", "--to-me")[1], timeout=90, every=2)
+        got, dt = wait_for(lambda: "> answer to the second" in cl("b", "--take", "--as", "bob.docs", "read", "--to-me")[1], timeout=90, every=2)
         check("alice.tests answers bob.docs", ok and got, "%.0fs %s" % (dt, text))
     finally:
         try:

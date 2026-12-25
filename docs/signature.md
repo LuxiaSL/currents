@@ -18,11 +18,13 @@ published with.
 - **A swapped script.** The script that checks comes from the same release. Whoever can swap it can take the check out.
   So check the script itself, as below, if you want to be sure.
 - **An older version shown as the newest one.** An old release has a right signature too. The line above names the
-  version you get. If you give a version yourself (`--tag`, or `-Tag` on Windows), you get that one or nothing.
+  version you get. If a newer one is already on your computer, the installer stops and says so. If you give a version
+  yourself (`--tag`, or `-Tag` on Windows), you get that one or nothing.
 - **A mistake in the code.** The signature says where the files come from, not that they are free of bugs.
 
-The check needs the Python package `cryptography`, as Currents itself does. It comes from the Python package index,
-which this signature doesn't cover.
+The check needs the Python package `cryptography`, as Currents itself does. On a new computer it comes from the Python
+package index. The installer has the SHA-256 of the right files written in and takes no others. If they can't be
+downloaded, nothing is installed.
 
 ## Check `join.sh` before you run it
 
@@ -45,7 +47,17 @@ Releases up to v0.5.2 have no `release.sigstore.json`. You can still install one
 `install.sh --tag v0.4.4`: the installer knows the SHA-256 of the file list (`SHA256SUMS`) of each of them, compares the
 files with that, and says so. Those lists were checked with `gh` when they were written into it, on 2026-12-25.
 
+The trial versions v0.3.1 to v0.3.3 are another, older program (`mailnode`) and were never signed. The installer
+refuses them. If you want one anyway, download it from its release page and compare its `SHA256SUMS` with these:
+
+```
+89c959de74f4b8913f22b2c7bdc9aeaacd34abfba8a1593c48ac6882866f0dc8  v0.3.1
+8daeebf02fb3480f55e5e04c5031942f55f4cf266dbe52c8fc63df86b268da99  v0.3.2
+d8e99427bb02393d7bc08daa8bcaa2cb0e95fbe8bfe5cb5e387ade21e0ed2fdc  v0.3.3
+```
+
 ## With a folder
 
-`install.sh --from FOLDER` checks the signature if the folder has a `release.sigstore.json`. If it has none, as after a
+`install.sh --from FOLDER` checks the signature if the folder has a `release.sigstore.json`; with `--tag` it must be
+that version's. If it has none, as after a
 build of your own, it installs the files and says that it didn't check who built them.

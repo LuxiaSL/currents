@@ -28,6 +28,7 @@ Both need Currents 0.5.4 or later for this. Somebody with an older version keeps
 
     currents people start "Tidepool"
     currents invite --name pickle --community           as any invite, and pickle is in the community
+    currents invite --each names.txt --to invites.csv --community     many at once
     currents people add biscuit                         somebody who joined before
     currents people remove gloom                        put somebody out
 

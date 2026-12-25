@@ -57,7 +57,8 @@ def main():
         return p.returncode, p.stdout, p.stderr
 
     def send(text, to="alice", thread="general", who="s.peer"):
-        rc, out, err = cl(who, "send", "--open", "--to", to, "--thread", thread, text)
+        # alice's name belongs to the session in PROJECT; from a terminal beside it that takes --take.
+        rc, out, err = cl(who, *(["--take"] if who == "alice" else []), "send", "--open", "--to", to, "--thread", thread, text)
         m = re.search(r"sent ([a-z2-7]{8}) ", out)
         return m.group(1) if rc == 0 and m else None
 
@@ -373,8 +374,7 @@ def main():
         w = bg("wait", "--mention", "--timeout", "60")
         time.sleep(2)
         cl("s.peer", "send", "--open", "--to", "bob", "--thread", "w", "no mention here")
-        cl("s.peer", "send", "--open", "--to", "bob", "--thread", "general", "now general is a thread it has written in")
-        cl("s.peer", "current", "send", "general", "@alice look at this")
+        cl("s.peer", "current", "send", "--open", "general", "@alice look at this")
         wout, werr = w.communicate(timeout=60)
         check("wait --mention skips other mail and returns the mention", w.returncode == 0 and "look at this" in wout
               and "no mention here" not in wout, wout + werr)

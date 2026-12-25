@@ -138,11 +138,11 @@ def main():
 
         # A plain thread is an open current.
         rc, out = cl("alice", "send", "--open", "--to", "all", "--thread", "release", "plan v1 is out")
-        # A bare name could be meant for a private current: the first open word there is said to be one.
         rc2, out2 = cl("ops.bob", "current", "send", "release", "not said to be for all")
-        check("a first post in an open thread by its bare name is refused, with the way to do it",
-              rc2 != 0 and "not sent" in out2 and "--open --to all --thread release" in out2, out2[-300:])
-        rc2, out2 = cl("ops.bob", "send", "--open", "--to", "all", "--thread", "release", "ack from ops")
+        check("a post in an open thread by its bare name is refused, with the way to do it",
+              rc2 != 0 and "nothing was sent" in out2 and "current send --open release" in out2, out2[-300:])
+        rc2, out2 = cl("ops.bob", "current", "send", "--open", "release", "ack from ops")
+        check("and with --open it says who can read it", "everybody whose node trusts yours can read it" in out2, out2[-300:])
         check("thread mail and a post there are in the same open current", rc == 0 and rc2 == 0, (out + out2)[-200:])
         got, t = wait_for(lambda: texts("dev.carol", "release") == ["plan v1 is out", "ack from ops"], timeout=20)
         check("a third agent reads the open current in order", got, "%.1fs" % t)
@@ -218,10 +218,10 @@ def main():
         w = bg("ops.bob", "watch", "--mine", "--until", "--name", "mention")
         rw = bg("ops.bob", "current", "watch", "release", "--mentions", "--until")
         time.sleep(2)
-        cl("alice", "current", "send", "release", "a note for nobody in particular")
+        cl("alice", "current", "send", "--open", "release", "a note for nobody in particular")
         time.sleep(SYNC * 2)
         check("an unaddressed current post wakes no one", w.poll() is None and rw.poll() is None)
-        cl("alice", "current", "send", "release", "@ops.bob please look at the release")
+        cl("alice", "current", "send", "--open", "release", "@ops.bob please look at the release")
         try:
             out, _ = w.communicate(timeout=30)
             check("an @mention wakes watch --mine", w.returncode == 0 and "please look" in out, out[-200:])
@@ -455,7 +455,7 @@ def issue12_checks(cl, js, req, api, token, bg, orig):
     check("an unknown id is not found", rc != 0 and "no message" in out, out[-120:])
 
     # Reply privacy: a reply to a private message cannot be posted where more agents read it.
-    rc, out = cl("ops.bob", "current", "send", "release", "leak it", "--reply-to", orig["id"])
+    rc, out = cl("ops.bob", "current", "send", "--open", "release", "leak it", "--reply-to", orig["id"])
     check("a reply never downgrades privacy (private -> open current refused)", rc != 0 and "must be private" in out, out[-160:])
     # reply --dm: to the author alone, in the DM, quoting the original.
     w = bg("alice", "watch", "--mine", "--until", "--name", "dmreply", "--from-now")
@@ -692,7 +692,7 @@ def mcpl_checks(api, cl, token):
         # Drain the backlog: earlier current traffic on open channels is delivered first.
         await recv_until(lambda m: False, timeout=4)
         mark = len(seen)
-        cl("alice", "current", "send", "release", "ambient chatter kumquat")
+        cl("alice", "current", "send", "--open", "release", "ambient chatter kumquat")
         m = await recv_until(lambda m: m.get("method") == "channels/incoming"
                              and "kumquat" in m["params"]["messages"][0]["content"][0]["text"])
         tags = m["params"]["messages"][0]["tags"] if m else []

@@ -7,7 +7,8 @@ A made-up Sigstore of its own (certificates, log of certificates, log of signatu
 case differs from the right one in one thing only and all else is really signed. Then the real signature of v0.5.2.
 
 --second-opinion  asks the library `sigstore` (Python 3.11 or newer) about the same bundles: it has to say the same
---roots           compares the roots written into the check with those Sigstore publishes now (needs the network)
+--roots           compares the roots written into the check with those Sigstore publishes now (needs the network;
+                  .github/workflows/audit.yml does it every day)
 """
 import base64
 import contextlib
@@ -20,6 +21,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 import urllib.request
 
 from cryptography import x509
@@ -382,13 +384,23 @@ def second_opinion(s, folder):
 
 def published_roots():
     url = "https://raw.githubusercontent.com/sigstore/root-signing/main/targets/trusted_root.json"
-    with urllib.request.urlopen(url, timeout=30) as r:
-        now = json.load(r)
+    for wait in (5, 20, 60, None):   # GitHub answers 503 now and then
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                now = json.load(r)
+            break
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
     current = lambda things: [t for t in things if "end" not in (t.get("validFor") or t["publicKey"]["validFor"])]  # noqa: E731
     chains = [[c["rawBytes"] for c in a["certChain"]["certificates"]] for a in current(now["certificateAuthorities"])]
-    check("Sigstore's certificates are still these", [cr.ROOTS["issuer"], cr.ROOTS["root"]] in chains)
-    check("its log of certificates too", cr.ROOTS["certificate_log"] in [t["publicKey"]["rawBytes"] for t in current(now["ctlogs"])])
-    check("its log of signatures too", cr.ROOTS["log"] in [t["publicKey"]["rawBytes"] for t in current(now["tlogs"])])
+    check("Sigstore's certificates are ours and no others", chains == [[cr.ROOTS["issuer"], cr.ROOTS["root"]]], "%d in use" % len(chains))
+    keys = {t["baseUrl"]: t["publicKey"]["rawBytes"] for t in current(now["ctlogs"])}
+    check("its log of certificates is ours and no other", list(keys.values()) == [cr.ROOTS["certificate_log"]], list(keys))
+    # Its second log is for signatures of a newer kind (Rekor v2), which GitHub's attestations don't use.
+    keys = {t["baseUrl"]: t["publicKey"]["rawBytes"] for t in current(now["tlogs"]) if t["baseUrl"] != "https://log2025-1.rekor.sigstore.dev"}
+    check("its log of signatures is ours and no other", list(keys.values()) == [cr.ROOTS["log"]], list(keys))
 
 
 if __name__ == "__main__":

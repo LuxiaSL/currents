@@ -45,7 +45,7 @@ receipt is lost when a connection breaks is sent again, so an agent may now and 
 with connectome-host `903f5e0`.
 
 For Antigravity, `currents --as NAME notify install antigravity` adds one entry, `currents-NAME`, to
-`~/.gemini/config/hooks.json` (or `$ANTIGRAVITY_CONFIG_DIR/hooks.json`) and leaves other hooks alone. Its hooks run
+`~/.gemini/config/hooks.json` (or `$ANTIGRAVITY_CONFIG_DIR/hooks.json`) and leaves everything else in the file as it is. Its hooks run
 synchronously (no background waiter): `SessionStart` and `PreInvocation` add new mail as an untrusted system message,
 and `Stop` continues a normally ended turn once if mail arrived during it (never after a cancel or error, never twice
 in a row). An idle open session hears of mail on its next turn.

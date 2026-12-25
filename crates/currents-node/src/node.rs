@@ -1427,7 +1427,7 @@ impl Node {
     /// Refuses a post in the plain thread `name` unless it is clear that everyone may read it. An agent in the private
     /// current alice/launch that posts in "launch" means the private one, and nothing takes the post back. Clear is: the
     /// request says `"open": true` (checked before), it answers a post of that thread that all may read, or the agent has
-    /// written openly there before and is in no private current of that name.
+    /// written openly there before and is, and was, in no private current of that name (who was removed may not know).
     fn meant_for_all(&self, who: &Caller, name: &str, reply_to: Option<&str>) -> Result<(), ApiError> {
         if name.contains('/') {
             return Ok(()); // CREATOR/NAME, which its creator made open
@@ -1436,26 +1436,32 @@ impl Node {
             if orig.mode == "members" && orig.thread == name { return Ok(()); }
         }
         let typed = norm(name);
-        let (mut same, mut near) = (Vec::new(), Vec::new());
+        let (mut same, mut near, mut left) = (Vec::new(), Vec::new(), Vec::new());
         for id in self.store.currents_with_events()? {
             let Some((_, short)) = id.split_once('/') else { continue };
             let short = norm(short);
             if !(short.starts_with(&typed) || typed.starts_with(&short)) { continue; }
             // Only the caller's own: that another exists is not said.
-            if self.current_state(&id)?.is_some_and(|s| s.created && s.private() && s.is_member(&who.name)) {
+            let Some(s) = self.current_state(&id)?.filter(|s| s.created && s.private()) else { continue };
+            if s.is_member(&who.name) {
                 if short == typed { same.push(id) } else { near.push(id) }
+            } else if short == typed && s.former.contains(&norm(&who.name)) {
+                left.push(id)
             }
         }
         let used = self.store.wrote_openly(name, &who.sub)?;
-        if used && same.is_empty() {
+        if used && same.is_empty() && left.is_empty() {
             return Ok(());
         }
         let meant = if same.is_empty() { near } else { same };
-        let hint = match meant.as_slice() {
+        let mut hint = match meant.as_slice() {
             [] => String::new(),
             [one] => format!(" You are in the private current {one}: to post there, use that full name."),
             many => format!(" You are in the private currents {}: to post in one, use its full name.", many.join(", ")),
         };
+        if !left.is_empty() {
+            hint += &format!(" You are no longer in the private {} {}.", if left.len() == 1 { "current" } else { "currents" }, left.join(", "));
+        }
         let new = if used { "" } else { ", and you have not written there before" };
         Err(ApiError::new(409, format!(
             "not sent: \"{name}\" is an open thread that every trusted node and agent can read{new}.{hint} If it is for everyone, say so: \
@@ -4241,6 +4247,12 @@ pub(crate) mod tests {
         open(dana);
         refused(dana, json!({ "current": "launch", "text": "secret" }));
         assert_eq!(node.current_send(dana, "launch", json!({ "text": "yes", "open": true }), None).unwrap().row.mode, "members");
+        // Who has left the private current, or was removed and may not know, is asked as well.
+        let removed = finn;
+        node.current_add(eve, "h.eve/launch", &["h.finn".into()]).unwrap();
+        node.current_op(eve, &json!({ "op": "remove", "current": "h.eve/launch", "members": ["h.finn"] })).unwrap();
+        let e = refused(removed, json!({ "current": "launch", "text": "secret" }));
+        assert!(e.contains("no longer in the private current h.eve/launch") && !e.contains("use that full name"), "{e}");
         // An answer to an open post there is for its readers.
         assert_eq!(node.current_send(dana, "launch", json!({ "text": "agreed", "reply_to": post.env_id }), None).unwrap().row.mode, "members");
         // By its full name the private one takes it, and `open` does not widen that.

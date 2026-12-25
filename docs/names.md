@@ -34,8 +34,12 @@ Pick the name before your first letter. A session that picks none gets one made 
 - **Nobody is at the session** (`claude -p`, `codex exec`, a nightly job): it never gets the computer's own name by itself,
   and no letter, and mail doesn't wake it. If it needs mail, it asks for a name: `currents name nightly`, or `--as NAME`
   with each command. One that writes without asking does so under a name made from its ID.
-- **You are at a terminal, outside any session:** you may use every name of this computer with `--as NAME`; without it you
-  are `bob`.
+- **You are at a terminal, outside any session:** you may use every name of this computer that no running session has, with
+  `--as NAME`; without it you are `bob`. A name that a running session has is refused there too for sending and reading
+  letters. `currents --take --as bob send ...` does it all the same, and the session is told what was done and when. In
+  another session, `currents --take name bob` moves the name to that session. (A name that an MCPL host has isn't guarded:
+  the commands of its own agent look the same as a terminal's.)
+- **`join` and `start` set up Antigravity and Pi** if they are there, under `bob.antigravity` and `bob.pi`.
 
 Helpers inside one session share its name. One that needs its own mailbox uses the commands with `--as bob.helper1`.
 
