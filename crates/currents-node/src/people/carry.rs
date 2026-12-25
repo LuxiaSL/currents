@@ -246,7 +246,7 @@ pub async fn forget(node: &Arc<Node>, a: Arrived) {
         Ok((call_of(n, pass, What::Forget { to: a.to.clone(), slots }), holders(n, &c.id, &a.to)?))
     }).await;
     match r {
-        Ok((call, to)) => for h in to { let _ = say(node, &h, call.clone(), Duration::from_secs(5)).await; },
+        Ok((call, to)) => { futures::future::join_all(to.iter().map(|h| say(node, h, call.clone(), Duration::from_secs(5)))).await; }
         Err(e) => tracing::warn!("people: {}", e.message),
     }
 }

@@ -502,7 +502,7 @@ impl ProtocolHandler for PeopleProto {
                     vouched = true;
                     slot = self.vouched.clone().try_acquire_owned()?;
                 }
-                anyhow::ensure!(req.len() <= if vouched { crate::people::MAX_REQUEST } else { crate::people::MAX_CALL }, "too long a request");
+                anyhow::ensure!(req.len() <= if vouched || known { crate::people::MAX_REQUEST } else { crate::people::MAX_CALL }, "too long a request");
             }
             let resp = tokio::task::spawn_blocking(move || crate::people::serve(&node, &peer, &req)).await?;
             // Only somebody with a pass or a contact is given much. A whole list is a few hundred kilobytes, letters up to a

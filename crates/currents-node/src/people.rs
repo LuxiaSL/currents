@@ -59,8 +59,9 @@ const THREAD: &str = "people";
 const ASKS_THAT_WAKE: i64 = 3;
 /// The same for all else that somebody at another computer can cause: put in, put out, ended.
 const NEWS_THAT_WAKES: i64 = 5;
-/// Lists of others' currents offered to this node and not accepted.
-const MAX_OFFERS: i64 = 20;
+/// Lists of others' currents offered to this node and not accepted: from one computer, and for how long.
+const MAX_OFFERS: usize = 5;
+const OFFERED_MS: i64 = 60 * DAY_MS;
 /// A list older than this no longer lets anybody in by itself. The creator's node signs it anew every week.
 const LIST_GOOD_MS: i64 = 30 * DAY_MS;
 const SIGN_AGAIN_MS: i64 = 7 * DAY_MS;
@@ -1225,8 +1226,10 @@ fn offered(node: &Node, id: &str, version: u64) -> Result<()> {
     let current = current_of(id);
     {
         let db = node.store.conn();
-        let count: i64 = db.query_row("SELECT COUNT(*) FROM people_offers WHERE yes = 0", [], |r| r.get(0))?;
-        if count >= MAX_OFFERS || db.execute("INSERT OR IGNORE INTO people_offers (grp, version, at) VALUES (?, ?, ?)", params![id, version as i64, now_millis()])? == 0 { return Ok(()); }
+        db.execute("DELETE FROM people_offers WHERE yes = 0 AND at < ?", [now_millis() - OFFERED_MS])?;
+        let mut st = db.prepare_cached("SELECT grp FROM people_offers WHERE yes = 0")?;
+        let open = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if open.iter().filter(|o| home_of(o) == home_of(id)).count() >= MAX_OFFERS || db.execute("INSERT OR IGNORE INTO people_offers (grp, version, at) VALUES (?, ?, ?)", params![id, version as i64, now_millis()])? == 0 { return Ok(()); }
     }
     // The members of an ordinary current know that they are in it.
     if node.current_state(current)?.is_some() { return Ok(()); }
@@ -2750,7 +2753,7 @@ mod tests {
         fetch(&k, &b);
         let before = told(&b, "biscuit").len() as i64;
         let mut said = vec![];
-        for _ in 0..30 {
+        for _ in 0..25 {  // with the ends, under the 60 requests a minute that one computer may make
             said.push(state(&ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit")).to_string());
             say_to(&b, &g, None, What::End { from: "gloom".into(), to: "biscuit".into() });
         }

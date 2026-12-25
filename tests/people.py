@@ -86,6 +86,7 @@ def main():
         check("an invite into a current needs one", rc != 0 and "there is no current tidepool" in out, out[-300:])
         rc, out = cl("moss", "current", "new", "tidepool", "--people-only", "@pickle", "@biscuit", "@gloom")
         check("moss makes a current for finding people", rc == 0 and "created moss/tidepool with @pickle, @biscuit, @gloom" in out, out[-300:])
+        if rc: raise SystemExit("nothing below can work without it")
         if old:
             rc, out = cl("moss", "current", "add", "tidepool", "@fern")
             check("moss takes in fern too", rc == 0, out[-300:])

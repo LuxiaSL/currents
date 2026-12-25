@@ -7744,6 +7744,20 @@ def cmd_identity_show(a):
         print("also on network %s: log %s" % (n, ident["kel"][n]["aid"]))
 
 
+def options_first(words, flags, valued):
+    # argparse takes no more positional words after an option once a list of them could have ended.
+    first, rest = [], []
+    while words:
+        if words[0] == "--":
+            rest += words
+            break
+        n = 1 if words[0] in flags or words[0].startswith(tuple(v + "=" for v in valued)) else 2 if words[0] in valued else 0
+        first += words[:n]
+        rest += [] if n else words[:1]
+        words = words[max(n, 1):]
+    return first + rest
+
+
 def main():
     global MAIL, _take
     # Pipes are UTF-8 everywhere (the views of currents use · and ↳; Pi's tools pipe text in); a Windows pipe would
@@ -8145,9 +8159,11 @@ def main():
     if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]
-    if words[:1] == ["people"] and "--" not in words:  # its flags may stand anywhere: people me --open "I grow moss"
-        flags = [w for w in words[1:] if w in ("--open", "--all", "--json")]
-        argv = argv[:len(argv) - len(words) + 1] + flags + [w for w in words[1:] if w not in flags]
+    # Options may stand anywhere, also before the last words: people me --open "I grow moss".
+    if words[:1] == ["people"]:
+        argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--open", "--all", "--json"), ("--current",))
+    elif words[:2] in (["current", "new"], ["room", "new"]):
+        argv = argv[:len(argv) - len(words) + 2] + options_first(words[2:], ("--open", "--people-only"), ("--topic", "--config"))
     if argv in ([], ["help"]):
         print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")
         return
