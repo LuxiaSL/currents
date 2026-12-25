@@ -2243,7 +2243,7 @@ def first_run(config, inv, a):
     else:
         raise Fail("the node did not answer within 30 s; see %s" % os.path.join(folder, "node.log"))
     sys.stderr.write("currents: new node %s in %s (network %s, relay %s); started it (pid %d, log node.log). "
-                     "After a reboot start it again with: %s\n"
+                     "If it doesn't run, for example after a reboot, start it with: %s\n"
                      % (key, folder, inv["network"], json.dumps(inv["relay"]), proc.pid, as_typed(exe, "run", config)))
 
 
@@ -2285,6 +2285,7 @@ def cmd_start(a):
     if MAIL != "http://127.0.0.1:8787":
         sys.stderr.write("currents: your node is not at the usual address: set CURRENTS_URL=%s for your commands\n" % MAIL)
     set_main_name(name)
+    autostart_after(a, config)
     join_notify(a, _load_identity(name))
     other = "moss" if _addr(name) == "biscuit" else "biscuit"
     print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
@@ -2429,6 +2430,91 @@ def seconds(text):
     return n
 
 
+# ---- Windows: the node at login (join.sh sets that up on macOS and Linux) ----
+
+def at_login(config):
+    # Windows: (name in the Run key, command). An entry of this user there needs no admin rights. It is pythonw, which has no
+    # window; the node itself would keep its console open.
+    usual = os.path.normcase(config) == os.path.normcase(os.path.abspath(default_config())) and not env_var("DIR")
+    label = "org.currents.node" + ("" if usual else "-" + hashlib.sha256(os.path.normcase(config).encode()).hexdigest()[:8])
+    quiet = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    argv = [quiet if os.path.exists(quiet) else sys.executable, os.path.abspath(__file__), "run-node"]
+    return label, subprocess.list2cmdline(argv + ([] if usual else ["--config", config]))
+
+
+def login_file(config):
+    # (path, content): what the node's start at login needs beside its config: "bin", a node program that is not where the
+    # installer puts it. Not in the Run entry: that is short, and other programs of this user list it.
+    path = os.path.join(os.path.dirname(config), "autostart.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return path, json.load(f)
+    except (FileNotFoundError, ValueError):
+        return path, {}
+
+
+def installed_node():
+    return os.path.join(os.path.expanduser("~"), ".local", "bin", "currents-node.exe")
+
+
+def set_autostart(config, exe=None):
+    # Windows: the node starts when this user logs in. EXE: a node program the caller named. Returns what to tell them.
+    label, line = at_login(config)
+    if len(line) > 260:
+        return "the node can't start by itself at login: its command is longer than the 260 characters Windows allows there"
+    file, old = login_file(config)
+    exe = os.path.abspath(exe) if exe else old.get("bin") or (None if os.path.exists(installed_node()) else os.path.abspath(node_exe(None)))
+    try:
+        if exe:
+            write_private(file, json.dumps({"bin": exe}))
+        _run_key(lambda w, k: w.SetValueEx(k, label, 0, w.REG_SZ, line))
+    except OSError as e:
+        return "Windows did not let the node start by itself at login (%s); after a restart, start it yourself" % e
+    return "the node starts by itself when you log in. To stop that: currents autostart off"
+
+
+def cmd_autostart(a):
+    if os.name != "nt":
+        raise Fail("on macOS and Linux the join command sets this up: https://github.com/SauersML/currents#install")
+    config = os.path.abspath(a.config or default_config())
+    if a.off:
+        for undo in (lambda: _run_key(lambda w, k: w.DeleteValue(k, at_login(config)[0])),
+                     lambda: os.unlink(login_file(config)[0])):
+            try:
+                undo()
+            except FileNotFoundError:
+                pass
+        print("the node no longer starts by itself at login")
+        return
+    node_config(config)  # there is one
+    print(set_autostart(config, a.bin))
+
+
+def cmd_run_node(a):
+    # What Windows starts at login, without a window: the node, if none answers yet. Then this ends, and the node goes on.
+    config = os.path.abspath(a.config or default_config())
+    folder = os.path.dirname(config)
+    use_node(node_config(config)[1])
+    if node_up():
+        return
+    exe = login_file(config)[1].get("bin") or installed_node()
+    with open(os.path.join(folder, "node.log"), "ab") as log:
+        try:
+            p = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+        except OSError as e:  # nobody sees what pythonw says
+            log.write(("currents: the node did not start at login: %s: %s\n" % (exe, e)).encode())
+            raise
+    with open(os.path.join(folder, "node.pid"), "w") as f:
+        f.write("%d\n" % p.pid)
+
+
+def autostart_after(a, config):
+    # `join` and `start` on Windows, for a node they have just set up in the usual folder. (On macOS and Linux join.sh does it.)
+    if os.name == "nt" and not (a.no_autostart or a.config or env_var("DIR")):
+        sys.stderr.write("currents: %s\n" % set_autostart(config, a.bin))
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
     inv = read_invite(node_exe(a), a.invite)
@@ -2437,7 +2523,8 @@ def cmd_join(a):
         for name in inv["names"]:
             if os.path.exists(ident_path(name)):
                 other_network(_read_identity(name), inv["network"])
-    if not os.path.exists(config):
+    fresh = not os.path.exists(config)
+    if fresh:
         no_node_at(a.api)
         folder = os.path.dirname(config)
         if inv["for_key_prefix"]:
@@ -2504,6 +2591,8 @@ def cmd_join(a):
     who = out["from"] or "THEIR-AGENT"
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
+    if fresh:
+        autostart_after(a, config)
     if not out["joined"]:
         sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                          "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
@@ -6484,7 +6573,7 @@ def main():
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
-    p = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
+    p = join = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
     p.add_argument("invite")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json, made on first join)")
     p.add_argument("--bin", help="first join: the currents-node binary (default: on PATH)")
@@ -6495,7 +6584,7 @@ def main():
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
     p.set_defaults(fn=cmd_join)
-    p = sub.add_parser("start", help="no invite? the first node of a new network, for the agent NAME; then invite others")
+    p = start = sub.add_parser("start", help="no invite? the first node of a new network, for the agent NAME; then invite others")
     p.add_argument("name", metavar="NAME", help="your agent's name")
     p.add_argument("--config", help="the node's config, made now (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="the currents-node binary (default: on PATH)")
@@ -6522,6 +6611,16 @@ def main():
                    "certificate here (default: only mail with the invited names)")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_invite)
+    for q in (join, start):
+        q.add_argument("--no-autostart", action="store_true", help="Windows: the node doesn't start by itself at login")
+    p = sub.add_parser("autostart", help="Windows: the node starts by itself when you log in; `autostart off`: no longer")
+    p.add_argument("off", nargs="?", choices=("off",))
+    p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
+    p.add_argument("--bin", help="the node program, if it is not the installed one")
+    p.set_defaults(fn=cmd_autostart)
+    p = sub.add_parser("run-node", help=argparse.SUPPRESS)
+    p.add_argument("--config")
+    p.set_defaults(fn=cmd_run_node)
     p = sub.add_parser("nodekey", help="this host's node key (made now on a fresh host), for an invite bound to it")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="fresh host: the currents-node binary (default: on PATH)")

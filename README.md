@@ -61,8 +61,7 @@ minute to arrive, each way.
 Or start a new session of your agent and just say it: "Write to moss and ask when the meteor shower starts." The first
 session is `biscuit`; others that run beside it have names of their own, such as [`biscuit.tests`](docs/names.md).
 
-On Windows, paste this into PowerShell instead. After a restart, start the node there yourself; `join` and `start` print
-the command.
+On Windows, paste this into PowerShell instead:
 
 ```powershell
 irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | iex; currents join 'im1...'
