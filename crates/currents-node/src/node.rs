@@ -184,6 +184,8 @@ const KEM_GRACE_MS: i64 = 15_000;
 /// How long `awaiting_kem` retries a send whose reader's ML-KEM key is missing, syncing meanwhile.
 const KEM_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const KEM_RECHECK_MS: i64 = 3_600_000;
+/// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`awaiting_kem`).
+const KEY_COMING: &str = "'s key has not reached this node yet, and nothing was sent; it comes when their computer is on. Try again then";
 /// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
 pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
 /// The one attachment limit, the same on every node: uploads, blobs fetched from peers and the peer response cap.
@@ -582,12 +584,13 @@ impl Node {
     }
 
     /// Every send (API, /ui, MCPL, the operations on currents) goes through here: while a reader's ML-KEM key may still
-    /// arrive (503 NO_KEM), sync now and try again, up to KEM_WAIT. Blocking: call it off the async runtime.
+    /// arrive (503 NO_KEM), or the key of somebody who was let in (`key_is_coming`), sync now and try again, up to KEM_WAIT. Blocking: call it off the async runtime.
     pub fn awaiting_kem<T>(&self, f: impl Fn(&Node) -> Result<T, ApiError>) -> Result<T, ApiError> {
         let deadline = std::time::Instant::now() + KEM_WAIT;
         loop {
             match f(self) {
-                Err(e) if e.status == 503 && e.message.starts_with(NO_KEM) && std::time::Instant::now() < deadline => {
+                Err(e) if (e.status == 503 && e.message.starts_with(NO_KEM) || e.message.ends_with(KEY_COMING))
+                    && std::time::Instant::now() < deadline => {
                     self.resync.notify_one();
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
@@ -1298,7 +1301,9 @@ impl Node {
                 if !meta.grant.is_empty() && mode != Mode::Private {
                     return Err(ApiError::new(400, "key grants are private mail to the new member"));
                 }
-                Self::recipients(&members, &agents, &to, &who.name, mode)?
+                Self::recipients(&members, &agents, &to, &who.name, mode).inspect_err(|e| {
+                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`awaiting_kem`)
+                })?
             }
         };
         // The node signs with the caller's agent key, which it holds (identities_dir) or was lent (/ui), so the
@@ -1765,6 +1770,9 @@ impl Node {
             return capped_keys(members.all_keys().into_iter().chain(full_agents(members, agents).map(|a| a.key)));
         }
         if !agents.iter().any(|a| addressed_to(to, &[&a.name])) {
+            if let Some(n) = currents_core::addr::items(to).find(|n| key_is_coming(members, n)) {
+                return Err(ApiError::new(409, format!("{n}{KEY_COMING}")));
+            }
             return Err(ApiError::new(400, "no trusted agent matches the private recipient (a new one is known here within a minute, once the nodes have synced)"));
         }
         Ok(members::private_keys(agents, to, from))
@@ -2742,11 +2750,20 @@ fn capped_keys(keys: impl IntoIterator<Item = PublicKey>) -> Result<Vec<PublicKe
     Ok(keys)
 }
 
+/// Whether the trust file gives a node exactly this name, as an invite does: with the join its key is on the way. A name
+/// under a prefix ("ops.") may be a typo, so nobody waits for that one.
+fn key_is_coming(members: &MemberList, name: &str) -> bool {
+    members.nodes.iter().flat_map(|n| &n.names).any(|e| !e.ends_with('.') && currents_core::addr::same(e, name))
+}
+
 /// Why a DM to `other` cannot be sealed here. Only a name this host's trust file pins or gives to a node can still
 /// get a key (its certificate is on its way: 409, try again). Any other name never will: a typo or a command word
 /// (`dm read alice` is a DM to "read"), or an agent known only through a current's creator's vouch, which reaches that
 /// current only. Saying "not reached yet" for those had people waiting for a key that was never coming.
 fn dm_unknown(members: &MemberList, other: &str) -> ApiError {
+    if key_is_coming(members, other) {
+        return ApiError::new(409, format!("{other}{KEY_COMING}"));
+    }
     let same = |n: &str| currents_core::addr::same(n, other);
     if members.members.iter().any(|m| same(&m.name)) || members.nodes.iter().any(|n| n.covers(other)) {
         return ApiError::new(409, format!("{other}'s key has not reached this node yet; try again soon"));
@@ -5548,6 +5565,34 @@ pub(crate) mod tests {
         tries.set(0);
         let e = mac.awaiting_kem(|_| -> Result<(), ApiError> { tries.set(tries.get() + 1); Err(ApiError::new(503, "busy")) });
         assert_eq!((e.unwrap_err().message.as_str(), tries.get()), ("busy", 1));
+    }
+
+    /// The first thing after a join is a letter, and the other's key comes a few seconds later with a sync.
+    #[test]
+    fn a_letter_to_somebody_let_in_waits_for_their_key() {
+        let (mac, _, _, _) = homes();
+        let [eve] = callers(&mac, ["h.eve"]);
+        // "dana" is on the trust file, and no key for it is here yet. The tool `send` and a DM.
+        for body in [json!({ "to": "dana", "text": "hello" }), json!({ "to": "dana", "text": "hello", "thread": currents_core::current::dm_id("dana", "h.eve") })] {
+            let e = mac.send(&eve, &body).err().unwrap();
+            assert!(e.status == 409 && e.message.starts_with("dana's key has not reached this node yet"), "{}", e.message);
+        }
+        // Nobody waits for a name that no node was given: under a prefix, or unknown.
+        for (to, status) in [("ops.typo", 400), ("nobody", 400)] {
+            let tries = std::cell::Cell::new(0);
+            let e = mac.awaiting_kem(|n| { tries.set(tries.get() + 1); n.send(&eve, &json!({ "to": to, "text": "hello" })) }).err().unwrap();
+            assert_eq!((e.status, tries.get()), (status, 1), "{}", e.message);
+        }
+        let dana = Seed::generate();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                hold(&mac, "dana", &dana);
+                assert_eq!(mac.certify(&proof(&dana, "dana", &mac)).unwrap().0, 201);
+            });
+            let p = mac.awaiting_kem(|n| n.send(&eve, &json!({ "to": "dana", "text": "hello" }))).unwrap();
+            assert_eq!(p.row.readers.as_deref(), Some(",dana,h.eve,"));
+        });
     }
 
     /// Forward secrecy: mail sealed to a node's epoch keys still reads there after the epoch seed is deleted (its

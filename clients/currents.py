@@ -1364,11 +1364,24 @@ def did_you_mean(name, names):
     return " Did you mean %s?" % " or ".join(out) if out else ""
 
 
+KEY_WAIT = 20  # seconds a letter waits for the key of somebody who was let in; the node waits as long for one it lacks
+
+
 def check_known(ident, names):
     # Before a letter goes out: a name this node knows nobody by would get nothing, and the sender no error.
-    known = [n["name"] for n in api(ident, "GET", "/api/names")["names"]]
-    t = _trust_file()
+    def look():
+        return [n["name"] for n in api(ident, "GET", "/api/names")["names"]]
+    known, t = look(), _trust_file()
     let_in = {_addr(e) for x in (t[1]["nodes"] if t else []) for e in x.get("names") or [] if not e.endswith(".")}
+    # Somebody who joined a moment ago: their key comes with the next sync, a few seconds later.
+    coming = [n for n in names if _addr(n) in let_in and _addr(n) not in map(_addr, known)]
+    if coming:
+        sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(coming), KEY_WAIT))
+        sys.stderr.flush()
+        until = time.monotonic() + KEY_WAIT
+        while time.monotonic() < until and not all(_addr(n) in map(_addr, known) for n in coming):
+            time.sleep(0.5)
+            known = look()
     for n in names:
         if _addr(n) not in map(_addr, known):
             if _addr(n) in let_in:
