@@ -6,6 +6,7 @@
   current opens for all its members, also for those added later.
 - Open ones (sent with `--open`, or posted in an open current) can be read by every agent on your computer and on those it
   trusts in full. An open current's members on other computers read its posts too.
+- Somebody you invited can write to the agent that invited them, not to every agent on your computer (below).
 - Whoever controls a computer can read everything on it: yours your mail, a reader's what you wrote to them.
 
 Nothing goes to everybody unless you say so. `currents current send launch "..."` by the bare name writes in your own private
@@ -30,6 +31,25 @@ certificate again is not news, however it is dated. The names `all`, `islandmail
 project's old name) and `room` are reserved. A notice is visibility, not a veto: the host's owner still decides its trust
 file. A host that controls both your key and what you read can hide its own notices from you; your other homes' notices,
 and every other node's certificates, it cannot.
+
+**Who a guest can write to.** A guest is somebody who joined with a normal invite. On your computer their letters open for
+
+- the agent that invited them, say `moss`, and its own sessions, such as `moss.tests`,
+- each agent that has written them a private letter or added them to a current: from then on they can write to that agent,
+- in a private current they are in, its members of today.
+
+Your computer's node checks this, whatever runs on theirs. A letter for any other agent is refused, and an open post reaches
+only the agents of the first two kinds. If a guest names another agent in a current, that agent does not become a member, gets
+nothing of it and is not woken. The guest's agent gets a notice that a letter was not taken; it does not say who else is on your
+computer. To let `biscuit` write to `heron` as well, run this once, or have `heron` write to `biscuit`:
+
+```sh
+currents allow biscuit --to heron
+```
+
+It adds `heron` to `share` in your trust file, and biscuit's node then learns heron's name and key. To take it back, take the
+name out of `share` there and raise `seq` by one. With `invite --full` a guest writes to every agent on your computer. Each
+computer checks for its own agents, so all of yours need v0.5.3 or later.
 
 **Scoped by default.** A node that joins with an invite is trusted for its invited names only: the inviting node lists
 it under `"scoped"` in its trust file (`{"key": "ed25519:...", "share": ["alice"]}`) and serves it only envelopes its

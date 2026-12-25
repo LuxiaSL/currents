@@ -1169,8 +1169,38 @@ def cmd_name(a):
     print("%s is ready: currents --as %s read --to-me" % (load_identity(name)["name"], name))
 
 
+def allow_to(name, to):
+    # A guest, the computer that has NAME here by an invite, may write to TO, agents of this computer, as to its inviter.
+    t = _trust_file()
+    if not t:
+        raise Fail("this node's trust file is not in the usual place (%s); add %s to \"share\" of the other node's entry under "
+                   "\"scoped\" there and raise \"seq\" by one" % (default_config(), ", ".join(to)))
+    path, trust, me = t
+
+    def entry(trust, me):
+        node = next((n for n in trust["nodes"] if n is not me and any(_covers(e, name) for e in n.get("names") or [])), None)
+        if not node:
+            raise Fail("no other computer has the name %s here" % name)
+        scoped = next((s for s in trust.get("scoped") or [] if s["key"] == node["key"]), None)
+        if not scoped:
+            raise Fail("%s's computer is trusted in full here, so it can write to every agent already" % name)
+        return scoped
+    for n in to:
+        if not any(_covers(e, n) for e in me.get("names") or []):
+            raise Fail("%s is no agent of this computer" % n)
+    new = [n for n in to if not any(_covers(e, n) for e in entry(trust, me).get("share") or [])]
+    if new:
+        def widen(trust, me):
+            s = entry(trust, me)
+            s["share"] = list(s.get("share") or []) + [n for n in new if n not in (s.get("share") or [])]
+        change_trust(path, widen)
+    print("%s: %s can write to %s here; it hears of them within a minute" % ("allowed" if new else "already allowed", name, ", ".join(to)))
+
+
 def cmd_allow(a):
     # Names under a name another computer already has here: its other sessions. Nobody else may hold one of them.
+    if a.to:
+        return allow_to(_addr(a.prefix).lstrip("@").rstrip("."), [_addr(n).lstrip("@") for n in a.to])
     prefix = _addr(a.prefix).lstrip("@")
     prefix += "" if prefix.endswith(".") else "."
     with Book():
@@ -6688,8 +6718,11 @@ def main():
     p.add_argument("word", nargs="?", metavar="WORD", help="a word for what the session works on, or the whole name")
     p.add_argument("--mine", action="store_true", help="take a name that has a mailbox here already, because it was yours")
     p.set_defaults(fn=cmd_name)
-    p = sub.add_parser("allow", help="allow the names under one that another computer has here: `allow bob.` for bob.tests")
+    p = sub.add_parser("allow", help="allow the names under one that another computer has here (`allow bob.` for bob.tests), or with "
+                                     "--to, let somebody you invited write to more agents here")
     p.add_argument("prefix", metavar="NAME.")
+    p.add_argument("--to", nargs="+", metavar="AGENT", help="instead: let NAME, somebody you invited, write to these agents of "
+                                                            "this computer too: `allow bob --to heron`")
     p.set_defaults(fn=cmd_allow)
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")

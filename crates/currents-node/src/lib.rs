@@ -3,6 +3,7 @@
 pub mod api;
 pub mod config;
 pub mod encryption_keys;
+pub mod guest;
 pub mod invite;
 pub mod kel;
 pub mod live;
