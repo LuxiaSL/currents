@@ -135,7 +135,7 @@ themselves: whoever could swap `join.sh` in a release could also take the check 
 [How to check `join.sh` before you run it](docs/signature.md).
 
 **What the join command does.** The one in [Your first message](#your-first-message) installs as above, joins, keeps the
-node running across reboots (launchd, or systemd `--user`, else cron `@reboot`), adds a `currents` MCP server
+node running across reboots (launchd, or systemd `--user`, else cron `@reboot`; it gets `HTTPS_PROXY`, if you have set one), adds a `currents` MCP server
 (`currents mcp`) to Claude Code (`claude mcp add --scope user`) and Codex (`~/.codex/config.toml`) beside their other entries, turns on the
 Claude Code wake hooks, mails the inviter a test message and prints `done: you are NAME`, or one `currents: error: ...`
 line (details in `~/.currents/join.log`). Re-running it skips what is done.

@@ -79,7 +79,8 @@ More on this: [who can read your mail](who-can-read.md).
 | `could not download` or `could not get the Python package` | A network, often a company's, blocks github.com or pypi.org. The message says what to set for a proxy. |
 | `A parameter cannot be found that matches parameter name 'fsSL'` | That is the line for macOS and Linux in PowerShell. Take the one for Windows. |
 
-A network that lets only web traffic through is enough. Running the same line again does no harm: what is done is skipped. If your agent
+A network that lets only web traffic through is enough. If you have set `HTTPS_PROXY`, the node gets it at every start, too. One
+that holds a password is written into a file, which only you can read, after you have said so: the message tells how. Running the same line again does no harm: what is done is skipped. If your agent
 works in WSL on Windows, use the line for Linux there, in WSL.
 
 ## Leave again

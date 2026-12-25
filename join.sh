@@ -11,6 +11,7 @@
 #   --test-to NAME   who gets the self-test mail (default: the inviter, else the inviting host's first agent)
 #   --no-test        skip the test mail
 #   --api HOST:PORT  the node's loopback API on a fresh host          --no-service   no autostart (tests)
+#   --keep-proxy-password   the node's service gets HTTPS_PROXY also when it holds a password (in a file only you can read)
 #   --ref TAG        install that release (default: the one this join.sh came with)
 #   --from DIR       install the release files in DIR, with the install.sh there (a draft, CI builds)
 # A log of every step goes to ~/.currents/join.log.
@@ -34,7 +35,7 @@ LABEL=org.currents.node UNIT=currents-node
 LABEL="${CURRENTS_SERVICE_LABEL:-${ISLANDMAIL_SERVICE_LABEL:-$LABEL}}"
 LOG="$IM/join.log"
 
-INVITE="" START="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM=""
+INVITE="" START="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM="" KEEP=""
 die() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; exit 1; }
 no() { printf 'currents: error: %s. Nothing was changed.\n' "$*" >&2; exit 1; }   # before anything is done, so without a log
 say() { printf 'currents: %s\n' "$*"; printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
         --no-test) TEST=0; shift ;;
         --api) API="${2:?--api needs HOST:PORT}"; shift 2 ;;
         --no-service) SERVICE=0; shift ;;
+        --keep-proxy-password) KEEP=$1; shift ;;
         --ref) REF="${2:?--ref needs a tag, such as v0.5.2}"; shift 2 ;;
         --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | grep '^#' 2>/dev/null || echo "usage: join.sh INVITE [options]"; exit 0 ;;
@@ -213,6 +215,21 @@ stop_bg_node() {  # the node join started by hand, so the service can take its p
 unit_word() {  # one word of a systemd command; a plain path stays as it is, so that an existing unit is recognized
     case "$1" in *[!A-Za-z0-9_./-]*) printf '"%s"' "$(printf %s "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g')" ;; *) printf %s "$1" ;; esac
 }
+CLIENT="$SHARE/currents.py"
+[ -f "$CLIENT" ] || CLIENT="$SHARE/$CMD.py"
+proxy() {  # KIND FILE [--old FILE]: this session's web proxy goes into the service's file, too. $PROXY: what was done
+    PROXY=$(CURRENTS_DIR="$IM" "$PY" "$CLIENT" service-proxy "$@" $KEEP 2>>"$LOG") || PROXY=same
+}
+proxy_said() {
+    case "$PROXY" in
+        changed*) say "the node gets ${PROXY#changed } at every start, too (without it again: the same line with HTTPS_PROXY= before bash)" ;;
+        removed*) say "the node no longer gets ${PROXY#removed }" ;;
+    esac
+}
+no_password() {  # a proxy's password is written nowhere without a word: true if there is one, and it says $1
+    case "$PROXY" in password*) ;; *) return 1 ;; esac
+    say "autostart: $1, because ${PROXY#password } holds a password, and it would have to be written into a file. If that is fine (only you can read the file), run the same line again with --keep-proxy-password at its end"
+}
 if [ "$SERVICE" = 1 ]; then
     start=$(printf '%q run %q' "$NODE_BIN" "$CONFIG")   # for a shell
     case "$(uname -s)" in
@@ -220,7 +237,15 @@ if [ "$SERVICE" = 1 ]; then
             plist="$HOME/Library/LaunchAgents/$LABEL.plist"
             mkdir -p "$HOME/Library/LaunchAgents"
             if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
-                say "autostart: launchd job $LABEL already loaded"
+                PROXY=same; [ ! -f "$plist" ] || proxy plist "$plist"
+                case "$PROXY" in
+                    changed*|removed*)
+                        run launchctl bootout "gui/$(id -u)/$LABEL" || true
+                        for _ in $(seq 1 50); do launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break; sleep 0.2; done
+                        run launchctl bootstrap "gui/$(id -u)" "$plist" || die "launchd did not start the node again; try: launchctl bootstrap gui/$(id -u) $(printf %q "$plist")"
+                        say "autostart: launchd job $LABEL, started again"; proxy_said ;;
+                    *) no_password "launchd job $LABEL already loaded, but without the proxy" || say "autostart: launchd job $LABEL already loaded" ;;
+                esac
             elif other_service; then
                 say "autostart: the node already runs under another service; no new launchd job"
             else
@@ -237,10 +262,10 @@ if [ "$SERVICE" = 1 ]; then
  <key>StandardErrorPath</key><string>$IM/node/node.log</string>
 </dict></plist>
 EOF
-                mv -f "$plist.new" "$plist"
-                stop_bg_node
-                if run launchctl bootstrap "gui/$(id -u)" "$plist"; then
-                    say "autostart: launchd job $LABEL"
+                proxy plist "$plist.new" --old "$plist"
+                if no_password "not set up"; then rm -f "$plist.new"
+                elif mv -f "$plist.new" "$plist"; stop_bg_node; run launchctl bootstrap "gui/$(id -u)" "$plist"; then
+                    say "autostart: launchd job $LABEL"; proxy_said
                 else
                     say "autostart: launchd refused the job here (no GUI session?); it loads at next login"
                     node_up || start_node_bg || die "the node did not start; see $IM/node/node.log"
@@ -252,21 +277,38 @@ EOF
                 mkdir -p "$(dirname "$unit")"
                 printf '[Unit]\nDescription=currents node\nAfter=network-online.target\n\n[Service]\nExecStart=%s run %s\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n' \
                     "$(unit_word "$NODE_BIN")" "$(unit_word "$CONFIG")" >"$unit.new"
-                if cmp -s "$unit.new" "$unit" && systemctl --user is-active -q "$UNIT"; then
-                    rm -f "$unit.new"; say "autostart: systemd --user unit already running"
+                proxy systemd "$unit.new" --old "$unit"
+                if [ -f "$unit" ] && systemctl --user is-active -q "$UNIT"; then
+                    rm -f "$unit.new"
+                    proxy systemd "$unit"
+                    case "$PROXY" in
+                        changed*|removed*)
+                            run systemctl --user daemon-reload && run systemctl --user restart "$UNIT" || die "systemctl --user restart $UNIT failed"
+                            say "autostart: systemd --user unit $UNIT, started again"; proxy_said ;;
+                        *) no_password "systemd --user unit already running, but without the proxy" || say "autostart: systemd --user unit already running" ;;
+                    esac
                 elif other_service; then
                     rm -f "$unit.new"; say "autostart: the node already runs under another service; no new unit"
+                elif no_password "not set up"; then rm -f "$unit.new"
                 else
                     mv -f "$unit.new" "$unit"
                     stop_bg_node
                     run systemctl --user daemon-reload && run systemctl --user enable --now "$UNIT" \
                         || die "systemctl --user enable $UNIT failed"
                     say "autostart: systemd --user unit $UNIT (headless host: loginctl enable-linger keeps it up after logout)"
+                    proxy_said
                 fi
             elif command -v crontab >/dev/null; then
                 line="@reboot $start >>$(printf %q "$IM/node/node.log") 2>&1"
-                if crontab -l 2>/dev/null | grep '^@reboot ' | grep -qF " run $(printf %q "$CONFIG") "; then say "autostart: cron @reboot already set"
-                else { crontab -l 2>/dev/null || true; echo "$line"; } | crontab - && say "autostart: cron @reboot"; fi
+                table=$(mktemp) was=" already set"
+                crontab -l >"$table" 2>/dev/null || true
+                grep '^@reboot ' "$table" | grep -qF " run $(printf %q "$CONFIG") " || { was=""; echo "$line" >>"$table"; }
+                proxy cron "$table"
+                if ! no_password "cron @reboot$( [ -n "$was" ] && echo "$was, but without the proxy" || echo " not set up")"; then
+                    if [ -z "$was" ] || [ "$PROXY" != same ]; then crontab "$table" || die "crontab refused the line; after a reboot run: $start"; fi
+                    say "autostart: cron @reboot$was"; proxy_said
+                fi
+                rm -f "$table"
             else
                 say "autostart: no systemd --user or cron here; after a reboot run: $start"
             fi ;;
@@ -277,8 +319,6 @@ node_up || { start_node_bg || die "the node is not running; see $IM/node/node.lo
 
 # 4. The mail tools: the client is an MCP server too (currents mcp), for Claude Code and Codex. The entries name no agent:
 # each session has a name of its own (docs/names.md), and the first one gets this computer's.
-CLIENT="$SHARE/currents.py"
-[ -f "$CLIENT" ] || CLIENT="$SHARE/$CMD.py"
 pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
 m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && "$PY" "$CLIENT" mcp --help >/dev/null 2>&1 \
