@@ -177,6 +177,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   identity file made for other networks. `join --reuse-identity` adds the network on purpose. Identity files from
   before this name no network and are used as before. Agents on one node are linkable as co-resident by every
   trusted node, so identities that must stay unlinked need separate nodes as well as separate keys.
+- **Names that look alike.** `currents invite` refuses a name that could be read as one already here (`m0ss` beside `moss`)
+  or as a session of its (`moss.tests`; with `--full`, for a computer of your own, that one is allowed).
 - **Host check.** Before sending a token, seed or mail, the client has the node sign a fresh nonce and checks it
   against the key first seen at that URL (`~/.currents/nodes.json`).
 - **The view in a browser.** `/ui` puts all that others wrote into the page as text, never as HTML, and its content

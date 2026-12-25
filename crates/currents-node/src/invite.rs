@@ -350,6 +350,19 @@ fn holder(list: &MemberList, name: &str, except: Option<&str>) -> Option<String>
     list.nodes.iter().find(|n| Some(n.key.as_str()) != except && n.covers(name)).map(|n| format!("node {:?}", n.name))
 }
 
+/// Why `name` could be taken for an agent that this trust file gives a computer or pins: written like it ("m0ss" beside
+/// moss), or, unless the invite is for a computer of one's own (FULL), like one of its sessions ("moss.tests").
+fn looks_like(list: &MemberList, name: &str, full: bool) -> Option<String> {
+    let skeleton = currents_core::addr::skeleton;
+    let held = || list.members.iter().map(|m| &m.name).chain(list.nodes.iter().flat_map(|n| &n.names));
+    if let Some(h) = held().find(|h| overlaps(&skeleton(h), &skeleton(name))) {
+        return Some(format!("{name} looks like {h}, which is here already"));
+    }
+    let under = |h: &str, n: &str| !h.ends_with('.') && cert::entry_covers(&format!("{h}."), n);
+    held().find(|h| under(&skeleton(h), &skeleton(name)) && !(full && under(h, name)))
+        .map(|h| format!("{name} looks like a session of {h}'s"))
+}
+
 /// Whether two namespace entries can cover a common name (an exact name, or a prefix ending in '.').
 fn overlaps(a: &str, b: &str) -> bool {
     cert::entry_covers(a, b) || cert::entry_covers(b, a) || currents_core::addr::norm(a) == currents_core::addr::norm(b)
@@ -506,6 +519,9 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     for n in &names {
         if let Some(h) = holder(&node.members.read().unwrap(), n, None) {
             return Err(ApiError::new(409, format!("{n} is already held here by {h}; invite with a name nobody holds")));
+        }
+        if let Some(why) = looks_like(&node.members.read().unwrap(), n, full) {
+            return Err(ApiError::new(409, format!("{why}: letters from the two would be hard to tell apart. Nobody was invited; take another name")));
         }
     }
     if name.len() + current.len() + from.len() > 200 {
@@ -1278,6 +1294,11 @@ pub(crate) mod tests {
         assert_eq!(inv.node.addrs, vec!["192.0.2.7:4433".to_string()]);
         assert_eq!(inv.relay, vec!["n0".to_string()]);
         assert_eq!(inv.node.key, fmt_key(&n.seed.public()));
+        // A name that could be taken for alice's, or for a session of hers.
+        for (name, why) in [("a1ice", "looks like alice"), ("AL1CE", "looks like alice"), ("alice.tests", "a session of alice"), ("a1ice.tests", "a session of alice"), ("alicent", "")] {
+            let refused = issue(&n, name, "", "alice", 0, "").err().map(|e| e.message);
+            assert!(refused.as_ref().map_or(why.is_empty(), |r| !why.is_empty() && r.contains(why)), "{name}: {refused:?}");
+        }
         // Any changed byte breaks the signature.
         let mut raw = b58_decode(&s[3..]).unwrap();
         raw[1 + 32 + 32 + 4 + 16 + 1] ^= 1;
