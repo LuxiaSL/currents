@@ -1313,6 +1313,7 @@ impl Node {
         // The first post in a current somebody else added the agent to is its yes, and who reads it there is news then.
         let says_yes = mode == Mode::Private && meta.event.is_none()
             && meta.current.as_deref().is_some_and(|c| self.place(who, c).is_ok_and(|p| p == crate::wake::Place::Added));
+        let mut narrowed = None; // whom an answer goes to, where its "to" says more
         let recipients = match &meta.current {
             Some(current) => {
                 if *current != thread {
@@ -1329,26 +1330,13 @@ impl Node {
                 if !meta.grant.is_empty() && mode != Mode::Private {
                     return Err(ApiError::new(400, "key grants are private mail to the new member"));
                 }
-                let keys = Self::recipients(&members, &agents, &to, &who.name, mode).inspect_err(|e| {
+                narrowed = match (&meta.reply_to, mode) {
+                    (Some(e), Mode::Private) => self.store.by_env(e, who)?.and_then(|o| self.answered(&agents, &o, &to, &who.name)),
+                    _ => None,
+                };
+                Self::recipients(&members, &agents, narrowed.as_deref().unwrap_or(&to), &who.name, mode).inspect_err(|e| {
                     if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`awaiting_kem`)
-                })?;
-                // A client from before v0.5.3 answers all that a private letter names. "all" or "ops." there may be more
-                // than who got it. A single name somebody typed is meant.
-                if mode == Mode::Private && is_broadcast(&to) {
-                    let orig = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten();
-                    if let Some(got) = orig.and_then(|o| o.got()) {
-                        let named: Vec<String> = currents_core::addr::items(&to).map(|n| norm(n.as_ref())).collect();
-                        let reach = names_with_keys(&agents, &keys.iter().map(fmt_key).collect::<Vec<_>>());
-                        if reach.iter().any(|n| *n != norm(&who.name) && !got.contains(n) && !named.contains(n)) {
-                            self.unrate(&who.sub, "message");
-                            self.unrate(&who.sub, "broadcast");
-                            return Err(ApiError::new(400, format!(
-                                "not sent: {to} is more than those who got the letter you answer. To them: currents send --to {} TEXT",
-                                got.iter().filter(|n| **n != norm(&who.name)).cloned().collect::<Vec<_>>().join(","))));
-                        }
-                    }
-                }
-                keys
+                })?
             }
         };
         // The node signs with the caller's agent key, which it holds (identities_dir) or was lent (/ui), so the
@@ -1363,7 +1351,7 @@ impl Node {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
             if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text, meta.reply_to.as_deref())?
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
-                return Ok(Posted { reaches: self.reaches(&row.recipient, &who.sub), row, repeated: true, sealed: None });
+                return Ok(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub), row, repeated: true, sealed: None });
             }
         }
         let mut hybrid = true;
@@ -1522,7 +1510,7 @@ impl Node {
                 // Not here at all: the sender was revoked, and the roster learns of it at the end of a refresh.
                 let row = self.store.by_agent_sig(sig)?.ok_or_else(|| ApiError::new(401, "session expired or membership changed"))?;
                 if !self.store.visible(&row, who) { return Err(ApiError::new(409, "signed message already stored")); }
-                let reaches = self.reaches(&to, &who.sub);
+                let reaches = self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub);
                 return Ok(Posted { row, reaches, repeated: true, sealed: None });
             }
         };
@@ -1552,7 +1540,7 @@ impl Node {
         let reaches = match &meta.current {
             Some(_) if !to.starts_with("room:") => self.reaches(&to, &who.sub),
             Some(current) => self.current_reaches(current, who),
-            None => self.reaches(&to, &who.sub),
+            None => self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub),
         };
         Ok(Posted { row, reaches, repeated: false, sealed: Some(sealed) })
     }
@@ -1718,10 +1706,12 @@ impl Node {
         if o.sender_sub == currents_core::wire::NOTICE_SUB {
             return Err(ApiError::new(400, "that was a notice of this node: nobody reads an answer to it"));
         }
-        // Not `recipient`: a sender can write "all" there, and the letter reached one.
+        // `recipient` can name more than got it: `post` narrows that (`answered`).
         let me = norm(&who.name);
-        let mut to = o.got().unwrap_or_else(|| vec![norm(&o.sender)]);
-        to.retain(|n| *n != me);
+        let all = format!("{},{}", o.sender, o.recipient);
+        let mut to: Vec<String> = currents_core::addr::items(&all).map(|n| norm(n.as_ref())).filter(|n| *n != me).collect();
+        to.sort();
+        to.dedup();
         if to.is_empty() { to.push(me); }
         self.post(who, &json!({ "to": to.join(","), "thread": o.thread, "text": text, "reply_to": o.env_id }))
     }
@@ -1855,6 +1845,34 @@ impl Node {
         }
         self.current_send(who, &current, json!({ "text": text }), Some(&event))?;
         Ok((current, unknown))
+    }
+
+    /// Whom `me`'s private answer to the private letter `letter` goes to, when it is written to `to`. A sender writes what it
+    /// likes as "to", and the letter may have reached fewer: what stands in both counts as far as the letter came. Its sender,
+    /// and whom somebody names anew, are meant. None: it is no private letter.
+    fn answered(&self, agents: &[Agent], letter: &Row, to: &str, me: &str) -> Option<String> {
+        use currents_core::addr::{items, same};
+        if letter.mode != "private" { return None; }
+        // One written here went to whom it is sealed to. `readers` lacks those who block its sender, and nothing here may
+        // show that. One from elsewhere can be sealed to more than this node let it reach.
+        let had: Vec<String> = if letter.writer.trim_end_matches('=') == fmt_key(&self.me()) {
+            names_with_keys(agents, &letter.wrapped_to.split(',').map(String::from).collect::<Vec<_>>())
+        } else {
+            letter.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from).collect()
+        };
+        let named: Vec<String> = items(&letter.recipient).map(|n| norm(n.as_ref())).collect();
+        let mut out: Vec<String> = Vec::new();
+        for n in items(to).map(|n| norm(n.as_ref())) {
+            if same(&n, &letter.sender) || !named.contains(&n) {
+                out.push(n);
+            } else {
+                out.extend(had.iter().chain([&norm(&letter.sender)]).filter(|h| addressed_to(&n, &[h.as_str()])).cloned());
+            }
+        }
+        out.sort();
+        out.dedup();
+        if out.iter().any(|n| !same(n, me)) { out.retain(|n| !same(n, me)); }
+        Some(out.join(","))
     }
 
     /// The exact keys a post is sealed to. Members mode: every pinned agent and node key and every certified agent
@@ -4685,24 +4703,46 @@ pub(crate) mod tests {
             let l = node.post(eve, &json!({ "to": "dana", "thread": "oak", "text": format!("only you {i}") })).unwrap().row;
             node.store.conn().execute("UPDATE messages SET recipient = ? WHERE id = ?", rusqlite::params![to, l.id]).unwrap();
             let l = node.store.by_env(&l.env_id, dana).unwrap().unwrap();
-            assert_eq!(l.to_message()["got_by"], json!(["dana", "h.eve"]), "{to}");
+            assert_eq!(l.to_message()["narrows"], true, "{to}");
             let a = node.page_answer(dana, "oak", &format!("page {i}"), Some(&currents_core::short_id(&l.env_id)), false).unwrap().row;
-            assert_eq!((a.recipient.as_str(), a.readers.as_deref()), ("h.eve", Some(",dana,h.eve,")), "{to}");
+            assert_eq!(a.readers.as_deref(), Some(",dana,h.eve,"), "{to}");
+            // And an answer to that answer, whose "to" says as much.
+            let more = node.page_answer(dana, "oak", &format!("more {i}"), Some(&currents_core::short_id(&a.env_id)), false).unwrap().row;
+            assert_eq!(more.readers.as_deref(), Some(",dana,h.eve,"), "{to}");
             // As a client from before answers.
-            let e = node.send(dana, &json!({ "to": names_all, "thread": "oak", "text": format!("old {i}"), "mode": "private", "reply_to": l.env_id }))
-                .err().unwrap();
-            assert!(e.status == 400 && e.message.contains("more than those who got the letter") && e.message.contains("--to h.eve TEXT"), "{}", e.message);
+            let p = node.send(dana, &json!({ "to": names_all, "thread": "oak", "text": format!("old {i}"), "mode": "private", "reply_to": l.env_id })).unwrap();
+            assert_eq!((p.row.readers.as_deref(), p.reaches), (Some(",dana,h.eve,"), vec!["h.eve".to_string()]), "{to}");
         }
-        // A letter that did reach all it names is answered to all of them, and says nothing more.
-        let l = node.post(eve, &json!({ "to": "dana,h.finn", "thread": "oak", "text": "you two" })).unwrap().row;
-        assert!(l.to_message().get("got_by").is_none());
-        node.new_current(eve, "den", &["dana".into()], "", false).unwrap();
-        let post = node.current_send(eve, "h.eve/den", json!({ "text": "to the members" }), None).unwrap().row;
-        assert!(post.mode == "private" && post.to_message().get("got_by").is_none());
-        let l = node.post(eve, &json!({ "to": "dana,h.", "thread": "oak", "text": "dana and mine" })).unwrap().row;
-        assert_eq!(l.to_message()["got_by"], json!(["dana", "h.eve", "h.finn"]));
-        let a = node.send(dana, &json!({ "to": "h.eve,h.", "thread": "oak", "text": "old, to the same", "mode": "private", "reply_to": l.env_id })).unwrap().row;
+        // Whom somebody names anew is meant, and so is a group that the letter doesn't name.
+        let l = node.post(eve, &json!({ "to": "dana", "thread": "oak", "text": "you alone" })).unwrap().row;
+        assert!(l.to_message().get("narrows").is_none());
+        let a = node.post(dana, &json!({ "to": "h.", "thread": "oak", "text": "finn, too", "reply_to": l.env_id })).unwrap().row;
         assert_eq!(a.readers.as_deref(), Some(",dana,h.eve,h.finn,"));
+        // From elsewhere, sealed to more than this node let it reach, and to one whom its "to" doesn't name.
+        let l = node.post(eve, &json!({ "to": "dana,h.finn", "thread": "oak", "text": "from afar" })).unwrap().row;
+        node.store.conn().execute("UPDATE messages SET recipient = 'dana,all', readers = ',dana,h.eve,', node = 'ed25519:x' WHERE id = ?", [l.id]).unwrap();
+        let answer = |text: &str| node.page_answer(dana, "oak", text, Some(&currents_core::short_id(&l.env_id)), false).unwrap().row.readers;
+        assert_eq!(answer("one").as_deref(), Some(",dana,h.eve,"));
+        node.store.conn().execute("UPDATE messages SET recipient = 'dana', readers = ',dana,h.eve,h.finn,' WHERE id = ?", [l.id]).unwrap();
+        assert_eq!(answer("two").as_deref(), Some(",dana,h.eve,"));
+    }
+
+    /// An answer to a team of any size goes to all of it, and nobody can tell from it who blocks whom.
+    #[test]
+    fn a_team_is_answered_whole_and_a_block_shows_nowhere() {
+        let (node, _, _, _) = homes();
+        let [dana, eve, finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let more: Vec<String> = (0..12).map(|i| format!("h.long-name-{i:02}")).collect();
+        for n in &more { callers(&node, [n.as_str()]); }
+        node.rules_change(&finn, &json!({ "do": "block", "name": "h.eve" })).unwrap();
+        let l = node.post(&eve, &json!({ "to": "dana,h.", "thread": "oak", "text": "all of us" })).unwrap().row;
+        assert!(!l.readers.as_deref().unwrap().contains("h.finn"));
+        let shown = l.to_message().to_string();
+        assert!(!shown.contains("finn") && !shown.contains("h.long"), "{shown}");
+        let p = node.page_answer(&dana, "oak", "yes", Some(&currents_core::short_id(&l.env_id)), false).unwrap();
+        for n in more.iter().map(String::as_str).chain(["h.eve", "h.finn"]) {
+            assert!(p.row.readers.as_deref().unwrap().contains(&format!(",{n},")) && p.reaches.iter().any(|r| r == n), "{n}: {:?}", p.row.readers);
+        }
     }
 
     /// A 208th member was added with the answer 200, and never saw the current: no vouch holds more than 200.
