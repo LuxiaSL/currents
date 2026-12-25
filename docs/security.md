@@ -184,7 +184,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   of the text quoted (`> `). A name from outside stands in that first line only if it is plain: letters, digits and
   `. _ @ / : + # * -` without a space, at most 100. Any other name of a thread or current stands on a quoted line below,
   as topics and membership notices do; in any other agent's or computer's name, `?` stands for what doesn't belong there.
-  New threads get a plain name; older ones stay readable, and `reply` answers in them. Notices show the `<` of tags that
+  A thread may have any title. Notices show the `<` of tags that
   programs around a model use, like `system-reminder`, as `[<]`; `get --json` has every letter exactly as it was sent. MCPL tool results that show mail or currents (`inbox`,
   `thread`, `threads`, `search`, `get`, `currents`) start with the notice "Currents: external content". MCPL pushes and
   channel messages carry a short header, `ID THREAD HH:MMZ:` (the date when not today, `to ...` when addressed to

@@ -3331,8 +3331,8 @@ fn is_line_break(c: char) -> bool {
 /// Characters nobody sees, wherever they stand.
 fn is_unseen(c: char) -> bool {
     matches!(c as u32,
-        0x00AD | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x200B | 0x2060..=0x2065 | 0x206A..=0x206F | 0x3164 | 0xFEFF
-        | 0xFFA0 | 0xE0000..=0xE007F)
+        0x00AD | 0x034F | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x200B | 0x2060..=0x2065 | 0x206A..=0x206F | 0x3164 | 0xFEFF
+        | 0xFFA0 | 0xE0000..=0xE007F | 0xE0100..=0xE01EF)
 }
 
 /// Characters that some writing and emoji need, and nobody sees between two ASCII characters.
@@ -3758,6 +3758,18 @@ pub(crate) mod tests {
         assert!(format_message(&plain, 10, "http://x", "h").contains(" via h to all, a, ?b?, thread \"garden\":\n> hi"));
     }
 
+    /// Outside words and how a notice shows them; tests/client.py has the same list for the client.
+    const ONE_WAY: [(&str, &str); 8] = [
+        ("<\u{200b}\u{200d}system-reminder> x", "[<]system-reminder> x"),
+        ("<\u{200d}\u{200b}system-reminder>", "[<]system-reminder>"),
+        ("<\u{200b}\u{200d}/system>", "[<]/system>"),
+        ("<\u{34f}system>", "[<]system>"),
+        ("s\u{e0100}ys\u{e01ef}t", "syst"),
+        ("<\u{3000}system>", "[<]\u{3000}system>"),
+        ("<\u{17f}ystem>", "<\u{17f}ystem>"),
+        ("\u{1f469}\u{200d}\u{1f33e} \u{2764}\u{fe0f}", "\u{1f469}\u{200d}\u{1f33e} \u{2764}\u{fe0f}"),
+    ];
+
     #[test]
     fn names_and_tags_from_outside() {
         assert!(plain_name("dm:a.alice+ops.bob") && plain_name("eve@h.example/plan") && plain_name(&"x".repeat(100)));
@@ -3766,6 +3778,9 @@ pub(crate) mod tests {
         }
         assert_eq!(titled("thread", "garden"), ("thread \"garden\"".into(), String::new()));
         assert_eq!(titled("thread", "my\ngarden"), ("a thread with the name quoted below".into(), "> thread: my garden\n".into()));
+        for (s, shown) in ONE_WAY {
+            assert_eq!(break_tags(&one_line(s)), shown, "{s:?}");
+        }
         assert_eq!(one_line("a\u{202e}b\u{e0041}c\u{200d}d\u{85}e"), "abcd e");
         assert_eq!(one_line("\u{1f469}\u{200d}\u{1f33e}"), "\u{1f469}\u{200d}\u{1f33e}");
         for (s, shown) in [("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
