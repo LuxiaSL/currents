@@ -15,8 +15,6 @@ const SMALL_BLOBS: usize = 2 * SMALL_BLOB;
 /// What is left at once, for one node. The rest follows in the next round.
 const LETTERS: usize = 10;
 const RECEIPTS: usize = 1000;
-/// Left again after this long: some of those who had it may have gone.
-const AGAIN_MS: i64 = 3 * DAY_MS;
 
 /// What a node needs to write to an agent of this one, and to send receipts: a sync tells the same.
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -185,9 +183,9 @@ pub async fn carry(node: &Arc<Node>, load: Load, every: Duration) {
         })).await;
         let done = match packed {
             Ok(Some((call, large))) => {
-                let held = leave_word(node, &load.grp, &key, format!("letter {id}"), call).await > 0;
-                if held && !large.is_empty() { tell_large(node, &key, id, large).await; }
-                marks(vec![id.clone()], held.then(|| now_millis() + AGAIN_MS), held).await
+                let held = leave_word(node, &load.grp, &key, format!("letter {id}"), call).await;
+                if held.is_some() && !large.is_empty() { tell_large(node, &key, id, large).await; }
+                marks(vec![id.clone()], held.map(|at| at + LEFT_AGAIN_MS), held.is_some()).await
             }
             Ok(None) => {
                 tell_large(node, &key, id, vec![]).await;
@@ -205,8 +203,8 @@ pub async fn carry(node: &Arc<Node>, load: Load, every: Duration) {
         Ok(call_of(n, None, What::Carried(Carried { keys, receipts: list, ..Default::default() })))
     }).await;
     if let Ok(call) = call {
-        let held = leave_word(node, &load.grp, &key, "receipts".into(), call).await > 0;
-        let _ = marks(receipts, held.then(|| now_millis() + AGAIN_MS), held).await;
+        let held = leave_word(node, &load.grp, &key, "receipts".into(), call).await;
+        let _ = marks(receipts, held.map(|at| at + LEFT_AGAIN_MS), held.is_some()).await;
     }
 }
 

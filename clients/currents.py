@@ -3497,7 +3497,8 @@ def show_people(v, find=""):
         else:
             print("%s asks to write to you: currents people yes %s   (or no, or block)\n> %s" % (name, name, _one_line(q["words"])))
     for c in v.get("offered", []):
-        print("you are offered the current %s, for finding people. To take part: currents current accept %s" % (_one_line(c), shlex.quote(_one_line(c))))
+        print("you are offered the current %s, for finding people. To take part: currents current accept %s   To say no: currents current leave %s"
+              % (_one_line(c), shlex.quote(_one_line(c)), shlex.quote(_one_line(c))))
     for c in v["currents"]:
         everybody = c["people"]
         hits = [p for p in everybody if find.lower() in (p["name"] + " " + p["words"]).lower()]
@@ -3573,7 +3574,7 @@ def cmd_people(a):
                "no": "%s said no" % name,
                "unknown": "%s is not to be found any more" % name,
                "older": "%s's Currents is too old for this (before 0.5.4).%s" % (name, later),
-               "refused": "%s's computer did not take your ask: %s.%s" % (name, _one_line(out.get("why") or "no reason given"), later),
+               "refused": "%s's computer did not take your ask.%s" % (name, later),
                "full": "%s has too many asks waiting.%s" % (name, later)}.get(
                    state, "%s's computer is off or cannot be reached now.%s" % (name, later)))
     elif do == "yes":

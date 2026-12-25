@@ -47,8 +47,14 @@ pub fn valid_list(list: &str) -> bool {
         && current.split_once('/').is_some_and(|(creator, n)| valid_name(creator) && name(n)))
 }
 
-/// How long a pass is good. A member's node gets a new one whenever it fetches the list from the creator's node.
-pub const PASS_MS: i64 = 60 * 86_400_000;
+/// A new mark (see `Pass`): random, so it tells nobody a name or a key.
+pub fn new_mark() -> String {
+    b64u(&crate::random_bytes::<16>())
+}
+
+fn valid_mark(m: &str) -> bool {
+    m.len() == 22 && b64u_decode(m).is_some_and(|b| b.len() == 16)
+}
 
 fn sign(seed: &Seed, bytes: &[u8]) -> String {
     b64u(&seed.sign(bytes))
@@ -60,12 +66,16 @@ fn check_sig(key: &str, sig: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The creator's node's word that `node` is in the current and may write under `names`, those of its members there.
+/// The creator's node's word that `node` is in the current and may write under `names`, those of its members there. It has
+/// no end date. Each name has a mark of its own, made when it came into the current, and the signed list holds the marks
+/// that count. A name that is put out, or given to somebody else, loses its mark, and every pass with it is void.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Pass {
     pub list: String,
     pub node: String,
     pub names: Vec<String>,
+    /// One for each name, in the same order.
+    pub marks: Vec<String>,
     /// The current holds only the list: its members see each other nowhere else, and nothing is posted there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only: bool,
@@ -74,29 +84,32 @@ pub struct Pass {
 }
 
 impl Pass {
-    pub fn issue(seed: &Seed, network: &str, list: &str, node: &str, names: &[String], only: bool, ts: &str) -> Pass {
-        let mut p = Pass { list: list.into(), node: node.into(), names: names.to_vec(), only, ts: ts.into(), sig: String::new() };
+    /// `names`: each with its mark.
+    pub fn issue(seed: &Seed, network: &str, list: &str, node: &str, names: &[(String, String)], only: bool, ts: &str) -> Pass {
+        let (names, marks) = names.iter().cloned().unzip();
+        let mut p = Pass { list: list.into(), node: node.into(), names, marks, only, ts: ts.into(), sig: String::new() };
         p.sig = sign(seed, &p.bytes(network));
         p
     }
 
     fn bytes(&self, network: &str) -> Vec<u8> {
-        signed(wire::PEOPLE_PASS, network, &[self.list.as_bytes(), self.node.as_bytes(), self.names.join(",").as_bytes(),
+        signed(wire::PEOPLE_PASS, network, &[self.list.as_bytes(), self.node.as_bytes(), self.names.join(",").as_bytes(), self.marks.join(",").as_bytes(),
                                              if self.only { b"only" } else { b"current" }, self.ts.as_bytes()])
     }
 
     pub fn check(&self, network: &str) -> Result<()> {
         ensure!(valid_list(&self.list) && parse_key(&self.node).is_ok() && parse_ts(&self.ts).is_some()
-                && self.names.len() <= crate::members::MAX_NAMES && self.names.iter().all(|n| valid_name(n)), "malformed pass");
+                && self.names.len() <= crate::members::MAX_NAMES && self.names.iter().all(|n| valid_name(n))
+                && self.marks.len() == self.names.len() && self.marks.iter().all(|m| valid_mark(m)), "malformed pass");
         check_sig(home_of(&self.list), &self.sig, &self.bytes(network))
     }
 
-    pub fn good_at(&self, now: i64) -> bool {
-        parse_ts(&self.ts).is_some_and(|t| (now - PASS_MS..now + 3_600_000).contains(&t))
+    pub fn covers(&self, name: &str) -> bool {
+        self.mark_of(name).is_some()
     }
 
-    pub fn covers(&self, name: &str) -> bool {
-        self.names.iter().any(|e| norm(e) == norm(name))
+    pub fn mark_of(&self, name: &str) -> Option<&str> {
+        self.names.iter().position(|e| norm(e) == norm(name)).and_then(|i| self.marks.get(i)).map(String::as_str)
     }
 }
 
@@ -143,19 +156,19 @@ pub fn valid_addrs(addrs: &[String]) -> bool {
     addrs.len() <= MAX_ADDRS && addrs.iter().all(|a| a.parse::<std::net::SocketAddr>().is_ok())
 }
 
-/// A card in the list, and the version of the list that brought it.
+/// A card in the list, the mark its name has there, and the version of the list that brought it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
     pub at: u64,
+    pub mark: String,
     pub card: Card,
 }
 
-/// A name at a node that is no longer in the current, and the version of the list that says so: an old pass for it is void.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Out {
+/// The mark of a name that is in the current, whether or not it wants to be found, and the version of the list that brought it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct In {
+    pub mark: String,
     pub at: u64,
-    pub node: String,
-    pub name: String,
 }
 
 /// The creator's node's signature over one version of the whole list.
@@ -170,18 +183,18 @@ pub struct Head {
 }
 
 /// The hash of a list, whatever order it comes in. A card counts by its signature, which covers all of it.
-pub fn digest(entries: &[Entry], out: &[Out]) -> String {
-    let mut e: Vec<_> = entries.iter().map(|e| (norm(&e.card.name), &e.card.node, &e.card.sig, e.at)).collect();
-    let mut o: Vec<_> = out.iter().map(|o| (&o.node, norm(&o.name), o.at)).collect();
+pub fn digest(entries: &[Entry], marks: &[In]) -> String {
+    let mut e: Vec<_> = entries.iter().map(|e| (norm(&e.card.name), &e.card.node, &e.card.sig, &e.mark, e.at)).collect();
+    let mut m: Vec<_> = marks.iter().collect();
     e.sort();
-    o.sort();
+    m.sort();
     let mut h = blake3::Hasher::new();
     let mut put = |parts: &[&[u8]]| { h.update(&crate::paseto::pae(parts)); };
-    for (name, node, sig, at) in e {
-        put(&[b"card", name.as_bytes(), node.as_bytes(), sig.as_bytes(), &at.to_be_bytes()]);
+    for (name, node, sig, mark, at) in e {
+        put(&[b"card", name.as_bytes(), node.as_bytes(), sig.as_bytes(), mark.as_bytes(), &at.to_be_bytes()]);
     }
-    for (node, name, at) in o {
-        put(&[b"out", node.as_bytes(), name.as_bytes(), &at.to_be_bytes()]);
+    for i in m {
+        put(&[b"in", i.mark.as_bytes(), &i.at.to_be_bytes()]);
     }
     h.finalize().to_hex().to_string()
 }
@@ -199,15 +212,16 @@ impl Head {
     }
 
     /// Whether the creator's node signed exactly this list. Each card must be good on its own too.
-    pub fn check(&self, network: &str, entries: &[Entry], out: &[Out]) -> Result<()> {
+    pub fn check(&self, network: &str, entries: &[Entry], marks: &[In]) -> Result<()> {
         ensure!(valid_list(&self.list) && parse_ts(&self.ts).is_some(), "malformed list");
         check_sig(home_of(&self.list), &self.sig, &self.bytes(network))?;
-        ensure!(entries.len() <= MAX_LISTED && digest(entries, out) == self.hash, "the list is not the one that was signed");
+        ensure!(entries.len() <= MAX_LISTED && digest(entries, marks) == self.hash, "the list is not the one that was signed");
+        let mut there = std::collections::HashSet::new();
+        for i in marks { ensure!(valid_mark(&i.mark) && there.insert(i.mark.as_str()), "the list contradicts itself"); }
         let mut names = std::collections::HashSet::new();
         for e in entries {
-            ensure!(e.card.list == self.list && names.insert(norm(&e.card.name))
-                    && !out.iter().any(|o| o.node == e.card.node && norm(&o.name) == norm(&e.card.name)),
-                    "the list contradicts itself");
+            // Each card has a mark of its own.
+            ensure!(e.card.list == self.list && names.insert(norm(&e.card.name)) && there.remove(e.mark.as_str()), "the list contradicts itself");
         }
         Ok(())
     }
@@ -283,13 +297,13 @@ mod tests {
     #[test]
     fn a_pass_goes_with_one_key_its_names_and_one_network() {
         let (k, pickle) = (Seed::generate(), Seed::generate());
-        let p = Pass::issue(&k, NET, &tidepool(&k), &fmt_key(&pickle.public()), &["pickle".into()], true, &now_ts());
+        let p = Pass::issue(&k, NET, &tidepool(&k), &fmt_key(&pickle.public()), &[("pickle".into(), new_mark())], true, &now_ts());
         p.check(NET).unwrap();
         assert!(p.covers("Pickle") && !p.covers("pickle.snails") && !p.covers("moss"));
         assert!(p.check("other").is_err());
-        let now = crate::now_millis();
-        assert!(p.good_at(now) && !p.good_at(now + PASS_MS + 60_000));
-        for change in [|p: &mut Pass| p.names.push("moss".into()), |p: &mut Pass| p.list = p.list.replace("tidepool", "reef"),
+        assert!(p.mark_of("PICKLE") == Some(p.marks[0].as_str()) && p.mark_of("moss").is_none());
+        for change in [|p: &mut Pass| p.names.push("moss".into()), |p: &mut Pass| { p.names.push("moss".into()); p.marks.push(new_mark()) },
+                       |p: &mut Pass| p.marks[0] = new_mark(), |p: &mut Pass| p.list = p.list.replace("tidepool", "reef"),
                        |p: &mut Pass| p.node = fmt_key(&Seed::generate().public()),
                        |p: &mut Pass| p.only = false,
                        |p: &mut Pass| p.list = tidepool(&Seed::generate())] {
@@ -316,18 +330,21 @@ mod tests {
     fn a_list_is_whole_or_refused() {
         let k = Seed::generate();
         let id = tidepool(&k);
-        let entry = |name: &str, at| Entry { at, card: Card::issue(&Seed::generate(), NET, &id, name, "hello", false, &[], &now_ts()) };
+        let entry = |name: &str, at| Entry { at, mark: new_mark(), card: Card::issue(&Seed::generate(), NET, &id, name, "hello", false, &[], &now_ts()) };
         let all = vec![entry("moss", 1), entry("biscuit", 2)];
-        let out = vec![Out { at: 3, node: fmt_key(&Seed::generate().public()), name: "gloom".into() }];
-        let h = Head::issue(&k, NET, &id, 3, &now_ts(), &digest(&all, &out));
-        h.check(NET, &all, &out).unwrap();
-        h.check(NET, &[all[1].clone(), all[0].clone()], &out).unwrap();
-        assert!(h.check(NET, &all[..1], &out).is_err(), "somebody left out");
-        assert!(h.check(NET, &all, &[]).is_err(), "somebody put out is hidden");
-        assert!(h.check(NET, &[all[0].clone(), entry("biscuit", 2)], &out).is_err(), "somebody exchanged");
+        // gloom is in it, and does not want to be found.
+        let marks: Vec<In> = all.iter().map(|e| In { mark: e.mark.clone(), at: e.at }).chain([In { mark: new_mark(), at: 3 }]).collect();
+        let h = Head::issue(&k, NET, &id, 3, &now_ts(), &digest(&all, &marks));
+        h.check(NET, &all, &marks).unwrap();
+        h.check(NET, &[all[1].clone(), all[0].clone()], &marks).unwrap();
+        assert!(h.check(NET, &all[..1], &marks).is_err(), "somebody left out");
+        assert!(h.check(NET, &all, &marks[..2]).is_err(), "gloom left out");
+        assert!(h.check(NET, &[all[0].clone(), entry("biscuit", 2)], &marks).is_err(), "somebody exchanged");
         let mut old = h.clone();
         old.version = 9;
-        assert!(old.check(NET, &all, &out).is_err(), "a version of its own");
+        assert!(old.check(NET, &all, &marks).is_err(), "a version of its own");
+        let without = &marks[1..];
+        assert!(Head::issue(&k, NET, &id, 3, &now_ts(), &digest(&all, without)).check(NET, &all, without).is_err(), "a card of somebody who is not in it");
     }
 
     #[test]

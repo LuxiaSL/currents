@@ -1679,6 +1679,7 @@ impl Node {
                 self.current_send(who, current, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members }))
                     .map(|_| json!({}))
             }
+            "leave" if crate::people::decline(self, who, current)? => Ok(json!({ "people_only": true })),
             "leave" => self.current_send(who, current, json!({ "text": "left the current" }), Some(&Event::Leave {})).map(|_| json!({})),
             "vouch" => {
                 if !currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
