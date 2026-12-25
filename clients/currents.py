@@ -21,6 +21,7 @@ import base64
 import csv
 import datetime
 import hashlib
+import html
 from http.client import HTTPException
 import ipaddress
 import json
@@ -1493,20 +1494,62 @@ class Refused(Fail):
     """Nothing listens at the node's address, so nothing of the request went out."""
 
 
-REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for
+REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for: systemd starts a node again after 10
 
 
 def when_back(ask):
     # What ASK gets from the node. A node this computer has had before may be restarting: while its address refuses, ASK
-    # runs again, for REFUSED_WAIT seconds. Only then: a request that went out is never sent twice.
-    until = time.monotonic() + REFUSED_WAIT
+    # runs again, for REFUSED_WAIT seconds. Only then: a request that went out is never sent twice. A node that is off,
+    # as far as can be told at the first refusal, is not waited for; one that ends after that is restarting.
+    until, may = time.monotonic() + REFUSED_WAIT, None
     while True:
         try:
             return ask()
         except Refused:
-            if time.monotonic() >= until or MAIL not in known_nodes():
+            if may is None:
+                may = REFUSED_WAIT > 0 and MAIL in known_nodes() and own_may_return()
+            if not may or time.monotonic() >= until:
                 raise
         time.sleep(0.25)
+
+
+def own_may_return():
+    # Whether the node at MAIL may be back soon. Of one whose config is elsewhere this client can't tell: it may.
+    config = default_config()
+    try:
+        with open(config, encoding="utf-8") as f:
+            at = json.load(f).get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
+    except (OSError, ValueError, AttributeError):
+        return True
+    return MAIL != "http://" + at or may_return(config)
+
+
+def started_pid(config):
+    # The program that join, start or run-node started for CONFIG; None if there is no note of one.
+    try:
+        with open(os.path.join(os.path.dirname(config), "node.pid")) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def may_return(config):
+    # Whether a node that refuses may answer soon: its program runs, or launchd or systemd starts it again. (What starts
+    # it at login, on Windows or by cron, doesn't.) Without a note of its program nobody can tell: it may.
+    pid = started_pid(config)
+    if pid is None or proc_start(pid):
+        return True
+    for folder, end in (("Library/LaunchAgents", ".plist"), (".config/systemd/user", ".service")):
+        folder = os.path.join(os.path.expanduser("~"), folder)
+        for name in os.listdir(folder) if os.path.isdir(folder) else ():
+            try:
+                if name.endswith(end):
+                    with open(os.path.join(folder, name), encoding="utf-8") as f:
+                        if config in html.unescape(f.read()):
+                            return True
+            except (OSError, ValueError):
+                pass
+    return False
 
 
 def not_running(at):
@@ -2384,15 +2427,12 @@ def node_up(wait=10):
 
 def came_up(config):
     # Whether the node of CONFIG answers. One that this client started may still be starting, from this same command a
-    # minute ago: as long as its program runs it has a minute, any other the time a restart takes.
-    try:
-        with open(os.path.join(os.path.dirname(config), "node.pid")) as f:
-            pid = int(f.read())
-    except (OSError, ValueError):
-        pid = 0
-    began = time.monotonic()
+    # minute ago: as long as its program runs it has a minute, one that may return the time a restart takes, and one that
+    # is off none.
+    began, may = time.monotonic(), None
     while not node_up(5):
-        if time.monotonic() - began >= (60 if pid > 0 and proc_start(pid) else REFUSED_WAIT):
+        may = may_return(config) if may is None else may
+        if time.monotonic() - began >= (60 if proc_start(started_pid(config)) else REFUSED_WAIT if may else 0):
             return False
         time.sleep(0.2)
     return True
@@ -8061,7 +8101,7 @@ def main():
     a.program = program
     _take = a.take
     # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.
-    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl") else 10
+    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl") else 15
     try:
         MAIL = checked_node_url(MAIL)
         own_node()

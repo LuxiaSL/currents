@@ -2286,8 +2286,9 @@ def still_starting():
         finally:
             p.kill()
             p.wait()
+        im.REFUSED_WAIT, t = 30, time.monotonic()
         said = join()
-        assert "is not running" in said, said
+        assert "is not running" in said and time.monotonic() - t < 15, said  # off: said at once
     print("ok: the same join again waits for a node that is still starting")
 
 
@@ -2378,7 +2379,34 @@ def restarting():
         im.REFUSED_WAIT = 0.6
         said, took = fails()
         assert "cannot reach" in said and took >= 0.6, (said, took)
-    print("ok: a command waits for a node that restarts, and sends nothing twice")
+        # Its config is here, and the program that was started for it has ended: off, and said at once. Unless launchd or
+        # systemd has it: that starts it again.
+        config = im.default_config()
+        os.makedirs(os.path.dirname(config))
+        with open(config, "w") as f:
+            json.dump({"api_listen": "127.0.0.1:%d" % port}, f)
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        with open(os.path.join(os.path.dirname(config), "node.pid"), "w") as f:
+            f.write("%d\n" % ended.pid)
+        im.REFUSED_WAIT = 30
+        said, took = fails()
+        assert "cannot reach" in said and took < 15, (said, took)
+        unit = os.path.join(d, ".config", "systemd", "user", "currents-node.service")
+        os.makedirs(os.path.dirname(unit))
+        home, im.os.path.expanduser = im.os.path.expanduser, lambda p: d if p == "~" else home(p)
+        try:
+            for text, may in (("ExecStart=currents-node run /another/config.json", False), ("ExecStart=currents-node run " + config, True)):
+                with open(unit, "w") as f:
+                    f.write(text)
+                assert im.may_return(config) is may, text
+            with open(os.path.join(os.path.dirname(config), "node.pid"), "w") as f:
+                f.write("%d\n" % os.getpid())
+            os.unlink(unit)
+            assert im.may_return(config) is True
+        finally:
+            im.os.path.expanduser = home
+    print("ok: a command waits for a node that restarts, not for one that is off, and sends nothing twice")
 
 
 def pace():

@@ -109,10 +109,14 @@ def main():
         def meanwhile(*args):
             stop("a")
             wait_for(lambda: not answers(ports["a"][0]))
-            got = []
+            # In the node's place a program that ends after 3 s, as the old node does in a restart.
+            old, got = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3)"]), []
+            with open(path("a", "node", "node.pid"), "w") as f:
+                f.write("%d\n" % old.pid)
             t = threading.Thread(target=lambda: got.append(cl("a", *args)))
             t.start()
-            time.sleep(3)
+            old.wait()
+            time.sleep(1)
             waited = not got
             with open(path("a", "node", "node.log"), "ab") as log:
                 p = subprocess.Popen([a.bin, "run", path("a", "node", "config.json")], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -173,6 +177,9 @@ def main():
         says = "It may be restarting; if it stays away, start it with: currents-node run " + path("a", "node", "config.json")
         check("any command says how to start a node that is not running", wait_for(lambda: says in cl("a", "who")[1])[0])
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
+        began = time.monotonic()
+        cl("a", "who")
+        check("without waiting for one that is off", time.monotonic() - began < 8, "%.1fs" % (time.monotonic() - began))
         check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
               and "currents-node run " + path("a", "node", "config.json") in out, out)
         check("and nothing on that computer has changed", state() == before)
