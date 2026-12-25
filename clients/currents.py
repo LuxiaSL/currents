@@ -4784,7 +4784,38 @@ def whoami_text(key, name):
     return "\n".join(said)
 
 
+def codex_tools_out(path):
+    # Takes what join.sh appended to Codex's config.toml out again, with the line end before it: every other byte stays,
+    # so a file that had no line end at its end has none again. False when nothing of ours is there; Fail, and no change,
+    # when somebody has added to our part.
+    try:
+        text = read_raw(path) or ""
+        if not re.search(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)[\].]", text):
+            return False
+        parts = list(re.finditer(r'(\r?\n|\A)\[mcp_servers\.(currents|islandmail)\]\r?\ncommand = "[^"\n]*"\r?\n'
+                                 r'args = \["[^"\n]*(currents|islandmail)\.py", "mcp"\](\r?\n|\Z)', text))
+        if len(parts) != 1:
+            raise ValueError("the part for Currents isn't as join wrote it")
+        before, after = text[:parts[0].start()], text[parts[0].end():]
+        rest = re.sub(r"(?m)^[ \t]*(#.*)?\r?$", "", after).strip()
+        if rest and not rest.startswith("[") or re.search(r"(?m)^[ \t]*\[mcp_servers\.%s[\].]" % parts[0].group(2), before + "\n" + after):
+            raise ValueError("there is more in the part for Currents than join wrote")
+        glue = "\n" if before and after and not before.endswith("\n") and not after.startswith(("\n", "\r\n")) else ""
+        if before or after or os.path.exists(path + ".bak-currents"):
+            write_text(path, before + glue + after, newline="")
+        else:  # join made it: there was no file, so there is no copy of it either
+            os.unlink(os.path.realpath(path))
+        return True
+    except (OSError, ValueError) as e:
+        raise Fail("%s was left as it is: %s. By hand, take out the part that begins with [mcp_servers.currents], or with "
+                   "[mcp_servers.islandmail] from before the new name" % (path, e)) from None
+
+
 def cmd_mcp(a):
+    if a.remove:
+        path = os.path.join(codex_home() or os.path.expanduser("~/.codex"), "config.toml")
+        print(("removed the mail tools from %s" if codex_tools_out(path) else "no mail tools of Currents in %s") % shown_path(path))
+        return
     global _in_tools
     _in_tools = True
     out, sys.stdout = sys.stdout, sys.stderr  # only MCP goes to the real stdout
@@ -6340,6 +6371,7 @@ def main():
     p.add_argument("prefix", metavar="NAME.")
     p.set_defaults(fn=cmd_allow)
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
+    p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
     p = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
     p.add_argument("invite")
