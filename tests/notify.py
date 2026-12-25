@@ -76,9 +76,18 @@ def main():
         return cl("alice", "watch", "--mine", "--until", *args, timeout=timeout)
 
     def background_watch(*args):
+        name = args[args.index("--name") + 1] if "--name" in args else "main-session"
+        def start():  # of the file with its starting point, which is written anew
+            try:
+                st = os.stat(cursor(name))
+                return st.st_mtime_ns, st.st_ino
+            except FileNotFoundError:
+                return None
+        was = start()
         p = subprocess.Popen([sys.executable, im, "--as", "alice", "watch", "--mine", "--until", *args], env=as_session("alice"),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=project)
-        time.sleep(3)  # it has read its starting point and opened the stream
+        if "--from-now" in args:  # else it starts where the last one ended, and gets what comes from here on in any case
+            wait_for(lambda: start() != was or p.poll() is not None, timeout=60, every=0.05)
         return p
 
     cursor = lambda name: os.path.join(client_dir, "watch-%s-alice-%s.last" % (hashlib.sha256(net.pub["n"].encode()).hexdigest(), name))
