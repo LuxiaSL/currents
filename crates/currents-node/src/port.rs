@@ -24,7 +24,8 @@ fn node_at(addr: SocketAddr) -> Option<String> {
     let mut s = TcpStream::connect_timeout(&addr, wait).ok()?;
     s.set_read_timeout(Some(wait)).ok()?;
     s.set_write_timeout(Some(wait)).ok()?;
-    write!(s, "GET /api/node HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").ok()?;
+    // In one piece: `write!` on a socket sends each part by itself, and who answers after the first resets the rest.
+    s.write_all(format!("GET /api/node HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
     let mut raw = Vec::new();
     let _ = s.take(64 << 10).read_to_end(&mut raw); // what came before a timeout counts
     let text = String::from_utf8_lossy(&raw);
@@ -94,7 +95,12 @@ mod tests {
             let addr = l.local_addr().unwrap();
             let t = std::thread::spawn(move || {
                 let (mut s, _) = l.accept().unwrap();
-                let _ = s.read(&mut [0; 1024]);
+                let (mut asked, mut b) = (Vec::new(), [0; 1024]);
+                while !asked.ends_with(b"\r\n\r\n") {
+                    let n = s.read(&mut b).unwrap();
+                    assert!(n > 0, "the request ended early");
+                    asked.extend_from_slice(&b[..n]);
+                }
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             });
             assert_eq!(node_at(addr).as_deref(), want.then_some("0.5.2"), "{body}");
