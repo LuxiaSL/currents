@@ -621,14 +621,30 @@ pub async fn dial_people(node: &Node, to: &currents_core::NodeEntry, call: &[u8]
 pub struct Dialer {
     endpoint: Endpoint,
     lookup: MemoryLookup,
-    relays: Vec<RelayUrl>,
+    /// The relays in use, as the sync loop follows them.
+    relays: Arc<std::sync::RwLock<RelayMap>>,
+    /// When the network was opened.
+    since: std::time::Instant,
 }
 
+/// Why a join failed, when the trouble is here. The client knows this sentence.
+const NO_RELAY: &str = "this computer reaches none of its relays";
+
+/// How long a network just opened gets to reach a relay before that says anything.
+const RELAY_TIME: Duration = Duration::from_secs(15);
+
 impl Dialer {
+    /// This node has relays and reaches none: the network around it lets nothing through to them, or it is offline.
+    pub fn reaches_no_relay(&self) -> bool {
+        use iroh::Watcher;
+        !self.relays.read().unwrap().is_empty() && self.since.elapsed() >= RELAY_TIME
+            && !self.endpoint.home_relay_status().get().iter().any(|s| s.is_connected())
+    }
+
     /// A new connection to the node TO for the protocol ALPN.
     pub async fn connect(&self, to: &currents_core::NodeEntry, alpn: &[u8], how: ConnectOptions) -> Result<Connection> {
         let id = EndpointId::from_bytes(&parse_key(&to.key)?)?;
-        self.lookup.set_endpoint_info(addr_of(id, &to.addrs, &self.relays));
+        self.lookup.set_endpoint_info(addr_of(id, &to.addrs, &self.relays.read().unwrap().urls::<Vec<_>>()));
         Ok(self.endpoint.connect_with_opts(EndpointAddr::new(id), alpn, how).await?.await?)
     }
 }
@@ -706,7 +722,10 @@ pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, 
         loop {
             match try_join(&d, to, reply, &reached).await {
                 Try::Answered(v) => return Outcome::Answered(v),
-                Try::Unreachable(e) if !reached.load(Relaxed) => return broke_off(&e),
+                Try::Unreachable(e) if !reached.load(Relaxed) => {
+                    let why = broke_off(&e);
+                    return if d.reaches_no_relay() { Outcome::Unreachable(NO_RELAY.into()) } else { why };
+                }
                 Try::Busy => tracing::info!("the inviting node has too many joins at once; trying again"),
                 Try::Cut(e) | Try::Unreachable(e) => {
                     cuts += 1;
@@ -721,7 +740,9 @@ pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, 
     };
     tokio::pin!(tries);
     if let Ok(o) = tokio::time::timeout(wait, &mut tries).await { return o; }
-    if !reached.load(Relaxed) { return Outcome::Unreachable(format!("no answer within {} s", wait.as_secs())); }
+    if !reached.load(Relaxed) {
+        return Outcome::Unreachable(if d.reaches_no_relay() { NO_RELAY.into() } else { format!("no answer within {} s", wait.as_secs()) });
+    }
     tokio::time::timeout(turn - wait, tries).await.unwrap_or(Outcome::Busy(turn.as_secs()))
 }
 
@@ -2422,12 +2443,13 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     #[cfg(test)]
     let router = router.accept(tests::PANICS_ALPN, tests::Panics);
     let router = router.spawn();
-    *node.dialer.lock().unwrap() = Some(Dialer { endpoint: endpoint.clone(), lookup: lookup.clone(), relays: relays.clone() });
+    let in_use = Arc::new(std::sync::RwLock::new(relay_map));
+    *node.dialer.lock().unwrap() = Some(Dialer { endpoint: endpoint.clone(), lookup: lookup.clone(), relays: in_use.clone(), since: std::time::Instant::now() });
 
     let topic = TopicId::from_bytes(node.members.read().unwrap().topic());
     let first = peers(&node, &lookup, &relays);
     let (sender, mut receiver) = gossip.subscribe(topic, first).await?.split();
-    let ctx = Ctx { endpoint: endpoint.clone(), node: node.clone(), lookup, relays: Arc::new(std::sync::RwLock::new(relay_map)),
+    let ctx = Ctx { endpoint: endpoint.clone(), node: node.clone(), lookup, relays: in_use,
                     local_relay: cfg.relay.clone(), sender, gate, sync };
 
     // Background tasks (`chores` has those that go on without a network); Net::shutdown stops them so none keeps the node (and its open store) alive.
@@ -2848,7 +2870,7 @@ mod tests {
         let endpoint = local_endpoint(Some(&j.seed)).await?;
         let lookup = MemoryLookup::new();
         endpoint.address_lookup()?.add(lookup.clone());
-        *j.dialer.lock().unwrap() = Some(Dialer { endpoint, lookup, relays: vec![] });
+        *j.dialer.lock().unwrap() = Some(Dialer { endpoint, lookup, relays: Arc::new(std::sync::RwLock::new(RelayMap::empty())), since: std::time::Instant::now() });
         Ok((Arc::new(j), reply))
     }
 
@@ -3729,6 +3751,25 @@ mod tests {
         for (node, _) in &up { node.synced.lock().unwrap().clear(); }
         until("both have synced again", || synced(0, 1) && synced(1, 0)).await;
         for (_, keeper) in up { keeper.shutdown().await; }
+        Ok(())
+    }
+
+    /// A join that finds nobody says so when the trouble is on this side: relays, and none reached. Without relays, or
+    /// in the first seconds, it doesn't. And the dialer sees a relay that came later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_without_a_way_to_any_relay_says_that() -> Result<()> {
+        let a = invites::node_on([7; 32], &["moss"]);
+        let (j, reply) = newcomer(&a, "fern").await?;
+        let nobody = NodeEntry { name: "x".into(), key: fmt_key(&Seed::generate().public()), addrs: vec!["127.0.0.1:9".into()], names: vec![] };
+        let why = || async { match dial_join(&j, &nobody, &reply, Duration::from_secs(1), Duration::ZERO).await { Outcome::Unreachable(w) => w, _ => panic!("reached") } };
+        let relays = j.dialer.lock().unwrap().as_ref().unwrap().relays.clone();
+        let earlier = std::time::Instant::now().checked_sub(RELAY_TIME).context("a clock this young")?;
+        j.dialer.lock().unwrap().as_mut().unwrap().since = earlier;
+        assert_ne!(why().await, NO_RELAY, "it has no relay to reach");
+        *relays.write().unwrap() = relay_mode(&["http://127.0.0.1:9".into()])?.relay_map();
+        assert_eq!(why().await, NO_RELAY);
+        j.dialer.lock().unwrap().as_mut().unwrap().since = std::time::Instant::now();
+        assert_ne!(why().await, NO_RELAY, "too early to tell");
         Ok(())
     }
 

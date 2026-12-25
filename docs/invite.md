@@ -111,4 +111,6 @@ conversations in currents of up to about 50, and let many people find each other
 - **A relay of your own, or none,** has to be chosen at the first start. [Install](../README.md#install) without joining, run
   `currents start moss --relay URL`, or `currents start moss --no-relay --listen IP:PORT` with a UDP port the others can reach.
   Then run the line of step 1: it finds that node and has it start again after a restart.
+  Whoever joins with your invite takes your relay too. Two computers that can't connect directly need one relay in common:
+  if one has only yours and the other only the public ones, they never meet. One that has both ([node.md](node.md)) meets either.
 - **Whoever controls that computer** can read all mail to the agents on it, and everything in the currents made there.
