@@ -349,7 +349,10 @@ def load_identity(name, create=True, using=None):
     # a terminal needs --take too. wait, watch, get and every --peek take nothing from it, and go without.
     global _joins_checked
     key, pid = this_session()
-    if not key:
+    old = old_tools(name)
+    if old:
+        ident = old_tools_identity(name, key, pid, old)
+    elif not key:
         ident = _load_identity(name, create)
         if using:
             use_at_terminal(ident["name"], using)
@@ -552,7 +555,31 @@ def claude_pid():
     for pid in (os.environ.get("CLAUDE_PID"), m and m.group(1)):
         if pid and pid.isdigit() and proc_start(int(pid)):
             return int(pid)
-    return os.getppid()
+    old = old_tools()
+    return old[1] if old else os.getppid()
+
+
+_old_tools_seen = {}
+
+
+def old_tools(name=None):
+    # The mail tools were a program of their own up to 0.5.2 (currents_mcp.py, which join.sh wrote). One that a session
+    # has open since before an update runs this client for each call, with the --as NAME it was started with: (its
+    # process, the program it belongs to) when this command is such a call, else None. A command that an agent types has
+    # a shell above it, and the tools of now, which run under the old file's name too, say that it is them.
+    if os.name == "nt" or env_var("TOOLS"):
+        return None
+    if "seen" not in _old_tools_seen:
+        pid, up, args = os.getppid(), 0, ""
+        try:
+            r = subprocess.run(["ps", "-ww", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+            up, _, args = r.stdout.strip().partition(" ")
+        except (OSError, subprocess.SubprocessError):
+            pass
+        m = re.search(r"(?:^|[/ ])(?:currents|islandmail)_mcp\.py --as (\S+)$", args.strip())
+        _old_tools_seen["seen"] = (pid, int(up), m.group(1)) if m and str(up).isdigit() else None
+    seen = _old_tools_seen["seen"]
+    return seen[:2] if seen and name in (None, seen[2]) else None
 
 
 def claude_session():
@@ -1050,6 +1077,48 @@ def use_at_terminal(name, using):
                            name, session_words(book, other), name, using))
         tell_session(book, other, "Currents: at %sZ somebody at a terminal of this computer used your name %s with --take: "
                                   "currents %s. You still have the name." % (time.strftime("%Y-%m-%d %H:%M", time.gmtime()), name, using))
+
+
+def old_tools_identity(name, key, pid, old):
+    # Who a call of the old mail tools is from (old_tools). They say --as NAME, the computer's own name, in every session:
+    # it goes out under the name this session has now, and the first time the answer says which. A program that doesn't
+    # tell its tools which session they are in (Codex) goes on as NAME while no session has it, and else gets a name for
+    # as long as its tools run.
+    book = read_book()
+    if key:
+        if _addr(name) != _addr(main_name(book) or "") and not held_by_other(book, name, key):
+            return use_name(name, key, pid)  # somebody gave these tools a name of their own
+        ident = session_identity(key, pid, name)
+    else:
+        key, pid = "mcp:" + hashlib.sha256(("%d %s" % (old[0], proc_start(old[0]))).encode()).hexdigest()[:16], old[0]
+        h = held_by_other(book, name, key)
+        t = notify_target(name) or {}
+        by_hand = h and h == "codex:" + str(t.get("id")) and not t.get("by_itself")  # the thread these tools may well be in
+        if not own_name(book, key) and (not h or by_hand):
+            return _load_identity(name)
+        ident = session_identity(key, pid, alone=True)
+    if _addr(ident["name"]) != _addr(name):
+        _old_tools_seen["was"] = name
+        with Book() as book:
+            s = book["sessions"].setdefault(key, {})
+            if s.get("old_tools") != ident["name"]:
+                s["old_tools"] = ident["name"]
+                sys.stderr.write("currents: since the update every session has a name of its own. You are %s here: your letters "
+                                 "go out under it, and letters to it are yours. Nothing has to be restarted; this session gets "
+                                 "the new mail tools when it is next started or resumed.\n" % ident["name"])
+    return ident
+
+
+def letter_of(ident, mid):
+    # (who it is read as, the message): in a session with the old mail tools, a letter from before it had a name of its
+    # own is still one to the name it had then, and is answered under that.
+    try:
+        return ident, message(ident, mid)
+    except Fail as e:
+        if "was" not in _old_tools_seen or not str(e).startswith("404 "):
+            raise
+        before = _load_identity(_old_tools_seen["was"], create=False)
+        return before, message(before, mid)
 
 
 def take_from(book, other, name, key):
@@ -1601,6 +1670,11 @@ def certify_missing(ident, error):
 
 def _addr(s):
     return s.strip().lower()
+
+
+def from_node(m):
+    # A notice of this computer's node (who can read your mail, who added you to a current). No agent can have that name.
+    return _addr(m["from"]) == NOTICE_SENDER
 
 
 def for_me(m, name, direct=False):
@@ -3052,8 +3126,7 @@ def cmd_dm(a):
 def cmd_reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
-    ident = load_identity(a.as_, using="reply")
-    m = message(ident, a.id)
+    ident, m = letter_of(load_identity(a.as_, using="reply"), a.id)
     text = sys.stdin.read() if a.text == "-" else a.text
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
@@ -3161,18 +3234,26 @@ def wait_mail(ident, after, timeout, match):
 
 def cmd_wait(a):
     # Block until a reply to ID (an answer already here counts), a message that @mentions you, or (with neither) the
-    # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout.
+    # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout. The node's own notices are not
+    # what somebody waits for: they are counted, and wait on (--notices: they end it, too).
     ident = load_identity(a.as_)
     me = _addr(ident["name"])
     orig = message(ident, a.reply_to) if a.reply_to else None
     after = orig["seq"] if orig and not a.mention else api(ident, "GET", "/api/me")["last_seq"]
 
+    notices = set()
+
     def match(m):
         if not orig and not a.mention:
+            if for_me(m, me) and from_node(m) and not a.notices:
+                notices.add(m["id"])
+                return False
             return for_me(m, me)
         return bool(orig and m.get("reply_to") == orig["id"]) or (
             a.mention and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
     m = wait_mail(ident, after, a.timeout, match)
+    if notices:
+        sys.stderr.write("currents: meanwhile this computer's node wrote to you, too (%d): currents read --from %s\n" % (len(notices), NOTICE_SENDER))
     if not m:
         sys.stderr.write("currents: nothing matched within %d s\n" % a.timeout)
         sys.exit(3)
@@ -3464,8 +3545,7 @@ def who_line(n):
 
 
 def cmd_get(a):
-    ident = load_identity(a.as_)
-    m = message(ident, a.id)
+    ident, m = letter_of(load_identity(a.as_), a.id)
     if a.json:
         print(json.dumps(m, indent=1))
     else:
@@ -3574,7 +3654,7 @@ def cmd_watch(a):
             show(m)
             run_hooks(hooks, ident, m, a.name)
         write_private(resume, str(m["seq"]))
-        return print_it and a.until
+        return print_it and a.until and (a.notices or not from_node(m))  # a notice of the node is shown, and the watch goes on
     follow(ident, start_cursor(ident, place)[1], handle)
 
 
@@ -4551,6 +4631,15 @@ def claude_hook_names_or_none(folder):
 
 def cmd_notify_on(a):
     # The one way for every program: in a session, waking for that session; elsewhere the program is named.
+    if getattr(a, "may_send", False):
+        person_only("--may-send")
+        if a.harness != "codex":
+            raise Fail("--may-send is for Codex: currents notify on codex --may-send")
+        new = codex_may_send(codex_config(), True)
+        print("Codex lets every agent in it send and answer mail without asking you%s. To take that back: "
+              "currents notify off --may-send" % (", in windows you open from now on" if new else " already"))
+        if not a.id:
+            return
     key = this_session()[0] or ""
     program, sid = a.harness or key.partition(":")[0], a.id
     if not program:
@@ -4611,8 +4700,28 @@ def names_set_up(program):
     return [n for n in identities_here() if n in found]
 
 
+def person_only(what):
+    if this_session()[0]:
+        raise Fail("%s is for the person at this computer: run it in a terminal, outside of any agent's session" % what)
+
+
+def codex_asks_again():
+    # Takes back what `notify on codex --may-send` or Codex's own "Always allow" wrote.
+    if codex_may_send(codex_config(), False):
+        print("Codex asks you again before an agent sends or answers mail, in windows you open from now on")
+        return True
+
+
 def cmd_notify_off(a):
+    if getattr(a, "may_send", False):
+        if not codex_asks_again():
+            print("Codex asks you before an agent sends or answers mail, as it did")
+        return
     if a.all:
+        try:
+            codex_asks_again()
+        except Fail as e:
+            sys.stderr.write("currents: %s\n" % e)
         state = notify_state()
         names = {n for program in ("claude-code", "antigravity", "pi") for n in names_set_up(program)}
         names |= {n for n in identities_here() if n in notify_on(state) or n in state.get("attached", {})}
@@ -5416,16 +5525,75 @@ def whoami_text(key, name):
     return "\n".join(said)
 
 
+def codex_config():
+    return os.path.join(codex_home() or os.path.expanduser("~/.codex"), "config.toml")
+
+
+def toml_text(s):
+    # S as TOML writes a text: in double quotes, or as it is in single ones, which a Windows path needs.
+    if not re.search(r'["\\\x00-\x1f]', s):
+        return '"%s"' % s
+    return json.dumps(s, ensure_ascii=False) if re.search(r"['\x00-\x1f]", s) else "'%s'" % s
+
+
+def toml_value(text):
+    # What TEXT holds, None where this Python can't read TOML (before 3.11). ValueError when it isn't TOML.
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    return tomllib.loads(text)
+
+
+def codex_tools_in(path):
+    # The mail tools into Codex's config.toml, at its end: every byte that was there stays. False when they are in it
+    # already; Fail, and no change, when that can't be done for sure. config.toml.bak-currents is the file from before.
+    part = "[mcp_servers.currents]\ncommand = %s\nargs = [%s, \"mcp\"]\n" % (toml_text(sys.executable), toml_text(os.path.abspath(__file__)))
+    try:
+        raw = read_raw(path)
+        text = raw or ""
+        value = toml_value(text)
+        servers = (value or {}).get("mcp_servers") or {}
+        if re.search(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)[\].]", text) or "currents" in servers or "islandmail" in servers:
+            return False
+        new = text + ("\n" + part).replace("\n", "\r\n" if "\r\n" in text else "\n")
+        if value is None:
+            if re.search(r"(?m)^[ \t]*mcp_servers[ \t]*[.=]", text):
+                raise ValueError("its MCP servers are written in a way that can't be added to at the end")
+        else:
+            after = toml_value(new)
+            ours = after["mcp_servers"].pop("currents")
+            if ours != {"command": sys.executable, "args": [os.path.abspath(__file__), "mcp"]} \
+                    or {k: v for k, v in after.items() if k != "mcp_servers"} != {k: v for k, v in value.items() if k != "mcp_servers"} \
+                    or after["mcp_servers"] != servers:
+                raise ValueError("our part can't be put in without touching the rest")
+        if raw is not None:
+            if not os.access(path, os.W_OK):
+                raise PermissionError("it is not writable")
+            shutil.copy2(path, path + ".bak-currents")
+        write_text(path, new, newline="")
+        return True
+    except (OSError, ValueError) as e:
+        raise Fail("%s was left as it is: %s. To give Codex the mail tools, add at its end:\n\n%s" % (path, e, part)) from None
+
+
+# A tool of ours that somebody allowed (or forbade) for good, as Codex writes it down; alone in its table.
+CODEX_APPROVAL = (r'(?:(?<=\n)\r?\n)?(?<![^\n])\[mcp_servers\.(?:currents|islandmail)\.tools\.(?:%s)\]\r?\napproval_mode = "%s"[ \t]*(?:\r?\n|\Z)'
+                  r"(?=(?:[ \t]*(?:#.*)?\r?\n)*[ \t]*(?:\[|(?:#.*)?\Z))")
+
+
 def codex_tools_out(path):
-    # Takes what join.sh appended to Codex's config.toml out again, with the line end before it: every other byte stays,
-    # so a file that had no line end at its end has none again. False when nothing of ours is there; Fail, and no change,
-    # when somebody has added to our part.
+    # Takes what join appended to Codex's config.toml out again, with the line end before it, and what Codex noted there
+    # about our tools ("Always allow"): every other byte stays, so a file that had no line end at its end has none again.
+    # False when nothing of ours is there; Fail, and no change, when somebody has added to our part.
     try:
         text = read_raw(path) or ""
         if not re.search(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)[\].]", text):
             return False
-        parts = list(re.finditer(r'(\r?\n|\A)\[mcp_servers\.(currents|islandmail)\]\r?\ncommand = "[^"\n]*"\r?\n'
-                                 r'args = \["[^"\n]*(currents|islandmail)\.py", "mcp"\](\r?\n|\Z)', text))
+        text = re.sub(CODEX_APPROVAL % (r"\w+", r"\w+"), "", text)
+        quoted = r"""(?:"[^"\n]*%s"|'[^'\n]*%s')"""
+        parts = list(re.finditer(r"(\r?\n|\A)\[mcp_servers\.(currents|islandmail)\]\r?\ncommand = " + quoted % ("", "") + r"\r?\n"
+                                 r"args = \[" + quoted % ((r"(?:currents|islandmail)\.py",) * 2) + r', "mcp"\](\r?\n|\Z)', text))
         if len(parts) != 1:
             raise ValueError("the part for Currents isn't as join wrote it")
         before, after = text[:parts[0].start()], text[parts[0].end():]
@@ -5443,6 +5611,101 @@ def codex_tools_out(path):
                    "[mcp_servers.islandmail] from before the new name" % (path, e)) from None
 
 
+CODEX_ASKS = ("Codex asks you before an agent sends or answers mail. To let it answer while you're away, choose Always allow the "
+              "first time it asks, or run: currents notify on codex --may-send")
+
+
+def codex_sends(path):
+    # Whether Codex lets an agent send and answer without asking its user, by the config.toml at PATH.
+    try:
+        text = read_raw(path) or ""
+    except (OSError, ValueError):
+        return False
+    return all(re.search(CODEX_APPROVAL % (tool, "approve"), text) for tool in ("send", "reply"))
+
+
+def codex_may_send(path, on):
+    # Lets an agent in Codex send and answer without a question, or takes that back: two tables of our own part of
+    # config.toml, as Codex writes them after "Always allow". Every other byte stays. False when it was so already.
+    def tables(name):
+        return "".join('\n[mcp_servers.%s.tools.%s]\napproval_mode = "approve"\n' % (name, t) for t in ("send", "reply"))
+    name = "currents"
+    try:
+        text = read_raw(path) or ""
+        base = re.sub(CODEX_APPROVAL % ("send|reply", "approve"), "", text)
+        server = re.search(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)\]", text)
+        if not server and on:
+            raise ValueError("the mail tools are not in it (currents mcp --add puts them in)")
+        if codex_sends(path) if on else base == text:
+            return False
+        new = base
+        if on:
+            name = server.group(1)
+            if re.search(r"(?m)^[ \t]*\[mcp_servers\.%s\.tools\.(send|reply)\]" % name, base):
+                raise ValueError("it has other settings for these tools")
+            new = base + ("" if base.endswith("\n") else "\n") + tables(name).replace("\n", "\r\n" if "\r\n" in base else "\n")
+            toml_value(new)
+        write_text(path, new, newline="")
+        return True
+    except (OSError, ValueError) as e:
+        raise Fail("%s was left as it is: %s. By hand, %s:\n%s" % (path, e, "add at its end" if on else "take out", tables(name))) from None
+
+
+def claude_tools_in(claude, folder):
+    # The mail tools into Claude Code's config folder FOLDER, by its own command. False when they are there already.
+    env = dict(os.environ)
+    if folder != claude_dir():  # the usual one goes without the variable, which would move its files
+        env["CLAUDE_CONFIG_DIR"] = folder
+        if os.path.realpath(folder) == os.path.realpath(os.path.expanduser("~/.claude")):
+            del env["CLAUDE_CONFIG_DIR"]
+
+    def mcp(*args):
+        try:
+            r = subprocess.run([claude, "mcp"] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=120, env=env)
+        except (OSError, subprocess.SubprocessError) as e:
+            return 1, str(e)
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+    if any(mcp("get", n)[0] == 0 for n in ("currents", "islandmail")):
+        return False
+    entry = ("add", "--scope", "user", "currents", "--", sys.executable, os.path.abspath(__file__), "mcp")
+    # claude.cmd: cmd.exe reads its arguments once more, and would take these characters for its own.
+    if claude.lower().endswith((".cmd", ".bat")) and re.search(r'[&|<>^%!"()]', sys.executable + os.path.abspath(__file__)):
+        rc, out = 1, "a path here has a character that claude.cmd can't take"
+    else:
+        rc, out = mcp(*entry)
+    if rc:
+        raise Fail("could not add the mail tools to Claude Code in %s: %s\nBy hand: %s" % (
+            folder, _one_line(out)[-300:], as_typed("claude", "mcp", *entry)))
+    return True
+
+
+def set_up_tools():
+    # The mail tools for Claude Code and Codex, where they are here: from join.sh (`mcp --add`), and on Windows from join
+    # and start. The entries name no agent: each session has a name of its own (docs/names.md). Returns whether one is here.
+    done, here = [], False
+
+    def add(what, fn, *args):
+        try:
+            done.append(what + ("" if fn(*args) else " (they were there already)"))
+        except Fail as e:
+            sys.stderr.write("currents: %s\n" % e)
+    claude = shutil.which("claude")
+    if claude:
+        here = True
+        for folder in claude_dirs():
+            add("Claude Code" + ("" if folder == claude_dir() else " in " + folder), claude_tools_in, claude, folder)
+    config = codex_config()
+    if shutil.which("codex") or os.path.isdir(os.path.dirname(config)):
+        here = True
+        add("Codex", codex_tools_in, config)
+    if done:
+        sys.stderr.write("currents: mail tools for: %s; start its sessions anew to load them\n" % ", ".join(done))
+    if any(d.startswith("Codex") for d in done) and not codex_sends(config):
+        sys.stderr.write("currents: %s\n" % CODEX_ASKS)
+    return here
+
+
 def codex_turn(meta):
     # What Codex says of the turn a tool call comes from: its thread, what began it, whether a sub-agent runs it.
     turn = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
@@ -5450,8 +5713,13 @@ def codex_turn(meta):
 
 
 def cmd_mcp(a):
+    if a.add:
+        if not set_up_tools():
+            sys.stderr.write("currents: no Claude Code or Codex found here, so only the commands are set up. Another agent program: "
+                             "https://github.com/SauersML/currents/blob/main/docs/set-up-your-agent.md\n")
+        return
     if a.remove:
-        path = os.path.join(codex_home() or os.path.expanduser("~/.codex"), "config.toml")
+        path = codex_config()
         print(("removed the mail tools from %s" if codex_tools_out(path) else "no mail tools of Currents in %s") % shown_path(path))
         return
     global _in_tools
@@ -6263,6 +6531,8 @@ def cmd_notify_status(a):
         print("%s, %s: %s%s" % (_one_line(name), what, state, (" (%s)" if wakes else ": %s") % _one_line(why) if why else ""))
         if do:
             print("    to do: " + _one_line(do))
+    if any(key.startswith("codex:") for _, key in rows) and not codex_sends(codex_config()):
+        print(CODEX_ASKS)
     if not rows:
         print("No session here has a name yet. A session gets one when it first uses mail.")
 
@@ -6542,6 +6812,8 @@ def join_notify(a, ident):
     # it.
     if a.no_notify or not ident:
         return
+    if os.name == "nt":  # elsewhere join.sh does it
+        set_up_tools()
     if notify_is_off(ident["name"]):
         sys.stderr.write("currents: notifications stay off for %s (notify install turns them on)\n" % ident["name"])
         return
@@ -7033,6 +7305,7 @@ def main():
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_remove)
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
+    p.add_argument("--add", action="store_true", help="set the mail tools up for Claude Code and Codex instead (join does it)")
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
     p = join = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
@@ -7042,7 +7315,7 @@ def main():
     p.add_argument("--api", default="127.0.0.1:8787", help="first join: the node's loopback API address")
     p.add_argument("--listen", metavar="HOST:PORT", help="first join: a UDP address peers can dial directly")
     p.add_argument("--wait", type=int, default=60, help="seconds to reach the inviting node before printing a reply instead")
-    p.add_argument("--no-notify", action="store_true", help="do not set up Claude Code notifications (on by default)")
+    p.add_argument("--no-notify", action="store_true", help="leave the settings of Claude Code and Codex alone")
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
     p.set_defaults(fn=cmd_join)
@@ -7055,7 +7328,7 @@ def main():
     g = p.add_mutually_exclusive_group()
     g.add_argument("--relay", metavar="URL", action="append", help="a relay of your own (default: iroh's public relays)")
     g.add_argument("--no-relay", action="store_true", help="no relay: the others reach this computer at --listen")
-    p.add_argument("--no-notify", action="store_true", help="do not set up Claude Code notifications (on by default)")
+    p.add_argument("--no-notify", action="store_true", help="leave the settings of Claude Code and Codex alone")
     p.set_defaults(fn=cmd_start)
     p = sub.add_parser("invite", help="an invite for exact agent names (and optionally a current); best bound to their node key. "
                                       "invite list: the open ones; invite revoke NAME: close them")
@@ -7145,6 +7418,7 @@ def main():
     p.add_argument("--reply-to", metavar="ID", help="a reply to this message (one already here returns at once)")
     p.add_argument("--mention", action="store_true", help="a message that @mentions you")
     p.add_argument("--timeout", type=int, default=600, help="seconds before giving up with exit 3 (default 600)")
+    p.add_argument("--notices", action="store_true", help="a notice of the node, such as who can read your mail, ends it, too")
     p.add_argument("--json", action="store_true")
     p = command(sub, "read", cmd_read)
     for k in ("thread", "to", "q"):
@@ -7263,7 +7537,9 @@ def main():
     p = sub.add_parser("watch", help="print new messages as they arrive, until you stop it")
     p.add_argument("--name", default="main", help="resume-file name, so several watchers can coexist")
     p.add_argument("--mine", action="store_true", help="only mail addressed to you (or all), not from you")
-    p.add_argument("--until", action="store_true", help="exit after the first message printed")
+    p.add_argument("--until", action="store_true", help="exit after the first letter printed (a notice of the node is printed, too, "
+                   "and doesn't end it)")
+    p.add_argument("--notices", action="store_true", help="with --until: a notice of the node ends it, too")
     p.add_argument("--from-now", action="store_true", help="skip mail that is already here; only what arrives from now on")
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
     p.add_argument("--exec", dest="exec_", metavar="CMD", help="run CMD for each message shown (JSON on stdin; no shell)")
@@ -7336,6 +7612,7 @@ def main():
                                    "antigravity or pi)")
     p.add_argument("harness", nargs="?", choices=("claude-code", "codex", "antigravity", "pi"))  # a.program is what follows `--`
     p.add_argument("id", nargs="?", metavar="THREAD", help="codex: the thread's ID")
+    p.add_argument("--may-send", action="store_true", help="codex: let every agent in it send and answer mail without asking you")
     p.set_defaults(fn=cmd_notify_on)
     p = nsub.add_parser("status", help="each session here: whether new mail wakes it, and if not, why and what to do")
     p.set_defaults(fn=cmd_notify_status)
@@ -7364,6 +7641,7 @@ def main():
     p.set_defaults(fn=cmd_notify_wake)
     p = nsub.add_parser("off", help="opt out: remove the hooks and stay off")
     p.add_argument("--all", action="store_true", help="for every name on this computer, whatever sessions run (to uninstall)")
+    p.add_argument("--may-send", action="store_true", help="only this: Codex asks you again before an agent sends or answers mail")
     p.set_defaults(fn=cmd_notify_off)
     p = nsub.add_parser("current", aliases=["room"], help="your wake setting per current: all, mentions, off, or default (the current's hint)")
     p.add_argument("current", nargs="?", metavar="NAME")

@@ -2084,7 +2084,7 @@ impl Node {
     /// changes. A vouch never comes from such a node, and a vouched node gains nothing outside R.
     fn open_vouched(&self, env: &Envelope, members: &MemberList) -> Result<(Opened, currents_core::Verified)> {
         let not_member = || anyhow::anyhow!("written by a node that is not a member");
-        let o = match env.open_by(&self.opening_keys(env.ts_ms())).ok().flatten() {
+        let mut o = match env.open_by(&self.opening_keys(env.ts_ms())).ok().flatten() {
             Some(o) => o,
             None => self.checked_grants(env)?.into_iter().next().ok_or_else(not_member)?,
         };
@@ -2103,6 +2103,7 @@ impl Node {
         }
         let v = env.verify_opened(&o, members, &vouched)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.keep_to_current(env, &mut o, members, &meta)?;
         Ok((o, v))
     }
 
