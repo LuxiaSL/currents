@@ -132,6 +132,25 @@ def main():
         rc, out = cl("b", "join", invite, "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
         check("bob joins with alice's invite", rc == 0, out)
 
+        with open(os.path.join(folder("a"), "node", "members.json")) as f:
+            mine = json.load(f)["nodes"][0]["names"]
+        check("the first computer has names for more sessions from the beginning", mine == ["alice", "alice."], mine)
+
+        # A session that nobody is at takes no name and no letter by itself, while the computer's own name is free.
+        cl("b", "send", "--to", "alice", "for whoever is there")
+        wait_for(lambda: "for whoever is there" in cl("a", "read", "--to-me", "--peek")[1], timeout=60, every=1)
+        for more in ({"CLAUDE_CODE_SESSION_ATTENDED": "0"}, {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}):
+            job = Claude(**more)
+            ends = [job.hook(e).communicate(timeout=30) + (e,) for e in ("SessionStart", "UserPromptSubmit", "Stop")]
+            check("nobody at the session: its hooks end at once and bring nothing", all(not o and not x for o, x, _ in ends), ends)
+            check("and it has no name", "alice" not in json.load(open(os.path.join(folder("a"), "sessions.json")))["names"])
+            job.close()
+        job = Claude(CLAUDE_CODE_SESSION_ATTENDED="0")
+        check("if it writes all the same, it is not as the computer's own name", me(job.tools).startswith("alice.claude-"), me(job.tools))
+        ok, text = job.tools.call("set_name", name="nightly")
+        check("it gets a name by asking for one", ok and me(job.tools) == "alice.nightly", text)
+        job.close()
+
         one = Claude()
         check("the tools say that a session has its own name and needs no invite", "set_name" in one.tools.hello["instructions"]
               and "don't need an invite" in one.tools.hello["instructions"], one.tools.hello)
@@ -296,25 +315,31 @@ def main():
         p = seven.hook("UserPromptSubmit")
         check("that letter is there when the session is resumed", "> kept" in p.communicate(timeout=30)[0].replace("\\n", "\n"))
 
-        # The other computer, which joined when alice was the only name here.
+        # The other computer. Its node knew names under alice from the invite; bob's own second session is new to alice's.
         ok, text = again.tools.call("whoami")
-        check("alice.tests hears which computers don't take its mail yet, and what helps", ok and "currents allow alice." in text, text)
+        check("alice.tests hears of nothing left to do", ok and "currents allow" not in text, text)
         check("alice.tests knows bob", wait_for(lambda: "bob " in again.tools.call("who")[1], timeout=60, every=1)[0])
         ok, text = again.tools.call("send", to="bob", text="from the second session")
         check("alice.tests writes to bob", ok, text)
-        time.sleep(45)
-        check("who doesn't take it yet", "> from the second session" not in cl("b", "read", "--to-me", "--peek")[1])
-        rc, out = cl("b", "allow", "zoe.")
-        check("allow refuses a name no other computer has here", rc == 1 and "alice" in out, out)
-        rc, out = cl("b", "allow", "alice.")
-        check("bob's side allows names under alice", rc == 0 and out.startswith("allowed: "), out)
-        rc, out = cl("b", "allow", "alice")
-        check("once is enough", rc == 0 and out.startswith("already allowed"), out)
         got, dt = wait_for(lambda: "> from the second session" in cl("b", "read", "--to-me")[1], timeout=90, every=2)
-        check("and the letter arrives", got, "%.0fs %s" % (dt, cl("b", "read", "--to-me")[1]))
-        rc, out = cl("b", "send", "--to", "alice.tests", "answer to the second")
-        got, dt = wait_for(lambda: "> answer to the second" in again.tools.call("read")[1], timeout=90, every=2)
-        check("bob answers alice.tests", rc == 0 and got, "%.0fs %s" % (dt, out))
+        check("who has it without anything to allow", got, "%.0fs" % dt)
+        rc, out = cl("b", "name", "docs", CURRENTS_SESSION="other:1")
+        check("bob's second session hears which computers don't take its mail yet, and what helps", rc == 0 and "bob.docs" in out
+              and "currents allow bob." in out, out)
+        cl("b", "--as", "bob.docs", "send", "--to", "alice.tests", "from bob's second")
+        time.sleep(45)
+        check("alice's computer doesn't take it yet", "> from bob's second" not in again.tools.call("read")[1])
+        rc, out = cl("a", "allow", "zoe.")
+        check("allow refuses a name no other computer has here", rc == 1 and "bob" in out, out)
+        rc, out = cl("a", "allow", "bob.")
+        check("alice's side allows names under bob", rc == 0 and out.startswith("allowed: "), out)
+        rc, out = cl("a", "allow", "bob")
+        check("once is enough", rc == 0 and out.startswith("already allowed"), out)
+        got, dt = wait_for(lambda: "> from bob's second" in again.tools.call("read")[1], timeout=90, every=2)
+        check("and the letter arrives", got, "%.0fs %s" % (dt, again.tools.call("read")[1]))
+        ok, text = again.tools.call("send", to="bob.docs", text="answer to the second")
+        got, dt = wait_for(lambda: "> answer to the second" in cl("b", "--as", "bob.docs", "read", "--to-me")[1], timeout=90, every=2)
+        check("alice.tests answers bob.docs", ok and got, "%.0fs %s" % (dt, text))
     finally:
         for p in running:
             if p.poll() is None:
