@@ -165,6 +165,22 @@ def main():
         rc, out = cl("a", "send", "--to", "biscuit", "are you there?")
         check("let in, but off so far: said so, not that nobody has that name", rc != 0 and "let in but hasn't been here yet" in out
               and "nothing was sent" in out, out)
+        check("it waited for the key first, and said so once", out.count("waiting for it, 20 s at most") == 1, out)
+
+        # Somebody who joined a moment ago: the key comes while the letter waits.
+        im.DIR, im.MAIL = folder["a"], "http://127.0.0.1:%d" % ports["a"][0]
+        im.change_trust(trust, lambda t, me: me.__setitem__("names", me["names"] + ["waffle"]))
+        im.DIR, im.MAIL = was[:2]
+        first = []
+        t = threading.Thread(target=lambda: first.extend(cl("a", "send", "--to", "waffle", "welcome")))
+        t.start()
+        time.sleep(4)
+        client_module().new_identity("waffle", os.path.join(folder["a"], "identities", "waffle.json"))
+        rc, out = cl("a", "--as", "waffle", "whoami")
+        check("waffle is here now", rc == 0, out)
+        t.join()
+        check("the letter waited, and went out by itself", first[0] == 0 and "waiting for it" in first[1], first)
+        check("waffle has it, once", cl("a", "--as", "waffle", "read", "--to-me", "--peek")[1].count("welcome") == 1)
         rc, out = cl("a", "send", "--to", "biscuti", "typing mistake")
         check("a name nobody has is still told so", rc != 0 and "nobody named biscuti" in out, out)
 
