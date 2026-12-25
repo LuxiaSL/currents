@@ -1154,6 +1154,36 @@ mod vouched_tests {
         }
     }
 
+    /// moss makes a private current with heron and dana, and takes dana out.
+    #[test]
+    fn a_guest_that_was_taken_out_of_a_private_current_reaches_its_members_no_more() {
+        let n = net();
+        n.mac.new_current(&n.bob, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        sync(&n.mac, &n.pod);
+        let id = "h.bob/plan";
+        let give = |p: &crate::node::Posted| {
+            let raw = n.pod.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap().remove(0);
+            let taken = n.mac.ingest(serde_json::from_str(&raw).unwrap()).map(|_| ()).map_err(|e| format!("{e:#}"));
+            let row = n.mac.store.row_of(&p.row.env_id).unwrap();
+            println!("SEEN wakes heron: {:?}", row.as_ref().map(|r| n.mac.wakes(&n.heron, r)));
+            println!("SEEN {taken:?} {:?}", row.map(|r| (r.thread, r.sender, r.kind, r.text, r.readers)));
+            (n.sees(&n.bob, &p.row.env_id), n.sees(&n.heron, &p.row.env_id))
+        };
+        let post = |text: &str| n.pod.current_send(&n.dana, id, json!({ "text": text }), None).unwrap();
+        assert_eq!(give(&post("while a member")), (true, true));
+        n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "members": ["dana"] })).unwrap();
+        assert!(!n.mac.current_state(id).unwrap().unwrap().is_member("dana"));
+        // Its own node has not heard of it, or does not care.
+        let unaware = give(&post("after that"));
+        sync(&n.mac, &n.pod);
+        println!("SEEN own node, told of it: {:?}", n.pod.current_send(&n.dana, id, json!({ "text": "knowing" }), None).map(|_| ()).map_err(|e| e.message));
+        let e = craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", id, r#"{"room":"h.bob/plan"}"#, "by a program of its own", &[&n.heron.key, &n.bob.key]);
+        let env = e.id.clone();
+        let taken = n.mac.ingest(e).map(|_| ()).map_err(|e| format!("{e:#}"));
+        println!("SEEN crafted {taken:?} bob {} heron {}", n.sees(&n.bob, &env), n.sees(&n.heron, &env));
+        assert_eq!((unaware.1, n.sees(&n.heron, &env)), (false, false), "heron");
+    }
+
     #[test]
     fn only_a_node_of_ours_says_that_an_agent_wrote_to_a_guest() {
         let n = net();
