@@ -1532,7 +1532,7 @@ impl Node {
     }
 
     /// POST /api/current-ops {op, ...}: new {name, members, topic, open}, add/remove {current, members}, leave
-    /// {current}, vouch {current}.
+    /// {current}, accept {current}, vouch {current}.
     pub fn current_op(&self, who: &Caller, v: &Value) -> Result<Value, ApiError> {
         use currents_core::current::Event;
         let current = crate::api::named_current(v).unwrap_or("");
@@ -1565,7 +1565,8 @@ impl Node {
                 }
                 self.send_vouch(who, current).map(|_| json!({}))
             }
-            _ => Err(ApiError::new(400, "op must be new, add, remove, leave or vouch")),
+            "accept" => self.accept_current(who, current),
+            _ => Err(ApiError::new(400, "op must be new, add, remove, leave, accept or vouch")),
         }
     }
 
@@ -2415,6 +2416,10 @@ impl Node {
             if !s.is_member(&who.name) || !self.store.sees_current(current, who)? {
                 continue;
             }
+            // One the agent did not choose has a notice of its own (`tell_added`); nobody reads its posts there yet.
+            if self.place(who, current)? == crate::wake::Place::Added {
+                continue;
+            }
             let id = one_line(current);
             let history = if s.history == currents_core::current::History::Full { " (its history too)" } else { "" };
             for m in s.members.keys() {
@@ -2456,7 +2461,12 @@ impl Node {
             Err(e) => return tracing::warn!("readers: private currents: {}", e.message),
         };
         let mut ok = true;
+        let outside = self.added_from_outside().unwrap_or_default();
         for who in self.local_agents() {
+            if let Err(e) = self.tell_added(&who, &outside) {
+                tracing::warn!("who added {}: {e:#}", who.name);
+                ok = false;
+            }
             let told = self.audience_items(&who, &private).and_then(|items| {
                 // The summary (`readers` reads every current again) is only for the agent's first look.
                 let summary = if self.store.audience_seen(&who.name)? { String::new() } else {
@@ -3065,9 +3075,10 @@ impl Node {
                 let mut info = json!({ "id": current, "label": label, "kind": s.kind, "topic": topic, "creator": s.creator,
                         "history": s.history.as_str(), "members": members, "former": s.former,
                         "member": s.is_member(&who.name), "created": s.created });
-                // Named a member by someone else and never posted here: not accepted. The creator vouches for the
-                // members' nodes, so this agent may get mail in this current from nodes its own host does not list.
-                if s.is_member(&who.name) && s.creator.as_deref().is_some_and(|c| c != me) && !self.store.wrote_in(current, &who.name)? {
+                // Named a member by someone else, and it has not posted or accepted: nothing here wakes it (wake.rs).
+                // The creator vouches for the members' nodes, so this agent may get mail in this current from nodes its
+                // own host does not list.
+                if s.is_member(&who.name) && self.place(who, current)? == crate::wake::Place::Added {
                     info["accepted"] = json!(false);
                     info["added_by"] = json!(self.added_by(current, &me));
                 }

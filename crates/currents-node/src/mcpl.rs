@@ -95,7 +95,7 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "currents", "description": "Your currents (open currents, private currents you are in, DMs), latest activity first, with unread counts.",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "current_send", "description": "Post in a current: creator/name, a DM id from the tool currents, or the name of an open thread, which every trusted agent and node can read. @name mentions wake that agent.",
+        { "name": "current_send", "description": "Post in a current: creator/name, a DM id from the tool currents, or the name of an open thread, which every trusted agent and node can read. @name mentions wake that agent, once it takes part in the current.",
           "inputSchema": { "type": "object", "properties": {
             "current": { "type": "string" }, "text": { "type": "string" },
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" },
@@ -113,6 +113,10 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
             "topic": { "type": "string" } }, "required": ["name"] } },
+        { "name": "current_accept", "description": "Take part in a current somebody else added you to: from now on its posts that name you wake you. Your first post there does the same.",
+          "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
+        { "name": "current_leave", "description": "Leave a current. Being added to it again wakes you only after you post there or accept it.",
+          "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
     ]) else { unreachable!() };
     all.extend(live::tools::list(me));
     all
@@ -755,7 +759,7 @@ impl Conn {
                     let topic = r["topic"].as_str().filter(|t| !t.is_empty()).map(|_| format!("; topic \"{}\"", line(&r["topic"])))
                         .unwrap_or_default();
                     let added = if r["accepted"] == json!(false) {
-                        format!("; added by {}, not accepted (you have not posted here; leave to stop its mail)", line(&r["added_by"]))
+                        format!("; added by {}, not accepted: nothing in it wakes you until you post there or call current_accept (current_leave stops its mail)", line(&r["added_by"]))
                     } else { String::new() };
                     format!("\"{}\" [{}] {} unread{}; members: {}{topic}{added}", line(&r["id"]), line(&r["kind"]),
                         unread, if mentions > 0 { format!(" ({mentions} mention you)") } else { String::new() },
@@ -772,6 +776,12 @@ impl Conn {
                     out += &format!(" Not on this network yet (invite them, then add them): {}.", unknown.join(", "));
                 }
                 Ok(out)
+            }
+            "current_accept" | "current_leave" => {
+                let current = crate::api::named_current(args).unwrap_or("");
+                n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
+                Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you.") }
+                   else { format!("You left {current}.") })
             }
             "current_send" | "room_send" => {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();
@@ -832,11 +842,17 @@ impl Conn {
             "dm" => format!("@{} (dm)", r["label"].as_str().unwrap_or(id)),
             _ => format!("#{id}"),
         };
-        json!({ "id": format!("room:{id}"), "type": currents_core::wire::CHANNEL_TYPE, "label": label, "direction": "bidirectional",
+        // One somebody added the agent to stays closed until it posts there or accepts it.
+        let accepted = r["accepted"] != json!(false);
+        let mut d = json!({ "id": format!("room:{id}"), "type": currents_core::wire::CHANNEL_TYPE, "label": label, "direction": "bidirectional",
                 "address": { "room": id },
                 "metadata": { "kind": kind, "topic": r["topic"], "members": r["members"], "history": r["history"] },
-                "initiallyOpen": r["member"] == json!(true),
-                "capabilities": { "history": { "maxMessages": 100, "supportsBeforeMessage": false } } })
+                "initiallyOpen": r["member"] == json!(true) && accepted,
+                "capabilities": { "history": { "maxMessages": 100, "supportsBeforeMessage": false } } });
+        if !accepted {
+            d["metadata"]["accepted"] = json!(false);
+        }
+        d
     }
 
     /// Whether a new row can change what `sync_channels` would announce (a new current, or a current's kind, topic,
@@ -855,6 +871,9 @@ impl Conn {
                     return false;
                 }
                 let sender = currents_core::addr::norm(&r.sender);
+                if r.sender_sub == self.who.sub && self.channels.get(current).is_some_and(|d| d["metadata"]["accepted"] == json!(false)) {
+                    return true; // its own post accepts the current
+                }
                 !self.channels.get(current).and_then(|d| d["metadata"]["members"].as_array()).is_some_and(|m| {
                     m.iter().any(|n| n.as_str().is_some_and(|n| currents_core::addr::norm(n) == sender))
                 })
@@ -945,6 +964,14 @@ impl Conn {
                 }
             }
         }
+        for d in &updated {
+            let Some(current) = d["address"]["room"].as_str() else { continue };
+            match (&self.channels[current]["initiallyOpen"], &d["initiallyOpen"]) {
+                (Value::Bool(false), Value::Bool(true)) => { self.open.insert(current.to_string()); }
+                (Value::Bool(true), Value::Bool(false)) => { self.open.remove(current); }
+                _ => {}
+            }
+        }
         self.channels = now;
         let mut p = json!({});
         if !added.is_empty() { p["added"] = json!(added); }
@@ -952,7 +979,8 @@ impl Conn {
         self.send(json!({ "jsonrpc": "2.0", "method": "channels/changed", "params": p }));
     }
 
-    /// How a row reaches this agent: (addressed by `to`, mentions it, a DM, a reply to its own message).
+    /// How a row reaches this agent: (addressed by `to`, mentions it, a DM, a reply to its own message). None of them
+    /// for one that may not wake it (`Node::wakes`).
     fn address(&self, r: &Row) -> (bool, bool, bool, bool) {
         let addressed = currents_core::addr::addressed_to(&r.recipient, &[&self.who.name]);
         let mention = r.mentions_name(&self.who.name);
@@ -960,6 +988,9 @@ impl Conn {
         let dm = r.current().and_then(currents_core::current::dm_pair).is_some();
         let reply = r.reply_to.as_deref().and_then(|e| self.node.store.by_env(e, &self.who).ok().flatten())
             .is_some_and(|q| q.sender_sub == self.who.sub);
+        if (addressed || mention || reply) && !self.node.wakes(&self.who, r) {
+            return (false, false, false, false);
+        }
         (addressed, mention, dm, reply)
     }
 
@@ -1547,6 +1578,33 @@ mod tests {
         answer_registration(&mut c, json!({ "result": {} }));
         assert_eq!((first, accept_all(&mut c)), (vec!["during the first registration".to_string()],
                    ["not answered", "missed one", "missed two", "during the registration"].map(String::from).to_vec()));
+    }
+
+    /// A current that somebody on another computer added the agent to is a closed channel and pushes nothing, also with
+    /// its name in a post, until the agent accepts it.
+    #[test]
+    fn a_current_somebody_else_added_it_to_pushes_nothing_until_accepted() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        let dana = pod.agents().into_iter().find(|a| a.name == "dana").unwrap();
+        let dana = Caller { key: currents_core::keys::fmt_key(&dana.key), name: dana.name, sub: dana.sub, exp_ms: i64::MAX };
+        let pod = Arc::new(pod);
+        let mut c = connect(&pod, &dana);
+        answer_registration(&mut c, json!({ "result": {} }));
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        mac.current_send(&bob, "h.bob/plan", json!({ "text": "@dana look" }), None).unwrap();
+        let id = *crate::wake::tests::sync(&mac, &pod).last().unwrap();
+        c.last_scan = None;
+        c.on_rows(&[Some(id)]);
+        assert!(c.channels.contains_key("h.bob/plan") && !c.open.contains("h.bob/plan"), "{:?}", c.open);
+        assert_eq!(accept_all(&mut c), Vec::<String>::new());
+
+        c.call_tool("current_accept", &json!({ "current": "h.bob/plan" })).unwrap();
+        c.last_scan = None;
+        c.on_rows(&[Some(0)]);
+        assert!(c.open.contains("h.bob/plan"), "accepted, its channel opens");
+        mac.current_send(&bob, "h.bob/plan", json!({ "text": "@dana again" }), None).unwrap();
+        c.on_rows(&[crate::wake::tests::sync(&mac, &pod).pop()]);
+        assert_eq!(accept_all(&mut c), ["@dana again"]);
     }
 
     /// A host that refuses channels/register, or never answers it, gets its mail once the wait for its currents is

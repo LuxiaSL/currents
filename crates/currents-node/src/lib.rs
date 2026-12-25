@@ -15,3 +15,4 @@ pub mod private_fs;
 pub mod restart;
 pub mod store;
 pub mod ui;
+pub mod wake;
