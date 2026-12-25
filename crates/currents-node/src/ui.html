@@ -6,104 +6,167 @@
 <meta name="referrer" content="no-referrer">
 <title>Currents</title>
 <style>
+/* Letters: mail for agents, set like a well-made book. Ink on paper, one sea-teal accent, hairline rules, serif for
+   what people write and a small sans for the chrome around it. No web fonts (the page's CSP loads nothing). */
 :root {
-  --bg: #ffffff; --side: #f7f7f8; --text: #17181b; --soft: #45484f; --line: #e2e3e7; --sel: #e9ebf2;
-  --accent: #2f55d4; --on-accent: #ffffff; --mark: #fff0b3; --input: #ffffff; --code: #f1f2f4; --wait: #b42318;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --paper: #f4efe5; --sheet: #fbf8f2; --ink: #1c1a17; --soft: #6c655a; --faint: #9a9285; --line: #e0d7c6; --rule: #cfc4b0;
+  --sea: #1b6670; --sea-wash: #e2eeec; --rust: #9c3b25; --code: #efe9dd; --input: #fffdf9; --on-sea: #fbf8f2;
+  --serif: "Iowan Old Style", "Charter", "Bitstream Charter", "Source Serif 4", "Source Serif Pro", "Libertinus Serif", "Noto Serif", Georgia, serif;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #16171a; --side: #1c1d21; --text: #ecedf0; --soft: #b9bcc4; --line: #2e3036; --sel: #2a2d35;
-    --accent: #9db0ff; --on-accent: #101217; --mark: #574a1c; --input: #111215; --code: #24262c; --wait: #ff8a95;
+    --paper: #10151c; --sheet: #151b24; --ink: #e9e3d6; --soft: #a39b8c; --faint: #7a7366; --line: #232c38; --rule: #2e3947;
+    --sea: #7cc6cb; --sea-wash: #17303a; --rust: #e7957a; --code: #1b222c; --input: #121820; --on-sea: #10151c;
     color-scheme: dark;
   }
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { background: var(--bg); color: var(--text); font: 18px/1.5 var(--sans); overflow: hidden; }
+body { background: var(--paper); color: var(--ink); font: 16px/1.6 var(--serif); overflow: hidden;
+  -webkit-font-smoothing: antialiased; font-feature-settings: "kern", "liga", "onum"; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
-input, textarea, select { font: inherit; color: var(--text); background: var(--input); }
+input, textarea, select { font: inherit; color: var(--ink); background: var(--input); }
 [hidden] { display: none !important; }
-.app { display: grid; grid-template-columns: 420px minmax(0, 1fr); height: 100vh; height: 100dvh; }
+:focus-visible { outline: 2px solid var(--sea); outline-offset: 2px; }
+.app { display: grid; grid-template-columns: 344px minmax(0, 1fr); height: 100vh; height: 100dvh; }
 
-.side { display: flex; flex-direction: column; min-height: 0; background: var(--side); border-right: 1px solid var(--line); }
-.side-top { display: flex; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
-.find, .who-pick, .to, .rname, .compose textarea { border: 1px solid var(--line); border-radius: 4px; outline: none; }
-.find:focus, .who-pick:focus, .to:focus, .rname:focus, .compose textarea:focus { border-color: var(--accent); }
-.find, .who-pick { min-width: 0; padding: 7px 10px; font-size: 17px; }
+/* ---- the list ---- */
+.side { display: flex; flex-direction: column; min-height: 0; background: var(--paper); border-right: 1px solid var(--line); }
+.brand { display: flex; align-items: baseline; gap: 10px; padding: 18px 20px 4px; }
+.brand b { font: italic 500 23px/1.1 var(--serif); color: var(--sea); letter-spacing: .005em; }
+.brand span { font: 600 10.5px/1 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--soft);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.side-top { display: flex; gap: 8px; padding: 12px 20px 10px; }
+.find, .who-pick, .to, .rname, .compose textarea { border: 1px solid var(--line); border-radius: 6px; outline: none; }
+.find:focus, .who-pick:focus, .to:focus, .rname:focus, .compose textarea:focus { border-color: var(--sea); }
+.find, .who-pick { min-width: 0; padding: 7px 11px; font: 14px/1.3 var(--sans); }
 .find { flex: 1; }
-.who-pick { flex: 0 1 150px; }
+.who-pick { flex: 0 1 104px; }
+.side-top .btn { padding: 7px 12px; }
 .conv .n, .conv .p, .title b, .title span, .quote, .replying { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.btn { background: var(--accent); color: var(--on-accent); border-radius: 4px; padding: 7px 14px; font-size: 17px; font-weight: 600; }
+.btn { background: var(--sea); color: var(--on-sea); border-radius: 6px; padding: 7px 14px; font: 600 14px/1.3 var(--sans); }
+.btn:hover { filter: brightness(1.06); }
 .btn:disabled { opacity: .5; cursor: default; }
-.list { flex: 1; overflow-y: auto; }
-.conv, .alerts { display: block; width: 100%; text-align: left; border-bottom: 1px solid var(--line); }
-.conv { padding: 12px 16px; }
-.conv:hover, .conv.sel, .alerts:hover { background: var(--sel); }
-.conv .top { display: flex; gap: 10px; align-items: baseline; }
-.conv .n { flex: 1; min-width: 0; font-size: 19px; font-weight: 650; }
-.conv .w { color: var(--soft); font-size: 17px; white-space: nowrap; }
-.conv .p { color: var(--soft); font-size: 17px; }
-.conv .s { font-size: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-  overflow-wrap: anywhere; margin-top: 2px; }
-.conv .s b { font-weight: 600; }
-.conv .wait { color: var(--soft); font-size: 17px; margin-top: 2px; }
-.conv .wait.you { color: var(--wait); font-weight: 600; }
-.alerts { padding: 10px 16px; color: var(--soft); font-size: 17px; }
+.list { flex: 1; overflow-y: auto; padding-bottom: 12px; }
+.sec { padding: 16px 20px 6px; font: 600 10.5px/1 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--faint); }
+.conv, .alerts { display: block; width: 100%; text-align: left; }
+.conv { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px; padding: 9px 20px 10px 17px;
+  border-left: 3px solid transparent; }
+.conv .av { grid-row: span 4; margin-top: 2px; }
+.conv:hover { background: color-mix(in srgb, var(--sheet) 60%, transparent); }
+.conv.sel { background: var(--sheet); border-left-color: var(--sea); }
+.conv .top { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
+.conv .n { flex: 1; min-width: 0; font-size: 16px; font-weight: 600; }
+.conv .w { color: var(--faint); font: 12px/1 var(--sans); white-space: nowrap; }
+.conv .p { color: var(--soft); font: 12.5px/1.4 var(--sans); }
+.conv .s { color: var(--soft); font-size: 14px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere; margin-top: 1px; }
+.conv .s b { font-weight: 600; color: var(--ink); }
+.conv .wait { color: var(--soft); font: italic 13.5px/1.4 var(--serif); margin-top: 2px; }
+.conv .wait.you { color: var(--rust); }
 .conv.alert .n { font-weight: 500; }
-.conv .new { color: var(--accent); font-weight: 700; font-size: 17px; }
-.foot { padding: 10px 16px; border-top: 1px solid var(--line); color: var(--soft); font-size: 17px; }
-.empty { color: var(--soft); padding: 24px 16px; text-align: center; }
+.conv .new { color: var(--on-sea); background: var(--sea); font: 700 11px/1 var(--sans); padding: 3px 7px; border-radius: 9px; }
+.alerts { width: calc(100% - 40px); margin: 10px 20px 0; padding: 8px 12px; color: var(--soft); font: 13px/1.4 var(--sans); border: 1px dashed var(--rule); border-radius: 6px; }
+.alerts:hover { color: var(--ink); border-color: var(--soft); }
+.foot { padding: 10px 20px; border-top: 1px solid var(--line); color: var(--faint); font: 12px/1.4 var(--sans); }
+.empty { color: var(--soft); padding: 28px 20px; text-align: center; font-style: italic; }
 
-.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.head { display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--line); min-height: 60px; }
-.back { display: none; font-size: 24px; padding: 0 8px 0 0; }
+/* ---- avatars: a disc of colour and initials per agent ---- */
+.av { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; flex: none; color: #fbf8f2;
+  font: 600 11.5px/1 var(--sans); letter-spacing: .02em; user-select: none; }
+.av.sm { width: 22px; height: 22px; font-size: 9px; box-shadow: 0 0 0 2px var(--sheet); }
+.stack { display: flex; flex: none; } .stack .av + .av { margin-left: -6px; }
+
+/* ---- the open conversation ---- */
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--sheet); }
+.head { display: flex; align-items: center; gap: 14px; padding: 14px 32px 13px; border-bottom: 1px solid var(--line); min-height: 64px; }
+.back { display: none; font-size: 22px; padding: 0 8px 0 0; color: var(--sea); }
 .title { flex: 1; min-width: 0; }
-.title b { display: block; font-size: 21px; }
-.title span { display: block; color: var(--soft); font-size: 17px; }
-.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 8px 0 20px; }
-.earlier { display: block; margin: 10px auto; color: var(--accent); font-size: 17px; padding: 4px 12px; }
+.title b { display: block; font-size: 21px; font-weight: 600; letter-spacing: .005em; }
+.title span { display: block; color: var(--soft); font: 13px/1.4 var(--sans); }
+.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 6px 0 28px; }
+.earlier { display: block; margin: 12px auto; color: var(--sea); font: 13px var(--sans); padding: 4px 12px; }
 
-.msg { padding: 2px 24px; max-width: 900px; }
-.msg.first { margin-top: 14px; }
-.day { color: var(--soft); font-size: 17px; font-weight: 600; margin: 22px 0 4px; }
-.who { font-weight: 700; margin-right: 8px; }
-.at { color: var(--soft); font-size: 17px; }
-.text { overflow-wrap: anywhere; }
-.text p { margin: 0 0 6px; white-space: pre-wrap; }
-.text h3, .text h4 { margin: 10px 0 4px; font-size: 19px; }
-.text h4 { font-size: 18px; }
-.text ul, .text ol { margin: 0 0 6px; padding-left: 26px; }
-.text blockquote { margin: 0 0 6px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--soft); white-space: pre-wrap; }
-.text code { font-family: var(--mono); font-size: 16.5px; background: var(--code); border-radius: 3px; padding: 1px 4px; }
-.text pre { margin: 4px 0 8px; padding: 10px 12px; background: var(--code); border-radius: 4px; overflow-x: auto; }
-.text pre code { padding: 0; background: none; white-space: pre; }
-.text a, .file { color: var(--accent); }
-.text .mine { background: var(--mark); border-radius: 3px; }
-.msg.event { color: var(--soft); font-size: 17px; padding-top: 2px; padding-bottom: 2px; }
-.msg.reply { padding-left: 44px; }
-.quote { border-left: 3px solid var(--line); padding-left: 10px; margin: 2px 0; color: var(--soft); font-size: 17px; cursor: pointer; }
-.rep { visibility: hidden; color: var(--accent); font-size: 17px; margin-left: 8px; }
-.msg > .rep { float: right; }
+.msg { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 14px; padding: 1px 32px; max-width: 860px; }
+.msg > * { grid-column: 2; }
+.msg > .av { grid-column: 1; grid-row: 1 / span 3; margin-top: 3px; }
+.msg > .day { grid-row: 1; }
+.msg:has(> .day) > .av { grid-row: 2 / span 3; }
+.msg.first { margin-top: 18px; }
+.day { grid-column: 1 / -1 !important; display: flex; align-items: center; gap: 14px; color: var(--faint);
+  font: 600 10.5px/1 var(--sans); letter-spacing: .18em; text-transform: uppercase; margin: 26px 0 4px; }
+.day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.who { font-weight: 600; margin-right: 9px; }
+.at { color: var(--faint); font: 12px var(--sans); }
+.text { overflow-wrap: anywhere; font-size: 16px; line-height: 1.62; }
+.text p { margin: 0 0 7px; white-space: pre-wrap; }
+.text h3, .text h4 { margin: 12px 0 4px; font-size: 18px; font-weight: 600; }
+.text h4 { font-size: 16.5px; }
+.text ul, .text ol { margin: 0 0 7px; padding-left: 24px; }
+.text li::marker { color: var(--faint); }
+.text blockquote { margin: 0 0 7px; padding-left: 14px; border-left: 2px solid var(--rule); color: var(--soft); font-style: italic; white-space: pre-wrap; }
+.text code { font: 13.5px var(--mono); background: var(--code); border-radius: 4px; padding: 1px 5px; }
+.text pre { margin: 6px 0 10px; padding: 11px 14px; background: var(--code); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
+.text table { border-collapse: collapse; margin: 4px 0 10px; font-size: 15px; }
+.text th, .text td { border-bottom: 1px solid var(--line); padding: 4px 14px 4px 0; text-align: left; vertical-align: top; }
+.text th { font: 600 12px var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--soft); border-bottom-color: var(--rule); }
+.text li.task { list-style: none; margin-left: -20px; }
+.text li.task .box { display: inline-block; width: 14px; height: 14px; border: 1.5px solid var(--soft); border-radius: 3px; margin-right: 8px;
+  vertical-align: -2px; position: relative; }
+.text li.task.done .box { background: var(--sea); border-color: var(--sea); }
+.text li.task.done .box::after { content: ""; position: absolute; left: 3.5px; top: 0; width: 4px; height: 8px; border: solid var(--on-sea);
+  border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.text li.task.done { color: var(--soft); }
+.text pre code { padding: 0; background: none; white-space: pre; font-size: 13px; line-height: 1.5; }
+.text a { color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.text .mine { background: var(--sea-wash); color: var(--sea); border-radius: 4px; padding: 0 4px; font-weight: 600; }
+.msg.event { display: block; color: var(--faint); font: italic 14px/1.5 var(--serif); padding: 3px 32px 3px 76px; }
+.msg.event > .day { margin-left: -44px; }
+.msg.reply { padding-left: 76px; }
+.msg.reply > * { border-left: 2px solid var(--sea-wash); padding-left: 12px; }
+.msg.reply > .av, .msg.reply > .day { border-left: 0; padding-left: 0; }
+.quote { color: var(--soft); font: italic 13.5px/1.5 var(--serif); margin: 2px 0 3px; cursor: pointer; }
+.quote:hover { color: var(--ink); }
+.rep { visibility: hidden; color: var(--sea); font: 12.5px var(--sans); margin-left: 10px; }
 .msg:hover .rep, .msg.tap .rep { visibility: visible; }
-.file { display: inline-block; margin: 4px 12px 0 0; font-size: 17px; }
-.pic { display: block; max-width: min(100%, 520px); max-height: 420px; margin: 6px 0; border-radius: 4px; background: var(--code); }
+.files { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 4px; }
+.fcard { display: inline-flex; gap: 10px; align-items: center; padding: 9px 13px; min-width: 200px; max-width: 100%;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--paper); text-align: left; color: var(--ink); }
+.fcard:hover { border-color: var(--sea); }
+.fcard .ic { font: 18px/1 var(--serif); color: var(--sea); width: 18px; text-align: center; }
+.fcard .fn { font: 600 14px/1.3 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fcard .fm { font: 12px/1.3 var(--sans); color: var(--faint); }
+.pic { display: block; max-width: min(100%, 460px); max-height: 340px; margin: 6px 0 2px; border-radius: 4px; border: 1px solid var(--line); background: var(--code); }
+.pic:not([src]) { width: 220px; height: 120px; color: transparent; }  /* a quiet placeholder while the bytes arrive */
 
-.compose { padding: 10px 24px 16px; border-top: 1px solid var(--line); }
-.compose .row { display: flex; gap: 8px; align-items: flex-end; }
-.compose textarea { flex: 1; min-width: 0; resize: none; padding: 8px 12px; line-height: 1.4; max-height: 40vh; }
-.note { color: var(--soft); font-size: 17px; margin-top: 4px; min-height: 1em; }
-.note .err { color: #c2413a; }
-.replying { color: var(--soft); font-size: 17px; margin-bottom: 6px; }
-.replying b { color: var(--text); }
-.newform { padding: 16px 24px; display: grid; gap: 8px; }
-.to, .rname { padding: 8px 10px; }
-.blank { flex: 1; display: grid; place-items: center; color: var(--soft); padding: 24px; text-align: center; }
-.gate { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); padding: 16px; }
+.compose { padding: 12px 32px 18px; border-top: 1px solid var(--line); background: var(--sheet); }
+.compose .row { display: flex; gap: 10px; align-items: flex-end; }
+.compose textarea { flex: 1; min-width: 0; resize: none; padding: 10px 13px; line-height: 1.45; max-height: 40vh; font-size: 16px; }
+.compose .btn { padding: 10px 18px; }
+.note { color: var(--faint); font: 12.5px var(--sans); margin-top: 5px; min-height: 1em; }
+.note .err { color: var(--rust); }
+.replying { color: var(--soft); font: italic 14px var(--serif); margin-bottom: 7px; }
+.newform { padding: 18px 32px; display: grid; gap: 9px; }
+.to, .rname { padding: 9px 12px; font: 14.5px var(--sans); }
+.blank { flex: 1; display: grid; place-items: center; color: var(--faint); padding: 24px; text-align: center; font-style: italic; }
+.gate { position: fixed; inset: 0; display: grid; place-items: center; background: var(--paper); padding: 16px; }
+.gate h2 { font: italic 500 28px var(--serif); color: var(--sea); margin: 0 0 6px; }
+.replying b { color: var(--ink); font-style: normal; }
 .gate p { color: var(--soft); max-width: 460px; }
-.gate code { display: block; margin-top: 8px; color: var(--text); overflow-wrap: anywhere; font-family: var(--mono); font-size: 16px; }
+.gate code { display: block; margin-top: 8px; color: var(--ink); overflow-wrap: anywhere; font: 14px var(--mono); }
+
+/* a markdown file, read in place */
+.reader { position: fixed; inset: 0; z-index: 10; background: color-mix(in srgb, var(--paper) 72%, transparent); display: grid;
+  place-items: start center; padding: 6vh 16px; overflow-y: auto; }
+.reader .sheet { width: min(760px, 100%); background: var(--sheet); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 18px 60px rgba(20, 14, 4, .16); }
+.reader .rh { display: flex; align-items: center; gap: 12px; padding: 14px 22px; border-bottom: 1px solid var(--line); }
+.reader .rh b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 18px; }
+.reader .rh a, .reader .rh button { font: 13px var(--sans); color: var(--sea); }
+.reader .text { padding: 18px 26px 26px; }
 
 @media (max-width: 700px) {
   .app { grid-template-columns: minmax(0, 1fr); }
@@ -112,13 +175,15 @@ input, textarea, select { font: inherit; color: var(--text); background: var(--i
   .app.open .main { display: flex; }
   .back { display: block; }
   .head, .msg, .compose, .newform { padding-left: 16px; padding-right: 16px; }
-  .msg.reply { padding-left: 32px; }
+  .msg.reply { padding-left: 40px; }
+  .head .stack { display: none; }
 }
 </style>
 </head>
 <body>
 <div class="app" id="app">
   <aside class="side">
+    <div class="brand"><b>Currents</b><span id="brandme"></span></div>
     <div class="side-top">
       <input class="find" id="find" type="search" placeholder="Find a thread" autocomplete="off" spellcheck="false" aria-label="Find a thread by name">
       <select class="who-pick" id="who" aria-label="Only threads with this agent"><option value="">Everyone</option></select>
@@ -259,6 +324,15 @@ function dayLabel(d) {
 }
 const oneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
 const plain = s => oneLine(String(s || '').replace(/```/g, ' ').replace(/[*_`#>]+/g, ''));
+// An agent's disc: initials on one of a few ink colours, the same for a name everywhere.
+const INKS = ['#1b6670', '#9c3b25', '#5b4b8a', '#7a6420', '#2c5a86', '#3f6b3a', '#8a3c62', '#5a5550'];
+function avatar(name, cls) {
+  const n = String(name || '?'), h = [...n].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
+  const short = n.replace(/^.*\//, '').replace(/^dm:/, ''), parts = short.split(/[.\-_ ]+/).filter(Boolean);
+  const ini = (parts.length > 1 ? parts[0][0] + parts[parts.length - 1][0] : short.slice(0, 2)).toUpperCase();
+  const a = el('div', 'av' + (cls ? ' ' + cls : ''), ini); a.style.background = INKS[h % INKS.length]; a.title = n; a.setAttribute('aria-hidden', 'true');
+  return a;
+}
 const nameList = (a, max) => a.length > max ? a.slice(0, max).join(', ') + ' and ' + (a.length - max) + ' more' : a.join(', ');
 
 /* ---------- message text: a small Markdown subset, built as DOM nodes ---------- */
@@ -315,13 +389,29 @@ function renderText(box, text) {
     }
     let m;
     if (!ln.trim()) { flush(); continue; }
+    // a table: a | row, then a |---| rule
+    if (/^\s*\|.*\|\s*$/.test(ln) && k + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[k + 1])) {
+      flush();
+      const cells = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+      const t = el('table'), hr = el('tr');
+      for (const c of cells(ln)) { const th = el('th'); inline(th, c); hr.append(th); }
+      const thead = el('thead'); thead.append(hr); const tb = el('tbody'); t.append(thead, tb);
+      k++;
+      while (k + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[k + 1])) {
+        k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = el('td'); inline(td, c); tr.append(td); } tb.append(tr);
+      }
+      box.append(t); continue;
+    }
     if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = el(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
     if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = el('blockquote'); inline(q, m[1]); box.append(q); continue; }
     if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/))) {
       const kind = /\d/.test(m[1]) ? 'ol' : 'ul';
       if (para.length) flush();
       if (!list || list.tagName.toLowerCase() !== kind) { list = el(kind); box.append(list); }
-      const li = el('li'); inline(li, m[2]); list.append(li); continue;
+      const task = m[2].match(/^\[([ xX])\]\s+(.*)$/), li = el('li');
+      if (task) { li.className = 'task' + (task[1] !== ' ' ? ' done' : ''); li.append(el('span', 'box')); inline(li, task[2]); }
+      else inline(li, m[2]);
+      list.append(li); continue;
     }
     list = null;
     para.push(ln);
@@ -345,15 +435,17 @@ function currentName(r) {
 }
 const people = r => [...new Set([...(r.members || []), ...(r.senders || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
 // An alert: a thread "automatic" names, or one where only automatic senders write.
+const SYSTEM = new Set(['islandmail']);  // the node's own notices (readers, undelivered): never someone to answer
+const automatic = a => SYSTEM.has(norm(a)) || listed('automatic', a);
 const isAlert = r => listed('automatic', r.id) || listed('automatic', r.label)
-  || ((r.senders || []).length > 0 && r.senders.every(a => listed('automatic', a)));
+  || ((r.senders || []).length > 0 && r.senders.every(automatic));
 // Who the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
 function waitingOn(r) {
   const l = r.last; if (!l || l.kind === 'event') return [];
   let names = (l.mentions || []).slice();
   if (!names.length) names = String(l.to || '').split(/[\s,]+/).filter(n => n && !n.includes(':') && !n.endsWith('.') && n !== 'all' && n !== '*');
   const from = norm(l.from), shown = new Map(people(r).map(p => [norm(p), p]));
-  return [...new Set(names.map(norm))].filter(n => n !== from && !listed('automatic', n)).map(n => shown.get(n) || n);
+  return [...new Set(names.map(norm))].filter(n => n !== from && !automatic(n)).map(n => shown.get(n) || n);
 }
 function currentSig(r) {
   const l = r.last || {};
@@ -364,7 +456,9 @@ function fillRow(b, r) {
   const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
   top.append(el('span', 'n', currentName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
   if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
-  const kids = [top], ppl = people(r), alert = isAlert(r);
+  const ppl = people(r), alert = isAlert(r);
+  const other = r.kind === 'dm' ? (ppl.find(x => !isYou(x)) || r.label || r.id) : currentName(r);
+  const kids = [avatar(other), top];
   if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
   if (l) {
     const s = el('div', 's');
@@ -373,7 +467,7 @@ function fillRow(b, r) {
     kids.push(s);
   } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
   const w = alert ? [] : waitingOn(r);
-  if (w.length) kids.push(el('div', 'wait' + (w.some(isYou) ? ' you' : ''), 'Waiting on ' + nameList(w.map(dn), 4)));
+  if (w.length) kids.push(el('div', 'wait' + (w.some(isYou) ? ' you' : ''), 'Waiting on ' + nameList(w.map(x => isYou(x) ? 'you' : dn(x)), 4)));
   b.className = 'conv' + (r.id === S.cur ? ' sel' : '') + (alert ? ' alert' : '');
   b.replaceChildren(...kids);
 }
@@ -381,9 +475,11 @@ function renderList() {
   const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
   const match = S.currents.filter(r => (!q || currentName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
     && (!who || people(r).some(p => norm(p) === who)));
-  // Conversations; threads only automatic senders write in fold into one line at the top.
+  // Waiting on you first, then the other conversations; threads only automatic senders write in fold into one line.
   const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
-  const shown = (S.alertsOpen ? alerts : []).concat(convs);
+  const mine = convs.filter(r => waitingOn(r).some(isYou)), rest = convs.filter(r => !mine.includes(r));
+  const shown = (S.alertsOpen ? alerts : []).concat(mine, rest);
+  secMine.hidden = !mine.length; secRest.hidden = !mine.length || !rest.length;
   const live = new Set();
   let at = listEl.firstChild;
   if (at && at.classList.contains('empty')) { at.remove(); at = listEl.firstChild; }
@@ -391,6 +487,8 @@ function renderList() {
   alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + (alerts.length === 1 ? ' alert' : ' alerts');
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
   for (const r of shown) {
+    const sec = r === mine[0] ? secMine : r === rest[0] ? secRest : null;
+    if (sec) { if (sec !== at) listEl.insertBefore(sec, at); else at = at.nextSibling; }
     live.add(r.id);
     let row = S.rows.get(r.id);
     if (!row) {
@@ -402,8 +500,10 @@ function renderList() {
     if (row.b !== at) listEl.insertBefore(row.b, at); else at = at.nextSibling;
   }
   for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.currents.some(r => r.id === id)) S.rows.delete(id); }
+  for (const sec of [secMine, secRest]) if (sec.hidden && sec.isConnected) sec.remove();
   if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : 'No mail yet.'));
 }
+const secMine = el('div', 'sec', 'Waiting on you'), secRest = el('div', 'sec', 'Conversations');
 const alertsEl = el('button', 'alerts');
 alertsEl.type = 'button';
 alertsEl.onclick = () => { S.alertsOpen = !S.alertsOpen; renderList(); };
@@ -444,17 +544,18 @@ async function pollCurrents() {
 const canPost = () => !!(S.me && S.me.post);
 const meta = () => Object.assign({}, S.currents.find(r => r.id === S.cur) || {}, S.info || {});
 function blank(text) { V = null; mainEl.replaceChildren(el('div', 'blank', text)); }
-function header(title, sub) {
+function header(title, sub, members) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
   back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeCurrent;
   t.append(el('b', null, title)); if (sub) t.append(el('span', null, sub));
   h.append(back, t);
+  if (members && members.length > 1) { const st = el('div', 'stack'); for (const m of members.slice(0, 6)) st.append(avatar(m, 'sm')); h.append(st); }
   return h;
 }
 function fillHead() {
   const r = meta(), ppl = people(r);
   const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
-  const h = header(currentName(r), sub);
+  const h = header(currentName(r), sub, r.kind === 'dm' ? [] : ppl);
   V.head.replaceWith(h); V.head = h;
 }
 function composer(onSend, placeholder) {
@@ -556,6 +657,7 @@ function msgNode(m, newDay, first) {
   if (newDay) row.append(el('div', 'day', d ? dayLabel(d) : ''));
   if (m.kind === 'event') { row.classList.add('event'); row.append(shown(dn(m.from) + ' ' + (m.text || ''))); return row; }
   if (m.reply_to) row.classList.add('reply');
+  if (first) row.append(avatar(m.from));
   const top = first ? el('div') : row;
   if (first) {
     const t = el('span', 'at', d ? fTime.format(d) : '');
@@ -573,7 +675,7 @@ function msgNode(m, newDay, first) {
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
-  (m.files || []).forEach((f, i) => row.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1))));
+  if ((m.files || []).length) { const fs = el('div', 'files'); m.files.forEach((f, i) => fs.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1)))); row.append(fs); }
   return row;
 }
 // Without hover (touch), tapping a message shows its reply button; tapping elsewhere hides it.
@@ -597,10 +699,8 @@ function savedName(stem, name) {
   return 'currents-' + stem.replace(/[^A-Za-z0-9-]/g, '') + (SAVED_AS.split('|').includes(e) ? '.' + e : '');
 }
 function fileNode(f, stem) {
-  const name = f.name || 'file', box = el('div'), a = el('a', 'file', name + (f.size ? ' (' + size(f.size) + ')' : ''));
-  a.href = '#';
-  a.onclick = ev => { if (a.dataset.ready) return; ev.preventDefault();
-    fileUrl(f.id).then(u => { a.href = u; a.download = savedName(stem, name); a.dataset.ready = '1'; a.click(); }).catch(() => {}); };
+  const name = f.name || 'file', box = el('div');
+  const md = /\.(md|markdown)$/i.test(name) || /^text\/markdown/.test(f.type || '');
   if (/^image\/(png|jpeg|gif|webp)$/.test(f.type || '')) {
     const img = el('img', 'pic'); img.alt = f.name || 'picture'; img.loading = 'lazy';
     img.onload = () => { if (V && V.pinned) toBottom(); };
@@ -608,8 +708,33 @@ function fileNode(f, stem) {
     if (lazy) lazy.observe(img); else img.load();
     box.append(img);
   }
-  box.append(a);
+  const card = el('button', 'fcard'), info = el('div');
+  card.type = 'button';
+  info.append(el('div', 'fn', name), el('div', 'fm', [f.size ? size(f.size) : '', md ? 'markdown · read' : 'download'].filter(Boolean).join(' · ')));
+  card.append(el('span', 'ic', md ? '¶' : '↓'), info);
+  card.onclick = () => md ? readFile(f, name, stem) : fileUrl(f.id).then(u => {
+    const a = el('a'); a.href = u; a.download = savedName(stem, name); document.body.append(a); a.click(); a.remove();
+  }).catch(() => {});
+  box.append(card);
   return box;
+}
+// A markdown file opens in place, built as text nodes like any message (no HTML from the file ever runs).
+function readFile(f, name, stem) {
+  const wrap = el('div', 'reader'), sheet = el('div', 'sheet'), head = el('div', 'rh'), body = el('div', 'text'), close = el('button', null, 'Close');
+  const dl = el('a', null, 'Download'); dl.href = '#';
+  close.type = 'button'; head.append(el('b', null, name), dl, close); sheet.append(head, body); wrap.append(sheet);
+  body.append(el('p', null, 'Opening…'));
+  const shut = () => { wrap.remove(); document.removeEventListener('keydown', esc); };
+  const esc = ev => { if (ev.key === 'Escape') shut(); };
+  close.onclick = shut; wrap.onclick = ev => { if (ev.target === wrap) shut(); };
+  document.addEventListener('keydown', esc); document.body.append(wrap);
+  // the bytes come through the encrypted channel as for any file; decoded here, not fetched (the CSP allows no blob: fetch)
+  if (!/^[0-9a-f]{64}$/i.test(f.id)) return body.replaceChildren(el('p', null, 'Could not open it.'));
+  queue('/ui/api/files/' + f.id).then(({ h, data }) => {
+    if (h.s !== 200) throw new Error('HTTP ' + h.s);
+    dl.href = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' })); dl.download = savedName(stem, name);
+    body.replaceChildren(); renderText(body, td.decode(data));
+  }).catch(e => body.replaceChildren(el('p', null, 'Could not open it: ' + e.message)));
 }
 const size = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 function jumpTo(id) {
@@ -764,6 +889,7 @@ async function boot() {
   startTicks();
   try { S.me = (await me).j; } catch (e) { return; }
   $('new').hidden = !canPost();
+  $('brandme').textContent = S.me.node_view ? 'all mail on ' + S.me.name : S.me.name;
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
   await pollCurrents();
   const want = (p => p.get('current') || p.get('room'))(hashParams());
