@@ -123,20 +123,34 @@ def main():
     chrome = None
 
     def cl(who, *args):
-        env = client_env(os.path.join(work, who, "client"), ports[who][0], CLAUDE_CONFIG_DIR=os.path.join(work, who, "claude"),
-                         CODEX_HOME=os.path.join(work, who, "codex"), PYTHONUTF8="1")
-        return run_client(a.currents, env, *args, timeout=150)
+        host = "moss" if who == "heron" else who  # heron is a second agent on moss's computer
+        env = client_env(os.path.join(work, host, "client"), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"),
+                         CODEX_HOME=os.path.join(work, host, "codex"), PYTHONUTF8="1")
+        return run_client(a.currents, env, *(["--as", "heron"] if who == "heron" else []), *args, timeout=150)
 
     def setup(who, *words):
         api, udp = ports[who]
         rc, out = cl(who, *words, "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
         check("%s is set up" % who, rc == 0, out[-300:])
 
+    def has(who, text):
+        return "> " + text in cl(who, "read", "--peek", "--latest", "100")[1].splitlines()
+
     def fern_has(text):
-        return "> " + text in cl("fern", "read", "--peek", "--latest", "100")[1].splitlines()
+        return has("fern", text)
 
     try:
         setup("moss", "start", "moss", "--no-relay")
+        trust = os.path.join(work, "moss", "client", "node", "members.json")
+        with open(trust) as f:
+            t = json.load(f)
+        t["nodes"][0]["names"].append("heron")
+        t["seq"] += 1
+        with open(os.open(trust + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(t, f)
+        os.replace(trust + ".new", trust)
+        got, _ = wait_for(lambda: cl("heron", "whoami")[0] == 0, timeout=30, every=1)
+        check("heron is on moss's computer, too", got)
         out = cl("moss", "invite", "--name", "fern")[1]
         setup("fern", "join", next((w for w in out.split() if w.startswith("im1")), ""))
         for thread, text in (("seeds", "which seeds first?"), ("mixed", "between us two")):
@@ -145,6 +159,11 @@ def main():
         for thread in ("town", "mixed"):
             rc, out = cl("moss", "send", "--to", "all", "--open", "--thread", thread, "news for all in " + thread)
             check("moss writes openly in %s" % thread, rc == 0, out[-200:])
+        got, _ = wait_for(lambda: cl("moss", "send", "--to", "fern,heron", "--thread", "both", "to you two")[0] == 0, timeout=90, every=2)
+        check("moss writes to fern and heron in both", got)
+        cl("moss", "current", "new", "beds")
+        rc, out = cl("moss", "current", "send", "moss/beds", "the plan of the beds")
+        check("moss writes in a private current", rc == 0, out[-200:])
         url = cl("moss", "ui", "--post")[1].split()[0]
         key, api = url.split("#k=")[1], ports["moss"][0]
 
@@ -210,6 +229,16 @@ def main():
         chrome.shot("to-everyone")
         sends("more news", "town", "members", "room:town")
 
+        thread("both", "to you two")
+        says("below one's own letter to two, the field names both", "Answer fern, heron (nobody else gets it)", "Send")
+        chrome.shot("answer-both")
+        sends("one more thing", "both", "private", "fern,heron")
+
+        thread("moss/beds", "the plan of the beds")
+        got = field()
+        check("a private current is as before", got == ["", "Send"], got)
+        sends("roses at the back", "moss/beds", "private", "room:moss/beds")
+
         thread("mixed", "news for all in mixed")
         says("in a thread with both, the private letter wins", alone, "Send")
         reply("news for all in mixed")
@@ -221,11 +250,21 @@ def main():
         cl("moss", "send", "--to", "all", "--open", "--thread", "mixed", "one more for all")
         chrome.until("document.getElementById('main').innerText.includes('one more for all')")
         says("mail that comes in while moss types changes nothing", alone, "Send")
-        for text in ("then the beans", "and the peas"):
+        cl("heron", "send", "--to", "moss", "--thread", "mixed", "a letter from heron")
+        chrome.until("document.getElementById('main').innerText.includes('a letter from heron')")
+        says("nor does a private letter from somebody else", alone, "Send")
+        chrome.click("document.querySelector('#main .compose .btn')")
+        got, _ = wait_for(lambda: [m for m in letters("mixed") if m["text"] == "a long answer"], timeout=20, every=0.5)
+        check("what was typed goes to fern alone", got and (got[0]["mode"], got[0]["to"]) == ("private", "fern"), got)
+        for who in ("fern", "heron"):
+            got, t = wait_for(lambda: has(who, "one more thing"), timeout=90, every=1)
+            check("%s has what was for both" % who, got, "%.0fs" % t)
+        for text in ("then the beans", "and the peas", "a long answer"):
             got, t = wait_for(lambda: fern_has(text), timeout=90, every=1)
             check("the guest has it: %s" % text, got, "%.0fs" % t)
         time.sleep(3)
         check("and nothing that was for everyone here", not any(map(fern_has, ("more news", "glad you like it", "leak"))))
+        check("heron has nothing of what was for fern", not any(has("heron", x) for x in ("basil first", "then the beans", "and the peas", "a long answer")))
         check("the page's policy refused nothing, and the console is empty", chrome.js("window.refused") == [] and not chrome.said,
               (chrome.js("window.refused"), chrome.said))
     finally:
