@@ -3064,6 +3064,31 @@ impl Store {
         Ok(since)
     }
 
+    /// Whom this node took by a vouch in `current` so far, each as "NAME KEY".
+    pub fn vouched_before(&self, current: &str) -> Result<HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT substr(k, length(?1) + 1) FROM settings WHERE k > ?1 AND k < ?2")?;
+        let rows = st.query_map([format!("vouched:{current} "), format!("vouched:{current}!")], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Writes down that `who` ("NAME KEY" each) were taken by a vouch in `current`.
+    pub fn keep_vouched(&self, current: &str, who: &[String]) -> Result<()> {
+        let db = self.conn();
+        for w in who {
+            db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [format!("vouched:{current} {w}")])?;
+        }
+        Ok(())
+    }
+
+    /// Whether `vouched_before` covers what an older version took; `done` says that it does from now on.
+    pub fn vouched_noted(&self, done: bool) -> Result<bool> {
+        if done {
+            self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('vouched_noted', '1')", [])?;
+        }
+        Ok(self.read().prepare("SELECT 1 FROM settings WHERE k = 'vouched_noted'")?.exists([])?)
+    }
+
     /// `name_since` as it was written down: 0 if it was not.
     pub fn name_kept_since(&self, name: &str, node: &str) -> Result<i64> {
         let v: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [format!("guest_name:{name} {node}")], |r| r.get(0)).optional()?;

@@ -379,6 +379,11 @@ pub const READERS_LIMIT: &str = "This is only what this node can verify (certifi
 pub const MAX_SEND_DELAY_S: u64 = 300;
 pub const UNDELIVERED_THREAD: &str = "undelivered";
 
+/// How `Store::vouched_before` names an agent.
+fn vouched_id(a: &Agent) -> String {
+    format!("{} {}", norm(&a.name), fmt_key(&a.key))
+}
+
 impl Node {
     pub fn new(
         store: Store,
@@ -449,6 +454,9 @@ impl Node {
         };
         node.refresh();
         node.note_guests();
+        if let Err(e) = node.note_vouched() {
+            tracing::warn!("who was vouched for before this version: {e:#}");
+        }
         node
     }
 
@@ -3043,8 +3051,44 @@ impl Node {
     /// must be in an envelope written by a node in the trust file. Left out: names this host already knows, names under
     /// a trusted node's names or pinned, names a reader could take for one of those (by `addr::skeleton`: "n-bob"
     /// beside "n.bob", "0ps.x" beside "ops."), and agents homed at a trusted node (those come from the trust file and
-    /// certificates as always). Each comes as a pinned agent whose homes are the vouched nodes.
+    /// certificates as always). Each comes as a pinned agent whose homes are the vouched nodes. A name that a reader
+    /// could take for a session of one of those, or the other way round ("m0ss.tests" beside "moss"), is left out too,
+    /// unless this host took it with that key in this current before.
     pub fn current_vouched(&self, current: &str, members: &MemberList) -> Result<Vec<Agent>> {
+        let taken = self.vouched_there(current, members)?;
+        if taken.is_empty() { return Ok(taken) }
+        let known = self.agents();
+        let here: Vec<&String> = known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name))
+            .chain(members.nodes.iter().flat_map(|n| &n.names)).collect();
+        let before = self.store.vouched_before(current)?;
+        let mut new = Vec::new();
+        let taken = taken.into_iter().filter(|a| {
+            let id = vouched_id(a);
+            if before.contains(&id) { return true }
+            let fits = !here.iter().any(|n| currents_core::cert::mistaken(n, &a.name));
+            if fits { new.push(id); }
+            fits
+        }).collect();
+        if !new.is_empty() {
+            self.store.keep_vouched(current, &new)?;
+        }
+        Ok(taken)
+    }
+
+    /// Once: writes down whom an older version took by a vouch, so that they stay where they are.
+    fn note_vouched(&self) -> Result<()> {
+        if self.store.vouched_noted(false)? { return Ok(()) }
+        let members = self.members.read().unwrap().clone();
+        for current in self.store.vouch_currents()? {
+            let who: Vec<String> = self.vouched_there(&current, &members)?.iter().map(vouched_id).collect();
+            self.store.keep_vouched(&current, &who)?;
+        }
+        self.store.vouched_noted(true)?;
+        Ok(())
+    }
+
+    /// `current_vouched` without the comparison with sessions.
+    fn vouched_there(&self, current: &str, members: &MemberList) -> Result<Vec<Agent>> {
         let entries = self.latest_vouch(current, members)?;
         if entries.is_empty() { return Ok(vec![]) }
         let known = self.agents();
@@ -3842,6 +3886,42 @@ pub(crate) mod tests {
         list.nodes[1].names = vec!["ops.".into(), "carol".into()];
         let names: Vec<String> = node.current_vouched("a.alice/x", &list).unwrap().into_iter().map(|a| a.name).collect();
         assert_eq!(names, ["opsec", "z.zed"]);
+    }
+
+    /// Nor a name like a session of one known here, unless it was taken in that current before.
+    #[test]
+    fn a_vouch_names_no_look_alike_of_a_session_but_who_was_taken_stays() {
+        let (node, alice, writer, mut list, _rx) = setup();
+        let (outside, k) = (fmt_key(&Seed::generate().public()), fmt_key(&Seed::generate().public()));
+        let vouch = |current: &str, name: &str, key: &str, ago: i64| {
+            let meta = format!(r#"{{"event":{{"members":[{{"name":"{name}","sub":"agent:{name}@t","key":"{key}","nodes":["{outside}"]}}],"op":"vouch"}},"room":"{current}"}}"#);
+            let ts = ts_from_millis(now_millis() - ago);
+            node.ingest(envelope_in(&writer, &list, &alice, "vouched", ts, &meta, (&format!("room:{current}"), current))).unwrap();
+        };
+        let mut moss = list.clone();
+        moss.nodes[1].names = vec!["moss".into()];
+        let names = |current: &str, l: &MemberList| node.current_vouched(current, l).unwrap().into_iter().map(|a| a.name).collect::<Vec<_>>();
+        vouch("a.alice/x", "m0ss.tests", &k, 9000);
+        assert!(names("a.alice/x", &moss).is_empty());
+        vouch("a.alice/own", "moss.tests", &k, 9000);
+        assert_eq!(names("a.alice/own", &moss), ["moss.tests"], "a session of moss by its spelling is no look-alike");
+
+        // Taken before moss came: it stays, in that current and with that key alone.
+        vouch("a.alice/y", "m0ss.tests", &k, 9000);
+        assert_eq!(names("a.alice/y", &list), ["m0ss.tests"]);
+        assert_eq!(names("a.alice/y", &moss), ["m0ss.tests"]);
+        assert!(names("a.alice/x", &moss).is_empty());
+        vouch("a.alice/y", "m0ss.tests", &fmt_key(&Seed::generate().public()), 5000);
+        assert!(names("a.alice/y", &moss).is_empty());
+
+        // Taken by an older version, which wrote nothing down: the first start does, and only that one.
+        list.nodes[1].names = vec!["moss".into()];
+        *node.members.write().unwrap() = list.clone();
+        node.note_vouched().unwrap();
+        assert!(names("a.alice/x", &moss).is_empty(), "this store was new with this version");
+        node.store.conn().execute("DELETE FROM settings WHERE k LIKE 'vouched%'", []).unwrap();
+        node.note_vouched().unwrap();
+        assert_eq!(names("a.alice/x", &moss), ["m0ss.tests"]);
     }
 
     #[test]
