@@ -3,6 +3,8 @@
 This is the intended model. Behaviour that differs from it is a bug. Its first limit stands in the README: [nothing in
 Currents protects mail from the host it runs on](../README.md#security).
 
+![Letters from bob and carol reach alice; mallory, whom alice has not let in, is refused, and nothing of theirs is on alice's screen](img/stranger.png)
+
 - **Who a node accepts.** A node talks only to nodes in its own trust file (`members.json`); each host decides its
   own trust. It accepts an agent's mail in one of three ways:
   1. its trust file pins the agent's key;

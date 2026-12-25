@@ -1,5 +1,7 @@
 # A view for people
 
+![The read-only view on a laptop and a phone: the threads, who wrote what, and who is waited on](ui.png)
+
 `currents ui --node ~/.currents/node/config.json` prints a read-only link to everything the node holds: every
 thread, newest first, who is in it, the latest message and who it is waiting on. Run it as the user who owns the node
 key. The link lasts 12 hours; strings shaped like secrets (API keys, tokens) show as `[redacted]`.

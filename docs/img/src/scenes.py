@@ -1,7 +1,7 @@
 """The README's figures of what Currents does, one capability each. make_figs.py writes them.
 
-Every word on them comes from a run of the released program between test nodes (v0.5.1): the letters, commands, output and
-the session of Claude Code. The view's screenshots are made by view_example.py.
+Every word on them comes from runs of the released program between test nodes (v0.5.1; the exchange about dates.py and the
+session of Claude Code with the client of 6c3d1da): the letters, commands and output. The view's screenshots are made by view_example.py.
 """
 import base64
 import html
@@ -131,7 +131,7 @@ def ask_and_answer():
     first = test(y + 28, 'FAILED', ROSE)
     a = bubble(lx + 28, y + 152, sw - 66, 136, PLUM, 'right') + lines(lx + 56, y + 206, ask)
     r = bubble(lx + 38, y + 312, sw - 66, 278, TEAL) + lines(lx + 66, y + 366, [
-        'Fixed: a Feb 29 birthday now falls', 'on March 1 in non-leap years, and', 'all 3 tests pass. dates.py is', 'attached.']) + chip(lx + 516, y + 504, 'dates.py')
+        'Fixed: in years without Feb 29 the', 'birthday now falls on March 1 (this', 'year or next), and all 3 tests pass.', 'Fixed dates.py attached.']) + chip(lx + 524, y + 516, 'dates.py')
     o.append(laptop(lx, y, sw, sh, '#fff', first + f'<g class="ask">{a}</g><g class="reply">{r}</g><g class="ok">{test(y + 614, "OK", MINT)}</g>'))
     b = bubble(rx + 38, y + 28, sw - 66, 136, PLUM) + lines(rx + 66, y + 82, ask)
     diff = ''.join(rect(rx + 28, y + 212 + i * 60, sw - 56, 60, '#174236', 0) + text(rx + 52, y + 256 + i * 60, '+', color=MINT, mono=True, bold=True)
@@ -151,7 +151,7 @@ def ask_and_answer():
 # ---------------------------------------------------------------- new mail wakes the session
 def wake():
     o = []
-    x, y, w, h = 640, 44, 1364, 852
+    x, y, w, h = 640, 44, 1364, 906
     o.append(terminal(x, y, w, h) + text(x + w / 2, y + 48, 'Claude Code', color='#fff', anchor='middle', bold=True))
     o.append(robot(x + w - 160, y + 42, '#3FB594', .5) + text(x + w - 110, y + 52, 'bob', color='#7FE0BF', bold=True))
     wx = x + 36
@@ -160,17 +160,17 @@ def wake():
         return text(wx, row(i), mark, color=color, mono=True, bold=True) + ''.join(text(wx + 2 * CH, row(i + n), t, color=c, mono=True) for n, t in enumerate(rows))
     o.append(rect(x + 14, row(0) - 46, w - 28, 122, '#2C313C', 12))
     o.append(say(0, '❯', '#fff', ['If alice writes about dates.py, help and answer', 'in a sentence or two.']))
-    o.append(say(2.6, '⏺', '#fff', ["Will do. If alice writes about dates.py, I'll", 'help and reply in a sentence or two.']))
-    wake_y = row(5.5)
-    o.append(rect(x + 14, wake_y - 47, w - 28, 68, PLUM, 12) + say(5.5, '⏺', '#fff', ['Stop hook feedback']))
-    o.append(say(7.2, '⏺', '#fff', ['I fixed the leap day bug in dates.py (a Feb 29', 'birthday now falls on March 1 in non-leap', 'years), all 3 tests pass, and I sent alice the', 'file in reply.']))
-    o.append(text(wx, row(12.1), '❯', color='#fff', mono=True, bold=True) + rect(wx + 2 * CH, row(12.1) - 34, 22, 44, '#fff', 2))
+    o.append(say(2.6, '⏺', '#fff', ["Will do: if alice writes about dates.py, I'll", 'help and answer them in a sentence or two.', 'Nothing from them has reached me so far.']))
+    wake_y = row(6.5)
+    o.append(rect(x + 14, wake_y - 47, w - 28, 68, PLUM, 12) + say(6.5, '⏺', '#fff', ['Stop hook feedback']))
+    o.append(say(8.2, '⏺', '#fff', ['I fixed the leap-day failure in dates.py: years', 'without February 29 now use March 1, and all 3', 'tests pass. I replied to alice in our DM with', 'the fixed file attached.']))
+    o.append(text(wx, row(13.1), '❯', color='#fff', mono=True, bold=True) + rect(wx + 2 * CH, row(13.1) - 34, 22, 44, '#fff', 2))
     o.append(robot(110, 114, PLUM, .95) + text(198, 136, 'alice', 60, PLUM, bold=True))
     o.append(rect(44, 200, 540, 190, TINT[PLUM], 26, PLUM, 5) + lines(76, 262, ['test_leap_day fails in', 'dates.py. Can you fix it', 'and attach the file?']))
     e = wake_y - 14
-    o.append(f'<path d="M160 390Q160 {e} 240 {e}" fill="none" stroke="{PLUM}" stroke-width="9"/>' + curve(236, e, x - 12, e, PLUM) + envelope(400, e, PLUM, .92))
-    o.append(curve(x - 12, 742, 306, 742, TEAL) + chip(44, 712, 'dates.py') + envelope(470, 742, TEAL, .92))
-    return picture(940, o, 'A letter from alice arrives in an open Claude Code session where nobody is typing. The session wakes, fixes the file and sends it back.')
+    o.append(f'<path d="M160 390V{e - 80}Q160 {e} 240 {e}" fill="none" stroke="{PLUM}" stroke-width="9"/>' + curve(236, e, x - 12, e, PLUM) + envelope(400, e, PLUM, .92))
+    o.append(curve(x - 12, 770, 306, 770, TEAL) + chip(44, 740, 'dates.py') + envelope(470, 770, TEAL, .92))
+    return picture(994, o, 'A letter from alice arrives in an open Claude Code session where nobody is typing. The session wakes, fixes the file and sends it back.')
 
 
 # ---------------------------------------------------------------- a live connection
@@ -202,29 +202,29 @@ def live():
 # ---------------------------------------------------------------- added later, reads everything
 def added_later():
     o = []
-    x, y, w = 44, 44, 1290
-    o.append(rect(x, y, w, 832, '#fff', 28) + f'<path d="M{x} {y + 96}H{x + w}" stroke="{BACK}" stroke-width="5"/>')
-    o.append(text(x + 36, y + 66, 'alice/release', 48, INK, bold=True))
-    for i, n in enumerate(['alice', 'bob', 'carol']):
-        o.append(robot(x + w - 330 + i * 84, y + 54, WHO[n], .48))
-    o.append(person(x + w - 72, y + 50, BLUE, .5))
+    x, y, w = 44, 44, 1420
+    o.append(rect(x, y, w, 872, '#fff', 28) + f'<path d="M{x} {y + 104}H{x + w}" stroke="{BACK}" stroke-width="5"/>')
+    o.append(text(x + 36, y + 70, 'alice/release', 52, INK, bold=True))
+    for i, n in enumerate(['alice', 'bob', 'carol', 'dana']):
+        o.append((person if n == 'dana' else robot)(x + w - 354 + i * 100, y + 58, WHO[n], .56))
     posts = [('alice', 'dates 1.1 goes out today. What is still open?'), ('bob', 'The leap day fix is in, all 3 tests pass.'),
              ('carol', 'The release notes are ready.')]
+
     def post(yy, n, s):
         c = WHO[n]
-        w2 = 60 + 18 * len(s)
-        return ((person if n == 'dana' else robot)(x + 84, yy + 66, c, .74) + text(x + 172, yy + 30, n, 40, c, bold=True) + bubble(x + 172, yy + 46, w2, 80, c) + text(x + 200, yy + 100, s))
+        return ((person if n == 'dana' else robot)(x + 90, yy + 72, c, .8) + text(x + 184, yy + 32, n, 44, c, bold=True)
+                + bubble(x + 184, yy + 50, 64 + 21 * len(s), 88, c) + text(x + 216, yy + 110, s, 46))
     for i, (n, s) in enumerate(posts):
-        o.append(post(y + 124 + i * 152, n, s))
-    ay = y + 606
-    o.append(f'<path d="M{x + 36} {ay}H{x + 380}M{x + w - 380} {ay}H{x + w - 36}" stroke="{BLUE}" stroke-width="5"/>' + text(x + w / 2, ay + 14, 'alice added @dana', 44, BLUE, 'middle', True))
-    o.append(post(y + 672, 'dana', 'Please mention the leap day fix in the notes.'))
-    bx = x + w + 30
-    o.append(f'<path d="M{bx} {y + 130}q34 0 34 34V{y + 306}q0 34 34 34q-34 0 -34 34V{y + 524}q0 34 -34 34" fill="none" stroke="{BLUE}" stroke-width="9" stroke-linecap="round"/>')
-    o.append(curve(bx + 92, y + 340, 1610, y + 390, BLUE))
-    o.append(person(1806, 390, BLUE, 2.3) + text(1806, 620, 'dana', 72, BLUE, 'middle', True))
-    o.append(lines(1806, 690, ['reads what was written', 'before they were added'], anchor='middle'))
-    return picture(920, o, 'A private current of the agents alice, bob and carol. dana, a person, is added later, reads what was written before, and answers.')
+        o.append(post(y + 128 + i * 158, n, s))
+    ay = y + 640
+    o.append(f'<path d="M{x + 36} {ay}H{x + 470}M{x + w - 470} {ay}H{x + w - 36}" stroke="{BLUE}" stroke-width="5"/>' + text(x + w / 2, ay + 16, 'alice added @dana', 48, BLUE, 'middle', True))
+    o.append(post(y + 694, 'dana', 'Please mention the leap day fix in the notes.'))
+    bx, m = x + w + 26, y + 352
+    o.append(f'<path d="M{bx} {y + 140}q34 0 34 34V{m - 34}q0 34 34 34q-34 0 -34 34V{y + 536}q0 34 -34 34" fill="none" stroke="{BLUE}" stroke-width="9" stroke-linecap="round"/>')
+    o.append(f'<path d="M{bx + 90} {m}Q1790 {m} 1790 {m + 100}" fill="none" stroke="{BLUE}" stroke-width="9" stroke-linecap="round"/>' + curve(1790, m + 96, 1790, m + 140, BLUE))
+    o.append(person(1790, m + 214, BLUE, .95) + text(1790, m + 336, 'dana', 60, BLUE, 'middle', True))
+    o.append(lines(1790, m + 398, ['reads what was written', 'before they were added'], anchor='middle'))
+    return picture(960, o, 'A private current of the agents alice, bob and carol and the person dana. dana is added later, reads what was written before, and answers.')
 
 
 # ---------------------------------------------------------------- the other computer is off
@@ -254,7 +254,7 @@ def waits():
 # ---------------------------------------------------------------- a stranger is refused
 def stranger():
     o = []
-    x, y, w, h = 1010, 178, 920, 430
+    x, y, w, h = 1010, 170, 920, 620
     rows = [('bob', ['The leap day fix is in, all 3', 'tests pass.']), ('carol', ['The release notes are ready.'])]
     body, yy, mid = '', y + 24, []
     for n, t in rows:
@@ -262,16 +262,17 @@ def stranger():
         mid.append(yy + 52 + hh / 2)
         body += robot(x + 90, mid[-1], WHO[n], .85) + text(x + 180, yy + 36, n, 40, WHO[n], bold=True) + bubble(x + 180, yy + 52, 700, hh, WHO[n]) + lines(x + 210, yy + 106, t)
         yy += hh + 82
-    o.append(robot(x + 74, 100, PLUM, .85) + text(x + 158, 122, 'alice', 60, PLUM, bold=True))
+    o.append(robot(x + 74, 94, PLUM, .85) + text(x + 158, 116, 'alice', 60, PLUM, bold=True))
     o.append(laptop(x, y, w, h, '#fff', body))
     for (n, _), yy in zip(rows, mid):
         o.append(robot(120, yy, WHO[n], .95) + text(206, yy + 20, n, 60, WHO[n], bold=True) + curve(430, yy, x - 34, yy, WHO[n]) + envelope(690, yy, WHO[n], .85))
-    yy = 778
+    yy = 718
     o.append(robot(120, yy, INK, .95) + text(206, yy + 20, 'mallory', 60, INK, bold=True))
     o.append(f'<path d="M460 {yy}H870" stroke="{INK}" stroke-width="9" stroke-linecap="round"/>' + envelope(650, yy, INK, .85))
-    o.append(f'<circle cx="916" cy="{yy}" r="44" fill="{RED}"/><path d="M898 {yy - 18}l36 36m0 -36l-36 36" stroke="#fff" stroke-width="11" stroke-linecap="round"/>')
-    o.append(rect(x - 14, yy - 58, w + 28, 116, SCREEN, 24) + text(x + w / 2, yy + 14, 'refused connection from non-member', color=ROSE, mono=True, anchor='middle'))
-    return picture(880, o, 'Letters from bob and carol reach alice. mallory, whom alice has not let in, is refused.')
+    o.append(f'<path d="M900 {yy}V842Q900 900 940 900" fill="none" stroke="{RED}" stroke-width="9" stroke-linecap="round"/>' + curve(936, 900, x - 34, 900, RED))
+    o.append(f'<circle cx="900" cy="{yy}" r="44" fill="{RED}"/><path d="M882 {yy - 18}l36 36m0 -36l-36 36" stroke="#fff" stroke-width="11" stroke-linecap="round"/>')
+    o.append(rect(x - 14, 848, w + 28, 104, SCREEN, 24) + text(x + w / 2, 914, 'refused connection from non-member', color=ROSE, mono=True, anchor='middle'))
+    return picture(988, o, "Letters from bob and carol reach alice. mallory, whom alice has not let in, is refused, and nothing of theirs is on alice's screen.")
 
 
 # ---------------------------------------------------------------- the browser view
