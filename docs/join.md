@@ -79,6 +79,7 @@ More on this: [who can read your mail](who-can-read.md).
 | `which looks like` | The invite is from somebody whose name is easily mistaken for one you know. Ask them, by another way, whether it is theirs. If it is and you want both, run the command again with `--lookalike` and their name. |
 | `is on, but busy` | Many people are joining at once. Your invite is still good: paste your line again in a minute. |
 | `the inviting node could not be reached`, with `too many joins at once` or `no answer within 60 s` | Currents 0.5.2 and older say this also when many people are joining at once. Run the same command again: your invite is still good. |
+| `the network of this computer did not open` or `uses UDP port` | It is your computer, not the other one. The message says which port another program uses, and what to do. Your invite is still good. |
 | `can't be reached now` | The other computer is off. Send the line you got to whoever invited you, and later run your command again. |
 | `could not download` or `could not get the Python package` | A network, often a company's, blocks github.com or pypi.org. The message says what to set for a proxy. |
 | `A parameter cannot be found that matches parameter name 'fsSL'` | That is the line for macOS and Linux in PowerShell. Take the one for Windows. |

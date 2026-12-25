@@ -626,6 +626,8 @@ impl Dialer {
 
 /// How long a join waits for this node's own network.
 const JOIN_NET: Duration = Duration::from_secs(30);
+/// How long a network that cannot be opened is tried again before a join says why.
+const JOIN_FAULT: Duration = Duration::from_secs(5);
 
 /// How often a join is tried again after the connection broke off before the answer came.
 const JOIN_CUTS: usize = 3;
@@ -678,14 +680,17 @@ pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, 
     let turn = turn.max(wait);
     // A node that was alone has no network yet.
     *node.net_wanted.lock().unwrap() = Some(std::time::Instant::now() + JOIN_NET + turn);
+    node.net_fault.lock().unwrap().take();
     node.net_wake.notify_one();
-    let up = async {
-        loop {
-            if let Some(d) = node.dialer.lock().unwrap().clone() { return d; }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    let began = std::time::Instant::now();
+    let d = loop {
+        if let Some(d) = node.dialer.lock().unwrap().clone() { break d; }
+        // A few tries: a program that just ended may still have the port.
+        let fault = node.net_fault.lock().unwrap().clone().filter(|_| began.elapsed() > JOIN_FAULT);
+        if let Some(why) = fault { return Outcome::NoNetwork(why); }
+        if began.elapsed() > JOIN_NET { return Outcome::NoNetwork(format!("it took longer than {} s; the node's log may say why", JOIN_NET.as_secs())); }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let Ok(d) = tokio::time::timeout(JOIN_NET, up).await else { return Outcome::Unreachable("the network is not up".into()) };
     let reached = std::sync::atomic::AtomicBool::new(false);
     let tries = async {
         let (mut most, mut cuts) = (1000u64, 0);
@@ -1114,7 +1119,7 @@ impl Keeper {
         // Said at once, also by a node that needs no relay yet.
         relay_mode(&relay_entries(&node.members.read().unwrap(), &cfg.relay))?;
         let chores = chores(cfg, &node)?;
-        let net = if block_in_place(|| node.is_alone())? { None } else { Some(open(cfg, node.clone(), outbound.clone()).await?) };
+        let net = if block_in_place(|| node.is_alone())? { None } else { Some(open(cfg, node.clone(), outbound.clone()).await.map_err(|e| e.context(why_shut(cfg)))?) };
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let pulse = Arc::new(AtomicU64::new(0));
         let (_guarded, ended) = std::sync::mpsc::channel();
@@ -1189,13 +1194,20 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
                 tracing::info!("another node may come: opening the network");
             }
             match open(&cfg, node.clone(), outbound.clone()).await {
-                Ok(n) => (net, pause) = (Some(n), Duration::from_secs(1)),
+                Ok(n) => {
+                    (net, pause) = (Some(n), Duration::from_secs(1));
+                    node.net_fault.lock().unwrap().take();
+                }
                 Err(e) => {
                     // Such as a computer without the address the node listens on: it goes on trying.
-                    tracing::error!("opening the network failed, next try in {} s: {e:#}", pause.as_secs());
+                    let why = why_shut(&cfg);
+                    tracing::error!("opening the network failed, next try in {} s: {why}: {e:#}", pause.as_secs());
+                    *node.net_fault.lock().unwrap() = Some(why);
                     tokio::select! {
                         _ = &mut stopped => { stop(chores).await; return; }
                         _ = tokio::time::sleep(pause) => {}
+                        // Somebody waits for it, such as a join that is run again.
+                        _ = node.net_wake.notified() => {}
                     }
                     pulse.fetch_add(1, Relaxed);
                     pause = (pause * 2).min(Duration::from_secs(60));
@@ -2087,6 +2099,18 @@ async fn stop(tasks: Vec<tokio::task::JoinHandle<()>>) -> bool {
     tasks.iter().for_each(|t| t.abort());
     // Bounded: a task that waits for a lock cannot be stopped.
     tokio::time::timeout(CLOSE_WAIT, async { for t in tasks { let _ = t.await; } }).await.is_ok()
+}
+
+/// Why the network cannot be opened, for the one who runs this node. Without "iroh_port" in the config the system gives
+/// a free port, so only a port that somebody chose can be taken.
+fn why_shut(cfg: &Config) -> String {
+    let (ip, port) = (cfg.iroh_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), cfg.iroh_port);
+    match std::net::UdpSocket::bind((ip, port)).map_err(|e| e.kind()) {
+        Err(std::io::ErrorKind::AddrInUse) => format!("another program on this computer uses its UDP port {port}. End that program, or \
+            give this node another port: \"iroh_port\" in its config, and in its own address on the trust file; then restart it"),
+        Err(std::io::ErrorKind::AddrNotAvailable) => format!("this computer does not have the address {ip} now, which is \"iroh_ip\" in the node's config"),
+        _ => "the node's log says why".into(),
+    }
 }
 
 async fn open(cfg: &Config, node: Arc<Node>, outbound: Outbound) -> Result<Net> {
@@ -3304,6 +3328,43 @@ mod tests {
         until("the peer is found", || node.synced.lock().unwrap().contains_key(&peer)).await;
         until("it is lost no more", || node.lost.lock().unwrap().is_empty()).await;
         for (_, keeper) in up { keeper.shutdown().await; }
+        Ok(())
+    }
+
+    /// The one who joins hears that it is their own computer, and which port; once the port is free, the same join goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_says_which_port_of_this_computer_is_taken() -> Result<()> {
+        let (seed, other) = (Seed::generate(), Seed::generate());
+        let nobody = on_loopback(&[&other], "dana").nodes.remove(0);
+        let start = || -> Result<_> {
+            let (node, addr, mut cfg, rx) = stopped(&[on_loopback(&[&seed], "fern")], std::slice::from_ref(&seed), &[])?.pop().unwrap();
+            (cfg.iroh_ip, cfg.iroh_port) = (Some(*addr.ip()), addr.port());
+            Ok((node, cfg, rx))
+        };
+        let quiet: Restart = Arc::new(|why| panic!("no reason to start the program anew: {why}"));
+        let join = async |node: &Node| dial_join(node, &nobody, "imr1", Duration::from_secs(1), Duration::ZERO).await;
+
+        let (node, cfg, rx) = start()?;
+        let taken = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, cfg.iroh_port))?;
+        let keeper = Keeper::watching(&cfg, node.clone(), rx, CLOSELY, quiet.clone()).await?;
+        for _ in 0..2 {
+            let began = std::time::Instant::now();
+            let Outcome::NoNetwork(why) = join(&node).await else { panic!("the port is taken") };
+            assert!(why.contains(&format!("UDP port {}.", cfg.iroh_port)), "{why}");
+            assert!(began.elapsed() < JOIN_NET, "{:?}", began.elapsed());
+        }
+        drop(taken);
+        assert!(matches!(join(&node).await, Outcome::Unreachable(_)), "now the network is there, and only the other node is not");
+        assert!(node.net_fault.lock().unwrap().is_none());
+        keeper.shutdown().await;
+
+        // Nobody chose a port: the system gives a free one, whatever others have.
+        let (node, mut cfg, rx) = start()?;
+        let _taken = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, cfg.iroh_port))?;
+        cfg.iroh_port = 0;
+        let keeper = Keeper::watching(&cfg, node.clone(), rx, CLOSELY, quiet).await?;
+        assert!(matches!(join(&node).await, Outcome::Unreachable(_)));
+        keeper.shutdown().await;
         Ok(())
     }
 

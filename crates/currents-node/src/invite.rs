@@ -629,6 +629,8 @@ pub enum Outcome {
     /// It was reached, but our turn did not come within this many seconds.
     Busy(u64),
     Unreachable(String),
+    /// This node has no network itself, so nobody was asked.
+    NoNetwork(String),
 }
 
 /// POST /api/joins {invite, lookalike?, ts, sig}, first half: check the invite and make the reply. Nothing changes yet.
@@ -674,6 +676,9 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             "the computer of whoever invited you is on, but busy: it did not get to you within {s} s, perhaps because many \
              people are joining at once. Your invite is still good: run the same command again in a minute"))),
         Outcome::Unreachable(why) => (false, Some(why)),
+        Outcome::NoNetwork(why) => return Err(ApiError::new(503, format!(
+            "the network of this computer did not open: {why}. Nobody was asked yet, and your invite is still good: run the \
+             same command again when that is solved"))),
     };
     let (inv, meant) = (plan.inv, plan.meant);
     let mut related = Vec::new();

@@ -20,6 +20,7 @@ import argparse
 import base64
 import csv
 import datetime
+import errno
 import hashlib
 import html
 from http.client import HTTPConnection, HTTPException, HTTPResponse
@@ -2647,6 +2648,13 @@ def first_run(config, inv, a):
         if not fits:
             raise Fail("--listen takes an address of this computer that the others can reach, as IP:PORT, not %r" % a.listen)
         port, addrs = int(port), [a.listen]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:  # as the node will take it
+            try:
+                s.bind(("", port))
+            except OSError as e:
+                if e.errno == errno.EADDRINUSE:
+                    raise Fail("another program on this computer uses UDP port %d. Nothing is set up yet: run this again with another "
+                               "port in --listen" % port) from None
     key = new_node_key(exe, folder)
     # The network's relays go in the trust file; iroh's public relays (n0) only if the inviter opted in to them.
     trust = {"v": 1, "network": inv["network"], "seq": 1, "members": [],
@@ -3227,6 +3235,9 @@ def cmd_join(a):
         why = str(out["unreachable"])
         if not re.fullmatch(r"the network is not up|no answer within \d{1,4} s|the connection failed; the node's log says more", why):
             why = "the connection failed"
+        if why == "the network is not up":  # a node before 0.5.5; later ones refuse, with the reason
+            raise Fail("the network of this computer did not open, so nobody was asked. Its node.log says why; another program may have "
+                       "its UDP port. Your invite is still good: run the same command again when that is solved")
         sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                          "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
                          % (why, names, url, who))
