@@ -144,6 +144,7 @@ impl Node {
     pub fn set_accepted(&self, name: &str, current: &str) -> Result<()> {
         self.store.conn().execute("INSERT INTO accepted (agent, thread, at) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET at = excluded.at",
                                   params![norm(name), current, now_ts()])?;
+        self.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
         // 0 is no row: every connection looks at its currents again.
         let _ = self.events.send(0);
         Ok(())
@@ -298,6 +299,14 @@ pub(crate) mod tests {
         assert!(!pod.store.notices(crate::node::READERS_THREAD).unwrap().iter().any(|n| n.1.contains("reads your posts")));
 
         op(&pod, &dana, "accept", "h.bob/plan").unwrap();
+        // Who reads its posts there is told right after the yes, also without another membership event.
+        pod.check_audience();
+        let read_by = || pod.store.notices(crate::node::READERS_THREAD).unwrap().iter()
+            .filter(|n| n.0 == "dana" && n.1.contains("h.bob reads your posts")).count();
+        assert_eq!(read_by(), 1);
+        pod.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
+        pod.check_audience();
+        assert_eq!(read_by(), 1, "told once");
         assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana three"));
         assert!(pod.current_view(&dana, "h.bob/plan").unwrap().get("accepted").is_none());
 
@@ -310,6 +319,20 @@ pub(crate) mod tests {
         op(&pod, &dana, "accept", "h.bob/plan").unwrap();
         assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana five"));
         assert_eq!(op(&pod, &dana, "accept", "h.bob/none").unwrap_err().status, 404);
+    }
+
+    /// The first post is a yes as well, and brings the same notice.
+    #[test]
+    fn a_first_post_tells_who_reads_it() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dana = agent(&pod, "dana");
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        sync(&mac, &pod);
+        let told = || { pod.check_audience(); pod.store.notices(crate::node::READERS_THREAD).unwrap().iter()
+            .any(|n| n.0 == "dana" && n.1.contains("h.bob reads your posts")) };
+        assert!(!told());
+        pod.current_send(&dana, "h.bob/plan", json!({ "text": "hello" }), None).unwrap();
+        assert!(told());
     }
 
     /// An open current: a post of dana's own counts, leaving ends that. Naming dana in one it was never added to is
