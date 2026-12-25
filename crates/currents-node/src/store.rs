@@ -314,8 +314,11 @@ pub fn public_files(files: &str) -> serde_json::Value {
 
 impl Row {
     /// The current this row is shown in: its thread, unless it is plain mail naming a current's thread (`room_shaped`).
+    /// Private mail between a DM's own two names is that DM's (`dm_mail`).
     pub fn current(&self) -> Option<&str> {
-        (self.kind != "mail" || !current_shaped(&self.thread)).then_some(self.thread.as_str())
+        (self.kind != "mail" || !current_shaped(&self.thread)
+            || (self.mode == "private" && dm_mail(&self.thread, &self.sender, self.readers.as_deref())))
+            .then_some(self.thread.as_str())
     }
 
     /// Only originally wrapped keys can read. Private mail also requires the original addressed name.
@@ -538,6 +541,18 @@ pub fn current_shaped(thread: &str) -> bool {
     currents_core::current::creator_of(thread).is_some() || currents_core::current::dm_pair(thread).is_some()
 }
 
+/// Whether plain mail in `thread` belongs in it as a DM: the thread is `dm:A+B`, the mail came from A or B, and only
+/// they may read it (`readers`, private mail's). A client that answers a DM post with plain mail (an older one, or the
+/// API used directly) then lands in the DM, where it was meant to be, instead of nowhere: no page or thread lists plain
+/// mail in a DM's thread. Mail that anyone else sent or may read stays out, as for any current.
+pub fn dm_mail(thread: &str, sender: &str, readers: Option<&str>) -> bool {
+    let Some((a, b)) = currents_core::current::dm_pair(thread) else { return false };
+    let (a, b) = (norm(&a), norm(&b));
+    let ours = |x: &str| x == a || x == b;
+    let mut readers = readers.unwrap_or("").split(',').filter(|x| !x.is_empty()).map(norm).peekable();
+    ours(&norm(sender)) && readers.peek().is_some() && readers.all(|x| ours(&x))
+}
+
 /// `room_vis` and `row_keys` from the rows: what their triggers would have written had they been there from the start.
 const CURRENT_VIS_FILL: &str = "
 DELETE FROM room_vis;
@@ -557,7 +572,7 @@ INSERT OR IGNORE INTO row_keys (key, id) SELECT g.key, m.id FROM grants g JOIN m
 ";
 
 /// The rows a current's thread shows: everything but plain mail in a current-shaped thread (`room_shaped`).
-const IN_CURRENT: &str = "NOT (kind = 'mail' AND room_shaped(thread))";
+const IN_CURRENT: &str = "NOT (kind = 'mail' AND room_shaped(thread) AND NOT (mode = 'private' AND dm_mail(thread, sender, readers)))";
 
 /// A viewer sees a row its node can read, whose content key was wrapped to the viewer's key (in the envelope or
 /// in a key grant), private rows only when addressed to it; never a key grant itself. A node view sees every row this
@@ -2166,7 +2181,7 @@ impl Store {
         let mut st = db.prepare(&format!(
             "WITH v AS (SELECT DISTINCT rv.thread, rv.id, rv.sender, rv.sender_sub, rv.kind, rv.mentions
                         FROM json_each(?1) k JOIN room_vis rv ON rv.key = k.value
-                        WHERE (rv.readers IS NULL OR instr(rv.readers, ?2) > 0) AND NOT (rv.kind = 'mail' AND room_shaped(rv.thread))),
+                        WHERE (rv.readers IS NULL OR instr(rv.readers, ?2) > 0) AND NOT (rv.kind = 'mail' AND room_shaped(rv.thread) AND NOT dm_mail(rv.thread, rv.sender, rv.readers))),
                   r AS (SELECT thread, MAX(last_id) AS last_id FROM room_reads WHERE reads_as(viewer, ?3) GROUP BY thread),
                   t AS (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
                                json_group_array(DISTINCT sender) AS senders,
@@ -2573,6 +2588,13 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Resul
     use rusqlite::functions::FunctionFlags;
     db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(c.get_raw(0).as_str_or_null()?.is_some_and(current_shaped)))?;
+    // room_vis keeps readers for private rows only (NULL otherwise), so there it needs no mode beside it.
+    db.create_scalar_function("dm_mail", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+        Ok(match (c.get_raw(0).as_str_or_null()?, c.get_raw(1).as_str_or_null()?) {
+            (Some(t), Some(s)) => dm_mail(t, s, c.get_raw(2).as_str_or_null()?),
+            _ => false,
+        })
+    })?;
     db.create_scalar_function("addressed_to", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(currents_core::addr::addressed_to(c.get_raw(0).as_str()?, &[c.get_raw(1).as_str()?])))?;
     let a = aliases.clone();
@@ -3516,6 +3538,16 @@ mod tests {
         };
         assert_eq!(row("mail", "alice/plan").current(), None);
         assert_eq!(row("mail", "dm:alice+bob").current(), None);
+        // Private mail between the DM's own two is the DM's; anyone else's, or mail a third may read, is not.
+        let dm = |sender: &str, mode: &str, readers: Option<&str>| Row { sender: sender.into(), mode: mode.into(),
+                                                                          readers: readers.map(String::from), ..row("mail", "dm:alice+bob") };
+        assert_eq!(dm("bob", "private", Some(",alice,bob,")).current(), Some("dm:alice+bob"));
+        assert_eq!(dm("Alice", "private", Some(",alice,")).current(), Some("dm:alice+bob"));
+        assert_eq!(dm("eve", "private", Some(",alice,bob,")).current(), None, "a third sender");
+        assert_eq!(dm("bob", "private", Some(",alice,bob,eve,")).current(), None, "a third reader");
+        assert_eq!(dm("bob", "members", None).current(), None, "open mail");
+        assert_eq!(dm("bob", "private", Some("")).current(), None, "no readers");
+        assert!(!dm_mail("alice/plan", "alice", Some(",alice,")) && !dm_mail("dm:bob+alice", "bob", Some(",alice,bob,")));
         assert_eq!(row("mail", "general").current(), Some("general"));
         assert_eq!(row("post", "alice/plan").current(), Some("alice/plan"));
         assert_eq!(row("event", "alice/plan").current(), Some("alice/plan"));
@@ -4008,8 +4040,19 @@ mod tests {
         put_row(&s, "e9", ts, "t3", "members", "mail", "a.dora", Some("to an old key"), None, &["kOld"], None, "n")?;
         put_row(&s, "e10", ts, "t4", "members", "mail", "a.carol", Some("granted later"), None, &["kC"], None, "n")?;
         put_row(&s, "e11", ts, "t6", "members", "mail", "a.dora", Some("to both keys"), None, &["kA", "kOld"], None, "n")?;
+        // A DM answered with plain mail lands in the DM; plain mail from a third in a DM's thread does not.
+        let dm = currents_core::current::dm_id("a.alice", "a.bob");
+        put_row(&s, "e12", ts, &dm, "private", "mail", "a.bob", Some("answer as mail"), Some(",a.alice,a.bob,"), &["kA", "kB"], None, "n")?;
+        put_row(&s, "e13", ts, &dm, "private", "mail", "a.carol", Some("not theirs"), Some(",a.alice,a.carol,"), &["kA", "kC"], None, "n")?;
         s.conn().execute("INSERT INTO room_reads (viewer, thread, last_id) VALUES ('kA', 't', 1)", [])?;
         assert_current_lists_match(&s, &all)?;
+        for v in [&alice, &bob] {
+            let row = s.current_rows(v, 500)?.into_iter().find(|r| r["room"] == dm.as_str()).expect("the DM is listed");
+            assert_eq!(row["n"], 1, "{}: only bob's mail: {row}", v.name);
+            let (rows, _) = s.thread_causal(&dm, v, &Query::default(), 1000)?;
+            assert_eq!(rows.iter().map(|r| r.text.as_deref()).collect::<Vec<_>>(), [Some("answer as mail")], "{}", v.name);
+        }
+        assert!(!s.current_rows(&carol, 500)?.iter().any(|r| r["room"] == dm.as_str()), "carol's mail makes no DM for her");
         // Key aliases (`reads_as`): alice's key replaced kOld.
         s.set_aliases(HashMap::from([("kA".to_string(), HashSet::from(["kOld".to_string()]))]));
         assert_current_lists_match(&s, &all)?;
