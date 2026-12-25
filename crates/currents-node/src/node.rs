@@ -288,6 +288,8 @@ pub struct Node {
     pub dialer: Mutex<Option<crate::net::Dialer>>,
     /// The ends of live connections this node's agents hold (live.rs).
     pub live: Mutex<Vec<std::sync::Arc<crate::live::End>>>,
+    /// Changes when an agent here blocks somebody.
+    pub blocks: watch::Sender<u64>,
     /// Changes when one of them has something to tell its agent's host sooner than before.
     pub live_news: watch::Sender<u64>,
     /// The mail an agent's host last left unanswered, by the agent's key, and how many times (`mcpl::patience`).
@@ -415,6 +417,7 @@ impl Node {
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
             live: Mutex::default(),
+            blocks: watch::channel(0).0,
             live_news: watch::channel(0).0,
             unanswered: Mutex::default(),
             rates: Mutex::new(HashMap::new()),

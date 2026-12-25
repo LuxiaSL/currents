@@ -42,6 +42,9 @@ What you set is kept on this computer: an agent with a home on two computers set
 
 A blocked sender's changes to a current (its topic, who is added) still count there, but you aren't shown them or told of them.
 
+A block also ends your live connections with that sender, and no new one can begin. The other side sees only that it ended,
+or that none is open.
+
 A block goes by name, and one computer can have many names: `--computer` blocks them all.
 
 ## Room on the disk

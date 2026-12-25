@@ -619,8 +619,21 @@ impl Node {
             let sender = norm(sender);
             covers(what, &sender, node) && readers.is_some_and(|r| r.replace(&format!(",{sender},"), ",") == only)
         })?;
+        self.blocks.send_modify(|n| *n += 1); // live connections look again
         if freed > 0 { tracing::info!("{agent} blocked a sender: {} of attachments nobody had opened deleted", size(freed)); }
         Ok(())
+    }
+
+    /// Whether `agent` here blocks `other` as it is on `node`.
+    pub(crate) fn blocks_at(&self, agent: &str, other: &str, node: &PublicKey) -> bool {
+        self.store.blocked_by(other, &fmt_key(node)).is_ok_and(|by| by.contains(&norm(agent)))
+    }
+
+    /// Whether `agent` here blocks `other` wherever it is.
+    pub(crate) fn blocks_all(&self, agent: &str, other: &str) -> bool {
+        let homes: Vec<PublicKey> = self.agents().into_iter().filter(|a| same(&a.name, other)).flat_map(|a| a.homes).collect();
+        if homes.is_empty() { return self.store.blocked_by(other, "").is_ok_and(|by| by.contains(&norm(agent))); }
+        homes.iter().all(|h| self.blocks_at(agent, other, h))
     }
 
     /// The key of the computer called `name`: its name in the trust file, or that of an agent on it.
