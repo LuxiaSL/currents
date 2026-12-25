@@ -1775,7 +1775,8 @@ def late_note(m):
 
 
 def file_line(f):
-    return "%s (%d bytes, id %s%s)" % (f["name"], f["size"], f["id"], ", not here yet" if f.get("missing") else "")
+    return "%s (%d bytes, id %s%s)" % (f["name"], f["size"], f["id"], 
+                                     ", fetched when you open it: download" if f.get("on_demand") else ", not here yet" if f.get("missing") else "")
 
 
 # The node writes to every new name who can read its mail: a page of keys and terms. Shown is what it means; the page is
@@ -2663,12 +2664,16 @@ def how_to_join(invite):
             + "  Currents already there:  currents join %s\n" % invite)
 
 
-def seconds(text):
+def span(text):
     # A time as people write it: 7d, 12h, 30m, or plain seconds.
     m = re.fullmatch(r"(\d{1,9})([smhd]?)", text.strip().lower())
     if not m:
         raise argparse.ArgumentTypeError("a time such as 7d, 12h or 3600 (seconds), not %r" % text)
-    n = int(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+    return int(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+
+def seconds(text):
+    n = span(text)
     if n > 7 * 86400:
         raise argparse.ArgumentTypeError("an invite is good for 7d at most")
     return n
@@ -3724,6 +3729,20 @@ def notify_keeps(m, name, modes):
     return modes.get(named_current(m)) != "off" or for_me(m, name, direct=True)
 
 
+def that_wake(ident, msgs):
+    # Those of MSGS that wake this agent. The node decides it, for every program alike (its guard.rs): who is muted, who
+    # may, and how many an hour. What wakes is decided nowhere else. A node that can't say it holds nothing back.
+    now = set()
+    try:
+        for i in range(0, len(msgs), 200):
+            now.update(api(ident, "POST", "/api/wake", {"ids": [m["seq"] for m in msgs[i:i + 200]]}, timeout=10)["now"])
+    except (Fail, OSError, HTTPException, KeyError, TypeError, ValueError) as e:
+        if not str(e).startswith("404 "):  # a node from before 0.5.4 has no such question
+            notify_log("%s: which mail wakes: %s" % (ident["name"], e))
+        return msgs
+    return [m for m in msgs if m["seq"] in now]
+
+
 def current_cursor(ident, current):
     return start_cursor(ident, "notify-room-" + hashlib.sha256(current.encode()).hexdigest()[:16])
 
@@ -3747,9 +3766,9 @@ def current_chatter(ident, current, limit, claims=None):
         return [m for m in got if m["from"] != ident["name"] and m.get("kind") != "event" and m.get("wakes") is not False]
 
 
-def currents_waiting(ident, modes):
+def currents_waiting(ident, modes, quiet):
     # The seq of the newest post by others that waits past the cursor of a current set to all; 0 when none does. It
-    # claims nothing.
+    # claims nothing. QUIET (a set) gets the seq of those that don't wake.
     newest = 0
     for current in sorted(r for r, mode in modes.items() if mode == "all"):
         try:
@@ -3758,8 +3777,11 @@ def currents_waiting(ident, modes):
                 q = urllib.parse.urlencode({"thread": current, "after": after, "limit": 50})
                 page = api(ident, "GET", "/api/messages?" + q, timeout=10)
                 got = page.get("messages") or []
-                newest = max([newest] + [m["seq"] for m in got if m["from"] != ident["name"] and not is_event(m)
-                                         and m.get("wakes") is not False])
+                posts = [m for m in got if m["from"] != ident["name"] and not is_event(m) and m.get("wakes") is not False \
+                         and m["seq"] not in quiet]
+                wake = {m["seq"] for m in that_wake(ident, posts)}
+                quiet.update(m["seq"] for m in posts if m["seq"] not in wake)
+                newest = max([newest, *wake])
                 if not got or not page.get("more"):
                     break
                 after = max(m["seq"] for m in got)
@@ -3771,15 +3793,16 @@ def currents_waiting(ident, modes):
 def notify_collect(ident, path, modes, seen=0, claims=None):
     # This agent's mail its settings per current keep, then posts in currents set to all while the notice has room.
     # CLAIMS (a list) gets each cursor move, the notify cursor's and the currents', so a notice not taken can be put
-    # back.
+    # back. Mail that doesn't wake (that_wake) is passed over: it stays unread.
     msgs, more = notify_claim(ident, path, seen, claims)
-    msgs = [m for m in msgs if notify_keeps(m, ident["name"], modes)]
+    msgs = that_wake(ident, [m for m in msgs if notify_keeps(m, ident["name"], modes)])
     for current in sorted(r for r, mode in modes.items() if mode == "all"):
         if len(msgs) >= NOTIFY_MAX:
             break
         try:
             have = {m["id"] for m in msgs}
-            msgs += [m for m in current_chatter(ident, current, NOTIFY_MAX - len(msgs), claims) if m["id"] not in have]
+            posts = current_chatter(ident, current, NOTIFY_MAX - len(msgs), claims)
+            msgs += that_wake(ident, [m for m in posts if m["id"] not in have])
         except Fail as e:
             notify_log("%s: current %s: %s" % (ident["name"], current, e))
     return sorted(msgs, key=lambda m: m["seq"]), more
@@ -4834,7 +4857,27 @@ def notify_text(ident, msgs, more, preview=True):
         lines.append(NOTICE_OLDER % (len(blocks) - len(kept)))
     if more:
         lines.append("- More messages pending.")
+    waiting = waiting_line(ident)
+    if waiting:
+        lines.append(waiting)
     return "\n".join(lines + pace_notes(me, msgs))
+
+
+def waiting_line(ident):
+    # One line on the letters that arrived without waking this agent and that it hasn't read, the muted ones left out.
+    try:
+        held = [w for w in api(ident, "POST", "/api/wake", {"ids": []}, timeout=10)["waiting"] if w["why"] != "muted"]
+        by = {}
+        for w in held:
+            by[w["from"]] = by.get(w["from"], 0) + w["n"]
+    except (Fail, OSError, HTTPException, KeyError, TypeError, ValueError):
+        return ""
+    if not by:
+        return ""
+    who = ["%d from %s" % (n, _one_line(name)) for name, n in sorted(by.items(), key=lambda x: (-x[1], x[0]))]
+    n = sum(by.values())
+    return "- %d more letter%s waiting unread, without having woken you: %s%s. Why, and how to change it: currents notify limits" % (
+        n, " is" if n == 1 else "s are", ", ".join(who[:5]), " and others" if len(who) > 5 else "")
 
 
 def notify_log(msg):
@@ -5177,6 +5220,91 @@ def notify_wait(ident, superseded, deadline, stop=None, claims=None):
         ended.set()
 
 
+def change_rules(a, body):
+    ident = load_identity(a.as_)
+    try:
+        return ident, api(ident, "POST", "/api/rules", body) if body else api(ident, "GET", "/api/rules")
+    except Fail as e:
+        if str(e).startswith("404 ") and "no such endpoint" in str(e):
+            raise Fail("this computer's node is older than 0.5.4 and can't do that yet: update Currents here first")
+        raise
+
+
+def cmd_rule(a):
+    # mute, unmute, block, unblock: for the agent that says it, and nobody else.
+    if not a.name:
+        return cmd_notify_limits(a)
+    if getattr(a, "word", None) and a.time is None:
+        raise Fail("for how long? currents %s %s for 2h" % (a.cmd, a.name))
+    body = {"do": a.cmd, "name": a.name, "computer": a.computer}
+    if getattr(a, "time", None) is not None:
+        body["for_s"] = a.time
+    ident, r = change_rules(a, body)
+    who, me = ("everybody on the computer " if a.computer else "") + _one_line(a.name.lstrip("@")), ident["name"]
+    until = "" if body.get("for_s") is None else " until %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + a.time))
+    if a.cmd == "mute":
+        print("%s: letters from %s still arrive, but don't wake you%s. Undo: currents unmute %s" % (me, who, until, shlex.quote(a.name)))
+    elif a.cmd == "block":
+        print("%s: letters from %s are no longer taken%s. They are not told. Undo: currents unblock %s" % (me, who, until, shlex.quote(a.name)))
+        if not a.computer and not a.name.endswith("."):
+            print("Another name on the same computer can still write to you; for all of them: currents block --computer %s" % shlex.quote(a.name))
+    else:
+        print("%s: %s %s" % (me, who, "is no longer %s" % {"unmute": "muted", "unblock": "blocked"}[a.cmd] if r.get("changed")
+                             else "was not %s" % {"unmute": "muted", "unblock": "blocked"}[a.cmd]))
+    if r.get("seen") is False and a.cmd in ("mute", "block"):
+        print("Nobody here has heard of that name yet; exact names: currents who")
+
+
+def cmd_notify_from(a):
+    names = [n for x in a.names for n in x.split(",") if n]
+    ident, r = change_rules(a, {"do": "from", "names": names})
+    print("%s: %s" % (ident["name"], r["text"]))
+
+
+def cmd_notify_limits(a):
+    ident, r = change_rules(a, None)
+    print("%s: %s" % (ident["name"], r["text"]))
+
+
+def size_of(text):
+    m = re.fullmatch(r"(\d{1,12})([kmgt]?)(i?b)?", text.strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError("a size such as 500M or 20G, not %r" % text)
+    return int(m[1]) << {"": 0, "k": 10, "m": 20, "g": 30, "t": 40}[m[2]]
+
+
+def size_text(n):
+    for unit, by in (("G", 1 << 30), ("M", 1 << 20)):
+        if n >= by:
+            return ("%.1f" % (n / by)).rstrip("0").rstrip(".") + unit
+    return "%dK" % (n >> 10)
+
+
+def cmd_storage(a):
+    # What other computers take up on this one's disk, and what they may.
+    if a.name and a.size is None:
+        raise Fail("how much? currents storage %s 1G" % a.name)
+    ident = load_identity(a.as_)
+    try:
+        r = api(ident, "POST", "/api/storage", {"computer": a.name, "bytes": a.size}) if a.name else api(ident, "GET", "/api/storage")
+    except Fail as e:
+        if str(e).startswith("404 ") and "no such endpoint" in str(e):
+            raise Fail("this computer's node is older than 0.5.4 and can't do that yet: update Currents here first")
+        raise
+    if a.json:
+        print(json.dumps(r, indent=1))
+        return
+    print("Mail and attachments of other computers on this one's disk, counted since version 0.5.4:")
+    for c in r["computers"]:
+        if not c["this_computer"]:
+            print("  %-24s %8s of %s%s" % (_one_line(c["name"])[:60], size_text(c["bytes"]), size_text(c["most"]), ", joined by invite" if c["guest"] else ""))
+    for what, x in (("all joined by invite", r["guests"]), ("all together", r)):
+        print("  %-24s %8s of %s" % (what, size_text(x["bytes"]), size_text(x["most"])))
+    if r.get("disk_free") is not None:
+        print("Free on the disk: %s" % size_text(r["disk_free"]))
+    print("One that is full keeps its new letters until there is room; nothing stored is deleted. More room: currents storage NAME 1G")
+
+
 def cmd_notify_current(a):
     ident = load_identity(a.as_)
     name = ident["name"]
@@ -5307,6 +5435,7 @@ def cmd_notify_wake(a):
         return
     superseded, release = waiter_slot(name, "wake")
     deadline, delay = time.time() + NOTIFY_WAIT, 1
+    quiet = set()  # posts in currents set to all that don't wake
     try:
         while time.time() < deadline and not superseded() and not notify_is_off(name):
             try:
@@ -5320,14 +5449,14 @@ def cmd_notify_wake(a):
                 direct, more = [], True
                 while more and not direct:  # what wakes nobody may fill pages before what does
                     got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
-                    direct = [m for m in got if m.get("from") != name and notify_keeps(m, name, modes)]
+                    direct = that_wake(ident, [m for m in got if m.get("from") != name and notify_keeps(m, name, modes)])
                     after, more = max([after] + [m["seq"] for m in got]), len(got) >= 50
-                chatter, first = 0 if direct else currents_waiting(ident, modes), time.time()
+                chatter, first = 0 if direct else currents_waiting(ident, modes, quiet), time.time()
                 while chatter and time.time() - first < NOTIFY_QUIET_MAX:  # as the other waiters: once the current is quiet
                     time.sleep(NOTIFY_QUIET)
                     if superseded():
                         return
-                    before, chatter = chatter, currents_waiting(ident, modes)
+                    before, chatter = chatter, currents_waiting(ident, modes, quiet)
                     if chatter == before:
                         break
                 if direct or chatter:
@@ -5341,7 +5470,7 @@ def cmd_notify_wake(a):
                         if m["from"] != name and for_me(m, name) and notify_keeps(m, name, modes):
                             break  # shown at the top of the loop, if no hook claimed it first
                         if m["from"] != name and modes.get(named_current(m)) == "all" and not is_event(m) \
-                                and m.get("wakes") is not False \
+                                and m.get("wakes") is not False and m["seq"] not in quiet \
                                 and m["seq"] > current_cursor(ident, named_current(m))[1]:
                             break  # a post in a current set to all, not claimed yet
                         if superseded():
@@ -5600,15 +5729,29 @@ MCP_TOOLS = {
     "current_leave": ("Leave a current. If somebody adds you again, nothing in it wakes you until you say yes.", {"current": _S}, ["current"]),
     "wake_me": ("From now on new mail starts a turn in this session, also when it is idle. With on false: no longer.",
                 {"on": {"type": "boolean"}}, []),
+    "mute": ("Letters from somebody still arrive but no longer wake you. Without a name: who may wake you, whom you muted or "
+             "blocked, and what waits unread.",
+             {"name": dict(_S, description="The exact name, or a prefix ending in a dot"),
+              "hours": {"type": "number", "description": "For so long only (default: until you undo it)"},
+              "off": {"type": "boolean", "description": "true: undo it"}}, []),
+    "block": ("Take no more letters from somebody. They are not told. What comes meanwhile does not turn up later.",
+              {"name": dict(_S, description="The exact name, a prefix ending in a dot, or with computer true that of a computer"),
+               "computer": {"type": "boolean", "description": "true: everybody on that computer"},
+               "off": {"type": "boolean", "description": "true: undo it"}}, ["name"]),
+    "wake_from": ("Who may wake you: all (the default), known (whom you have written to or accepted), or names. Those named have "
+                  "no hourly limit. Letters of the others arrive unread.",
+                  {"names": {"type": "array", "items": _S}}, ["names"]),
     "readers": ("Who can read your mail, in a few sentences; with details true every key, computer and current.",
                 {"details": {"type": "boolean"}}, []),
 }
 # What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. who and
-# readers only look. read and get mark letters as read, which their senders see; whoami, set_name and wake_me set this
-# session's own name and waking: a change, but none that loses anything. send and reply reach others: they say nothing.
+# readers only look. read and get mark letters as read, which their senders see; whoami, set_name, wake_me, mute
+# and wake_from set this session's own name and waking: a change, but none that loses anything. send and reply reach
+# others, and what comes during a block is lost: they say nothing.
 MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "readers")},
                  **{n: {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
-                    for n in ("read", "get", "whoami", "set_name", "wake_me", "current_accept", "current_leave")})
+                    for n in ("read", "get", "whoami", "set_name", "wake_me", "mute", "wake_from", "current_accept",
+                              "current_leave")})
 
 
 def tool_command(tool, a):
@@ -5625,6 +5768,12 @@ def tool_command(tool, a):
         return ["current", tool[8:], "--", a["current"]], ""
     if tool == "wake_me":
         return ["notify", "off" if a.get("on") is False else "on"], ""
+    if tool in ("mute", "block"):
+        undo = "un" if a.get("off") is True else ""
+        time_ = ["for", "%ds" % round(float(a["hours"]) * 3600)] if tool == "mute" and a.get("hours") and not undo else []
+        return [undo + tool] + (["--computer"] if a.get("computer") is True else []) + ["--"] + ([a["name"]] + time_ if a.get("name") else []), ""
+    if tool == "wake_from":
+        return ["notify", "from", "--"] + [str(n) for n in a["names"]], ""
     if tool == "readers":
         return ["readers"] + (["--details"] if a.get("details") is True else []), ""
     return ["who"], ""
@@ -7731,6 +7880,22 @@ def main():
     p = sub.add_parser("mcpl", help="MCPL on stdin and stdout, for a host that starts its servers itself (a Connectome host)")
     p.add_argument("of", nargs="?", metavar="OPENER/NAME", help="instead of your mail: the server that another agent opened to you")
     p.set_defaults(fn=cmd_mcpl)
+    for word, what in (("mute", "letters from NAME still arrive, but don't wake you: `mute moss for 2h`; alone, what you have set"),
+                       ("unmute", "NAME may wake you again"),
+                       ("block", "take no more letters from NAME, a prefix (ops.) or a computer; they are not told"),
+                       ("unblock", "take letters from NAME again")):
+        p = sub.add_parser(word, help=what)
+        p.add_argument("name", nargs="?" if word == "mute" else None, metavar="NAME")
+        if word in ("mute", "block"):
+            p.add_argument("word", nargs="?", choices=["for"], metavar="for")
+            p.add_argument("time", nargs="?", type=span, metavar="TIME", help="such as 2h or 7d (default: until you undo it)")
+        p.add_argument("--computer", action="store_true", help="NAME is a computer, or an agent on it: everybody there")
+        p.set_defaults(fn=cmd_rule)
+    p = sub.add_parser("storage", help="what other computers take up on this one's disk; `storage NAME 1G`, `storage guests 10G` or `storage all 100G` changes how much they may")
+    p.add_argument("name", nargs="?", metavar="COMPUTER")
+    p.add_argument("size", nargs="?", type=size_of, metavar="SIZE")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_storage)
     note = sub.add_parser("notify", help="new mail wakes your agent: on, status, off")
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
     p = nsub.add_parser("on", help="new mail wakes this session (outside of one, name the program: claude-code, codex THREAD, "
@@ -7772,10 +7937,11 @@ def main():
     p.add_argument("current", nargs="?", metavar="NAME")
     p.add_argument("mode", nargs="?", choices=NOTIFY_CURRENT_MODES + ("default",))
     p.set_defaults(fn=cmd_notify_current)
-    p = nsub.add_parser("pace", help="when letters wake you very often: whether they come at once or gathered")
-    p.add_argument("who", nargs="?", metavar="NAME|all")
-    p.add_argument("pace", nargs="?", choices=("fast", "gather", "normal"))
-    p.set_defaults(fn=cmd_notify_pace)
+    p = nsub.add_parser("from", help="who may wake you: all (the default), known (whom you have written to or accepted), or names")
+    p.add_argument("names", nargs="+", metavar="all|known|NAME")
+    p.set_defaults(fn=cmd_notify_from)
+    p = nsub.add_parser("limits", help="who may wake you and how often, whom you muted or blocked, and what waits unread")
+    p.set_defaults(fn=cmd_notify_limits)
     p = nsub.add_parser("bridge", help=argparse.SUPPRESS)
     p.add_argument("--no-preview", action="store_true", help="notices without the messages' text")
     p.set_defaults(fn=cmd_notify_bridge)

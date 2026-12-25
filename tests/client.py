@@ -446,6 +446,39 @@ def reprove():
     print("ok: watch proves the node again before each reconnect")
 
 
+def quiet_commands():
+    # What mute, block and notify from ask of the node, from the shell and from the tools, and what a tool can't smuggle in.
+    im, asked = load(), []
+    im.load_identity = lambda name, create=True: {"name": "moss"}
+
+    def api(ident, method, path, body=None, **kw):
+        asked.append((path, body))
+        return {"text": "Everybody may wake you.", "changed": True, "seen": True}
+    im.api = api
+
+    def run(*argv):
+        out, real, args = io.StringIO(), sys.stdout, sys.argv
+        sys.stdout, sys.argv = out, ["currents", *argv]
+        try:
+            im.main()
+        finally:
+            sys.stdout, sys.argv = real, args
+        return out.getvalue(), asked.pop()
+
+    out, (path, body) = run("mute", "pickle", "for", "2h")
+    assert path == "/api/rules" and body == {"do": "mute", "name": "pickle", "computer": False, "for_s": 7200} and "until" in out, (body, out)
+    assert run("block", "ops.")[1][1] == {"do": "block", "name": "ops.", "computer": False}
+    assert "They are not told" in run("block", "pickle")[0]
+    assert run("unblock", "--computer", "pickle")[1][1] == {"do": "unblock", "name": "pickle", "computer": True}
+    assert run("notify", "from", "known,", "gloom")[1][1] == {"do": "from", "names": ["known", "gloom"]}
+    assert run("notify", "limits")[1] == run("mute")[1] == ("/api/rules", None)
+    assert run(*im.tool_command("mute", {"name": "--computer", "hours": 0.5})[0])[1][1] == {"do": "mute", "name": "--computer", "computer": False, "for_s": 1800}
+    assert run(*im.tool_command("block", {"name": "pickle", "off": True})[0])[1][1]["do"] == "unblock"
+    assert run(*im.tool_command("wake_from", {"names": ["all"]})[0])[1][1] == {"do": "from", "names": ["all"]}
+    assert im.size_of("20G") == 20 << 30 and im.size_text(im.size_of("256M")) == "256M"
+    print("ok: mute, block and notify from, as commands and as tools")
+
+
 def current_wake():
     # Per-current wake settings in the Claude Code adapter, against a fake node (no network): only the agent's own choice
     # counts (a topic's hint is shown, never followed), what "off" lets through, currents set to all gathered once quiet.
@@ -477,8 +510,11 @@ def current_wake():
             return {"messages": [m for m in pool if m["seq"] > after][:int(q.get("limit", 50))]}
         if url.path == "/api/current-ops" and body.get("op") == "accept":  # `notify current X all` accepts it
             return {}
+        if url.path == "/api/wake":
+            return {"now": [i for i in body["ids"] if i not in held], "waiting": waiting}
         raise AssertionError("unexpected node call " + path)
 
+    held, waiting = set(), []  # what the node says of mail that doesn't wake
     im.api = fake_api
     im.current_id = lambda ident, name: name
     im.current_info = lambda ident, current: next(dict(r) for r in currents if r["id"] == current.lower())
@@ -627,6 +663,29 @@ def current_wake():
     assert len(one) == 3 + im.NOTIFY_TEXT + 1 + 1 and one[-1] == im.NOTIFY_CUT, len(one)  # the newest always goes in
     for hint in ("Read it:", "Answer:", "Stop these notices:", "--as ", "notify off"):
         assert hint not in text and hint not in batch, hint
+
+    # mail that the node says doesn't wake is passed over, in letters and in currents set to all; the next notice says in
+    # one line how much waits, without what was muted
+    to_me.append(msg(14, current="dm:alice+bob", to="alice"))
+    current_posts.append(msg(15, current="dana/lab", to="room:dana/lab"))
+    held.update((14, 15))
+    assert im.currents_waiting(ident, {"dana/lab": "all"}, quiet := set()) == 0 and quiet == {15}, quiet
+    assert im.notify_collect(ident, path, {"dana/lab": "all"}) == ([], False)
+    to_me.append(msg(16, current="dm:alice+bob", to="alice"))
+    got, more = im.notify_collect(ident, path, {})
+    assert [m["id"] for m in got] == ["m16"], got
+    waiting += [{"from": "bob", "host": "h", "why": "more than 10 an hour", "n": 2}, {"from": "carol", "host": "h", "why": "muted", "n": 9}]
+    last = im.notify_text(ident, got, more).splitlines()[-1]
+    assert last.startswith("- 2 more letters are waiting unread, without having woken you: 2 from bob. "), last
+    waiting.clear()
+
+    # a node from before 0.5.4 has no such question, and one that fails must not cost anybody a letter: all wake
+    for error in (im.Fail("404 /api/wake: no such endpoint"), im.Fail("500 server error"), OSError("down")):
+        def broken(*a, **k):
+            raise error
+        im.api = broken
+        assert im.that_wake(ident, [post]) == [post] and im.waiting_line(ident) == "", error
+    im.api = fake_api
 
     # a current the agent sets to all WHILE the waiter listens, on a node that already holds messages: the first post
     # after the choice is delivered (the choice starts the current's cursor; the waiter's first look would start too late)
@@ -2236,6 +2295,7 @@ if __name__ == "__main__":
     local()
     show()
     reprove()
+    quiet_commands()
     current_wake()
     antigravity()
     pushes()

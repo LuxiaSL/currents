@@ -307,6 +307,29 @@ mod imp {
     }
 }
 
+/// Bytes this user can still write on the disk that holds `path`; None if the system does not say.
+#[cfg(unix)]
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends in a zero byte, and `s` is read only once statvfs has filled it.
+    let s = unsafe { if libc::statvfs(path.as_ptr(), s.as_mut_ptr()) != 0 { return None; } s.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+}
+
+/// Bytes this user can still write on the disk that holds `path`; None if the system does not say.
+#[cfg(windows)]
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `path` ends in a zero; the other two results are not asked for.
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
