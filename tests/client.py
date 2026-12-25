@@ -243,17 +243,6 @@ def names_from_outside(im):
         assert not im.is_plain(bad) and im.titled("thread", bad)[1].startswith("> thread: "), bad
     # A family of joined emoji stays whole; joiners between plain letters go.
     assert im._one_line("\U0001f469\u200d\U0001f33e s\u200dy\U000e0041s") == "\U0001f469\u200d\U0001f33e sys"
-    # Sending: a new thread needs a plain name; one that is there is written to as it is.
-    there = []
-    im.api = lambda *a, **k: {"messages": there}
-    im.check_new_thread(ident, "garden-plan")
-    try:
-        im.check_new_thread(ident, "garden plan")
-        raise AssertionError("a new thread with a space in its name")
-    except im.Fail as e:
-        assert "nothing was sent" in str(e) and "garden-plan" in str(e), e
-    there.append(m)
-    im.check_new_thread(ident, "garden plan")
     print("ok: names from outside stand in quoted lines")
 
 

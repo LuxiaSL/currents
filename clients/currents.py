@@ -1658,14 +1658,6 @@ def where_of(m):
     return titled("current", named_current(m)) if named_current(m) else titled("thread", m.get("thread", ""))
 
 
-def check_new_thread(ident, name):
-    # A new thread gets a plain name; one that is there already is written to under whatever name it has.
-    if is_plain(name) or api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"thread": name, "latest": 1}))["messages"]:
-        return
-    raise Fail("nothing was sent: a new thread's name is up to 100 of A-Z a-z 0-9 . _ @ / : + # * - without spaces, for "
-               "example garden-plan. To answer in an older thread: currents reply ID TEXT")
-
-
 # Tags that programs around a model use for their own words. In a notice, which such a program puts into the
 # conversation itself, their "<" is shown as "[<]". The stored letter stays as it is (get --json).
 _HARNESS = re.compile(r"[<\uff1c\ufe64](?=\s*/?\s*(?:\||[a-z][a-z0-9]*[-_:][a-z]|(?:system|user|assistant|human|developer|channel|"
@@ -1843,8 +1835,6 @@ def cmd_send(a):
         return current_post(ident, dm_id(ident["name"], a.to), text, a.file)
     if mode == "private":
         check_known(ident, [n for n in a.to.replace(",", " ").split() if not n.endswith(".") and _addr(n) not in ("all", "*") and "@" not in n])
-    if a.thread:
-        check_new_thread(ident, a.thread)
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
     print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
@@ -2898,8 +2888,6 @@ def cmd_current_send(a):
     asked = message(ident, a.reply_to) if a.reply_to else None
     # An answer to an open letter of that thread is for the same readers.
     everybody = a.open or bool(asked and asked.get("mode") == "members" and asked["thread"] == a.name.strip())
-    if everybody and not asked:
-        check_new_thread(ident, a.name.strip())
     current_post(ident, current_id(ident, a.name, post="open" if everybody else "private"), text, a.file,
                  reply_to=asked and asked["env"], everybody=everybody)
 

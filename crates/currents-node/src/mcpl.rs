@@ -648,16 +648,6 @@ impl Conn {
         }
     }
 
-    /// A new thread gets a plain name; one that is there already is written to under whatever name it has.
-    fn check_new_thread(&self, name: &str) -> Result<(), ApiError> {
-        let page = Query { latest: Some(1), ..Default::default() };
-        if crate::node::plain_name(name) || !self.node.store.thread_causal(name, &self.who, &page, 1)?.0.is_empty() {
-            return Ok(());
-        }
-        Err(ApiError::new(400, "nothing was sent: a new thread's name is up to 100 of A-Z a-z 0-9 . _ @ / : + # * - without \
-            spaces, for example garden-plan"))
-    }
-
     fn call_tool(&self, name: &str, args: &Value) -> Result<String, ApiError> {
         // A downgrade (v1, or no forward secrecy for a reader) is said to the sender, not only logged.
         fn sealed_note(p: &crate::node::Posted) -> String {
@@ -672,9 +662,6 @@ impl Conn {
                 let mut body = json!({ "to": args["to"], "thread": args["thread"], "text": args["text"] });
                 if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                     body["mode"] = mode.clone();
-                }
-                if let Some(t) = args["thread"].as_str() {
-                    self.check_new_thread(t)?;
                 }
                 let p = n.awaiting_kem(|n| n.send(me, &body))?;
                 let m = &p.row;
