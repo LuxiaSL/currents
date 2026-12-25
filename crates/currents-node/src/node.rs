@@ -1634,7 +1634,16 @@ impl Node {
     /// whom it was to, and is private too: that others read the thread changes nothing. `open` with one is refused.
     pub fn page_answer(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool) -> Result<Posted, ApiError> {
         let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
-        let Some(o) = orig.as_ref().filter(|o| o.mode == "private" && o.thread == current && o.current().is_none()) else {
+        // A post in a private current is private as well, but its answer belongs there (as in `channel_answer`).
+        let letter = match orig.as_ref().filter(|o| o.mode == "private" && o.thread == current) {
+            None => None,
+            Some(o) if o.current().is_none() => Some(o),
+            Some(o) => {
+                let members = self.members.read().unwrap().clone();
+                (self.current_plan(current, &who.name, None, &members, &self.agents())?.mode != Mode::Private).then_some(o)
+            }
+        };
+        let Some(o) = letter else {
             return self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id), "open": open }), None);
         };
         if open {
