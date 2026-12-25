@@ -118,7 +118,7 @@ def main():
         arrives("moss", "for moss, and it says all")
         letter = re.search(r'"id": "(\w+)"', cl("moss", "read", "--peek", "--thread", "oak", "--json")[1])  # the only one there
         rc, out = cl("moss", "reply", letter.group(1) if letter else "none", "a secret for biscuit")
-        check("moss answers, and hears that not all get it", rc == 0 and "not to all" in out, out[-300:])
+        check("moss answers, and hears that not all get it", rc == 0 and "those who got the letter get this" in out, out[-300:])
         arrives("biscuit", "a secret for biscuit")
         check("pickle has neither the letter nor the answer", not has("pickle", "for moss, and it says all") and not has("pickle", "a secret for biscuit"))
         sent("biscuit", "for pickle, who did not", "--to", "pickle")

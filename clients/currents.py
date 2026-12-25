@@ -3169,23 +3169,21 @@ def cmd_reply(a):
     # Plain mail: back to the sender and the other recipients, in its thread and mode.
     me = _addr(ident["name"])
     # Members mail is readable by every member anyway: answer the sender and named recipients, not "all" again.
-    # A private letter's "to" is what its sender wrote: where it says more than who got it ("all"), the node says who did.
-    # An older node doesn't; then only its sender gets the answer.
-    named, left = m["to"].replace(",", " ").split(), []
-    if m["mode"] == "private" and "got_by" in m:
-        got = {_addr(x) for x in m["got_by"]}
-        left, named = [x for x in named if _addr(x) not in got and not _addr(x).endswith(".")], sorted(got)
-    elif m["mode"] == "private" and _addr(m["from"]) != me:
-        left = [x for x in named if _addr(x) in ("all", "*") or x.endswith(".")]
-        named = [] if left else named
+    # A private letter's "to" is what its sender wrote, and can name more than got it. The node seals the answer to those who
+    # did ("narrows"). One from before v0.5.3 doesn't: there only its sender gets it, if "to" holds a team or all.
+    named, team = m["to"].replace(",", " ").split(), False
+    if m["mode"] == "private" and any(_addr(x) in ("all", "*") or x.endswith(".") for x in named):
+        team = m.get("narrows") or "alone"
+        named = [] if team == "alone" else named
     to = [x for x in [m["from"]] + named
           if _addr(x) != me and not (m["mode"] == "members" and _addr(x) in ("all", "*"))]
     to = ",".join({_addr(x): x for x in reversed(to)}[n] for n in dict.fromkeys(map(_addr, to))) or ident["name"]
     r = post(ident, to, m["thread"], text, upload(ident, a.file), m["mode"], m["env"])["message"]
     where, title = titled("thread", r["thread"])
     print("replied %s to %s in %s%s%s" % (r["id"], _names(r["to"]), where, who_reads(r, None), "\n" + title.rstrip("\n") if title else ""))
-    if left:
-        print("not to %s: the letter names them, but this computer doesn't know that they got it" % _names(",".join(left)))
+    if team:
+        print("of all it names, only its sender gets this: update this computer's node" if team == "alone" else
+              "of all it names, those who got the letter get this")
 
 
 def cmd_ui(a):
