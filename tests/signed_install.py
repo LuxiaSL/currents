@@ -262,6 +262,8 @@ def joins(right, swapped):
             ("another install.sh in a folder", "", stamp, "is not the one this join.sh came with", ["--from", other]),
             ("a swapped file", swapped, stamp, "is not the file that was signed. Nothing was changed", []),
             ("a folder that is another version", "", stamp.replace("RELEASE=" + TAG, "RELEASE=v9.9.9"), "not for v9.9.9", ["--from", right]),
+            ("an older version than it can set up", right, stamp, "not v0.5.2. Nothing was installed", ["--ref", TAG]),
+            ("a branch", right, stamp, "not main. Nothing was installed", ["--ref", "main"]),
             ("a join.sh that isn't a release's", right, script, "releases/latest/download/join.sh", [])):
         h = home("join-" + what.replace(" ", "-"))
         code, said = join(h, served, text, *start, *more)

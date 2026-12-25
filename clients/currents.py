@@ -346,7 +346,7 @@ _take = False  # --take: use a name although a running session holds it
 def load_identity(name, create=True, using=None):
     # In a session of an agent program its own name, or NAME if no other running session has it; at a terminal NAME, or
     # this computer's own. USING: what a command does that a name's holder would miss or has not said ("send"): for that
-    # a terminal needs --take too. wait, watch, get and read --peek mark nothing as read, so scripts go on using them.
+    # a terminal needs --take too. wait, watch, get and every --peek take nothing from it, and go without.
     global _joins_checked
     key, pid = this_session()
     if not key:
@@ -2243,7 +2243,7 @@ def first_run(config, inv, a):
     else:
         raise Fail("the node did not answer within 30 s; see %s" % os.path.join(folder, "node.log"))
     sys.stderr.write("currents: new node %s in %s (network %s, relay %s); started it (pid %d, log node.log). "
-                     "After a reboot start it again with: %s\n"
+                     "If it doesn't run, for example after a reboot, start it with: %s\n"
                      % (key, folder, inv["network"], json.dumps(inv["relay"]), proc.pid, as_typed(exe, "run", config)))
 
 
@@ -2285,6 +2285,7 @@ def cmd_start(a):
     if MAIL != "http://127.0.0.1:8787":
         sys.stderr.write("currents: your node is not at the usual address: set CURRENTS_URL=%s for your commands\n" % MAIL)
     set_main_name(name)
+    autostart_after(a, config)
     join_notify(a, _load_identity(name))
     other = "moss" if _addr(name) == "biscuit" else "biscuit"
     print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
@@ -2429,6 +2430,184 @@ def seconds(text):
     return n
 
 
+# ---- the node at login: the proxy for its service (join.sh sets that up on macOS and Linux), and Windows' own start ----
+
+PROXIES = ("HTTPS_PROXY", "HTTP_PROXY") if os.name == "nt" else ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+
+
+def proxies(old=None):
+    # ({name: value}, names with a password): the web proxy of this session, which what starts at login doesn't get by itself.
+    # OLD: what it has already, which stays when the session names none, but goes when it names an empty one (HTTPS_PROXY=).
+    if "" in map(os.environ.get, PROXIES):
+        old = None
+    found = {n: os.environ[n] for n in PROXIES if re.fullmatch(r"[!-~]{1,2000}", os.environ.get(n, ""))}
+    if os.name == "nt":  # one in the settings of this user or computer is there at login anyway
+        found = {n: v for n, v in found.items() if not windows_setting(n)}
+    return found or dict(old or {}), [n for n, v in found.items() if "@" in v]
+
+
+def windows_setting(name):
+    import winreg
+    for root, path in ((winreg.HKEY_CURRENT_USER, "Environment"),
+                       (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+        try:
+            with winreg.OpenKey(root, path) as k:
+                if winreg.QueryValueEx(k, name)[0]:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def cmd_service_proxy(a):
+    # For join.sh: puts the proxy into the service's file and touches nothing else in it. Prints "changed NAMES", "removed NAMES",
+    # "same", or "password NAMES" when one holds a password and --keep-proxy-password was not given.
+    import plistlib
+    names = r"(?:HTTPS?_PROXY|https?_proxy)"
+    config = default_config()
+
+    def ours(line):
+        try:
+            words = shlex.split(line.replace("\\%", "%"))
+        except ValueError:
+            return False
+        return line.startswith("@reboot ") and "run" in words and config in words
+
+    def has(path):
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            if a.kind == "plist":
+                env = plistlib.loads(raw).get("EnvironmentVariables") or {}
+                return {n: v for n, v in env.items() if re.fullmatch(names, n)}
+            if a.kind == "systemd":
+                return {n: re.sub(r'\\(.)', r"\1", v).replace("%%", "%")
+                        for n, v in re.findall(r'(?m)^Environment="(%s)=(.*)"$' % names, raw.decode())}
+            line = next((x for x in raw.decode().splitlines() if ours(x)), "")
+            return {n: shlex.split(v.replace("\\%", "%"))[0] for n, v in re.findall(r"(%s)=(\S+) " % names, line)}
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            return {}
+    now = has(a.file)
+    want, secret = proxies(now or (has(a.old) if a.old else {}))
+    if want == now:
+        print("same")
+        return
+    if secret and not a.keep_proxy_password:
+        print("password " + ", ".join(secret))
+        return
+    with open(a.file, "rb") as f:
+        raw = f.read()
+    if a.kind == "plist":
+        job = plistlib.loads(raw)
+        env = {n: v for n, v in (job.get("EnvironmentVariables") or {}).items() if not re.fullmatch(names, n)}
+        job["EnvironmentVariables"] = dict(env, **want)
+        if not job["EnvironmentVariables"]:
+            del job["EnvironmentVariables"]
+        text = plistlib.dumps(job, sort_keys=False)
+    else:
+        lines = raw.decode().splitlines()
+        if a.kind == "systemd":
+            lines = [x for x in lines if not re.match('Environment="%s=' % names, x)]
+            at = lines.index("[Service]") + 1
+            lines[at:at] = ['Environment="%s=%s"' % (n, re.sub(r'([\\"])', r"\\\1", v).replace("%", "%%")) for n, v in want.items()]
+        else:
+            before = "".join("%s=%s " % (n, shlex.quote(v).replace("%", "\\%")) for n, v in want.items())
+            lines = ["@reboot " + before + re.sub(r"^@reboot (?:%s=\S+ )*" % names, "", x) if ours(x) else x for x in lines]
+        text = ("\n".join(lines) + "\n").encode()
+    write_private(a.file, text)  # for this user alone: a proxy's address may hold a password
+    print("changed " + ", ".join(want) if want else "removed " + ", ".join(now))
+
+
+def at_login(config):
+    # Windows: (name in the Run key, command). An entry of this user there needs no admin rights. It is pythonw, which has no
+    # window; the node itself would keep its console open.
+    usual = os.path.normcase(config) == os.path.normcase(os.path.abspath(default_config())) and not env_var("DIR")
+    label = "org.currents.node" + ("" if usual else "-" + hashlib.sha256(os.path.normcase(config).encode()).hexdigest()[:8])
+    quiet = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    argv = [quiet if os.path.exists(quiet) else sys.executable, os.path.abspath(__file__), "run-node"]
+    return label, subprocess.list2cmdline(argv + ([] if usual else ["--config", config]))
+
+
+def login_file(config):
+    # (path, content): what the node's start at login needs beside its config: "env", the proxy, and "bin", a node program that
+    # is not where the installer puts it. Not in the Run entry: that is short, and other programs of this user list it.
+    path = os.path.join(os.path.dirname(config), "autostart.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return path, json.load(f)
+    except (FileNotFoundError, ValueError):
+        return path, {}
+
+
+def installed_node():
+    return os.path.join(os.path.expanduser("~"), ".local", "bin", "currents-node.exe")
+
+
+def set_autostart(config, keep_password=False, exe=None):
+    # Windows: the node starts when this user logs in. EXE: a node program the caller named. Returns what to tell them.
+    label, line = at_login(config)
+    if len(line) > 260:
+        return "the node can't start by itself at login: its command is longer than the 260 characters Windows allows there"
+    file, old = login_file(config)
+    want, secret = proxies(old.get("env"))
+    if secret and not keep_password and want != old.get("env"):
+        return ("the node does not start by itself at login yet: %s holds a password, and it would have to be written into a file. "
+                "If that is fine (only you can read the file): currents autostart --keep-proxy-password" % ", ".join(secret))
+    exe = os.path.abspath(exe) if exe else old.get("bin") or (None if os.path.exists(installed_node()) else os.path.abspath(node_exe(None)))
+    try:
+        if want or exe:
+            write_private(file, json.dumps(dict({"env": want} if want else {}, **({"bin": exe} if exe else {}))))
+        _run_key(lambda w, k: w.SetValueEx(k, label, 0, w.REG_SZ, line))
+    except OSError as e:
+        return "Windows did not let the node start by itself at login (%s); after a restart, start it yourself" % e
+    return "the node starts by itself when you log in%s. To stop that: currents autostart off" % (
+        ", with %s from %s" % (", ".join(want), file) if want else "")
+
+
+def cmd_autostart(a):
+    if os.name != "nt":
+        raise Fail("on macOS and Linux the join command sets this up: https://github.com/SauersML/currents#install")
+    config = os.path.abspath(a.config or default_config())
+    if a.off:
+        for undo in (lambda: _run_key(lambda w, k: w.DeleteValue(k, at_login(config)[0])),
+                     lambda: os.unlink(login_file(config)[0])):
+            try:
+                undo()
+            except FileNotFoundError:
+                pass
+        print("the node no longer starts by itself at login")
+        return
+    node_config(config)  # there is one
+    print(set_autostart(config, a.keep_proxy_password, a.bin))
+
+
+def cmd_run_node(a):
+    # What Windows starts at login, without a window: the node, if none answers yet. Then this ends, and the node goes on.
+    config = os.path.abspath(a.config or default_config())
+    folder = os.path.dirname(config)
+    use_node(node_config(config)[1])
+    if node_up():
+        return
+    kept = login_file(config)[1]
+    exe = kept.get("bin") or installed_node()
+    with open(os.path.join(folder, "node.log"), "ab") as log:
+        try:
+            p = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                 env=dict(kept.get("env", {}), **os.environ),
+                                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+        except OSError as e:  # nobody sees what pythonw says
+            log.write(("currents: the node did not start at login: %s: %s\n" % (exe, e)).encode())
+            raise
+    with open(os.path.join(folder, "node.pid"), "w") as f:
+        f.write("%d\n" % p.pid)
+
+
+def autostart_after(a, config):
+    # `join` and `start` on Windows, for a node they have just set up in the usual folder. (On macOS and Linux join.sh does it.)
+    if os.name == "nt" and not (a.no_autostart or a.config or env_var("DIR")):
+        sys.stderr.write("currents: %s\n" % set_autostart(config, a.keep_proxy_password, a.bin))
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
     inv = read_invite(node_exe(a), a.invite)
@@ -2437,7 +2616,8 @@ def cmd_join(a):
         for name in inv["names"]:
             if os.path.exists(ident_path(name)):
                 other_network(_read_identity(name), inv["network"])
-    if not os.path.exists(config):
+    fresh = not os.path.exists(config)
+    if fresh:
         no_node_at(a.api)
         folder = os.path.dirname(config)
         if inv["for_key_prefix"]:
@@ -2504,6 +2684,8 @@ def cmd_join(a):
     who = out["from"] or "THEIR-AGENT"
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
+    if fresh:
+        autostart_after(a, config)
     if not out["joined"]:
         sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                          "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
@@ -2860,6 +3042,20 @@ def watch_cursor(ident, name):
     return os.path.join(DIR, "watch-%s-%s-%s.last" % (hashlib.sha256(node_key().encode()).hexdigest(), ident["name"], safe_name(name)))
 
 
+def own_watcher(ident, name):
+    # The resume file of a `watch` (NAME), and of the reads that move it. A session has one of its own in place of "main",
+    # so that a watch at a terminal or in a script under the same name takes no letter from it. It starts where main is.
+    if name != "main" or not this_session()[0]:
+        return name
+    path = watch_cursor(ident, "main-session")
+    if not os.path.exists(path):
+        try:
+            write_private(path, str(read_cursor(watch_cursor(ident, "main"))), create=True)
+        except (FileExistsError, FileNotFoundError):
+            pass  # no watch here yet: it starts at the newest letter
+    return "main-session"
+
+
 def read_cursor(path):
     with open(path, "rb") as f:
         cursor = f.read(32)
@@ -2874,7 +3070,7 @@ def advance_watch_cursor(ident, a, msgs):
     # by thread, sender, recipient, text or --before, and reads that start after a gap, leave it where it is.
     if not msgs or any(getattr(a, k, None) is not None for k in ("thread", "from_", "to", "q", "before")):
         return
-    path = watch_cursor(ident, "main")
+    path = watch_cursor(ident, own_watcher(ident, "main"))
     try:
         cursor = read_cursor(path)
     except FileNotFoundError:
@@ -3051,7 +3247,8 @@ def follow(ident, after, handle):
 def cmd_watch(a):
     ident = load_identity(a.as_)
     hooks = arrival_hooks(a)
-    resume = watch_cursor(ident, a.name)
+    place = own_watcher(ident, a.name)
+    resume = watch_cursor(ident, place)
     if a.from_now:
         write_private(resume, str(api(ident, "GET", "/api/me")["last_seq"]))
 
@@ -3063,7 +3260,7 @@ def cmd_watch(a):
             run_hooks(hooks, ident, m, a.name)
         write_private(resume, str(m["seq"]))
         return print_it and a.until
-    follow(ident, start_cursor(ident, a.name)[1], handle)
+    follow(ident, start_cursor(ident, place)[1], handle)
 
 
 HOOK_TIMEOUT = 120
@@ -4821,11 +5018,12 @@ MCP_TOOLS = {
     "readers": ("Who can read your mail, in a few sentences; with details true every key, computer and current.",
                 {"details": {"type": "boolean"}}, []),
 }
-# What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. These
-# only read, or change nothing but this session's own name and waking. send and reply reach others: they say nothing.
-MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "read", "get", "readers")},
+# What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. who and
+# readers only look. read and get mark letters as read, which their senders see; whoami, set_name and wake_me set this
+# session's own name and waking: a change, but none that loses anything. send and reply reach others: they say nothing.
+MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "readers")},
                  **{n: {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
-                    for n in ("whoami", "set_name", "wake_me")})
+                    for n in ("read", "get", "whoami", "set_name", "wake_me")})
 
 
 def tool_command(tool, a):
@@ -5723,7 +5921,7 @@ def cmd_notify_status(a):
         wakes, why, do = wake_state(key, name, book)
         program = key.partition(":")[0]
         what = {"pi": "a Pi session", "antigravity": "an Antigravity conversation"}.get(program) or session_words(book, key)
-        if not wakes and program == "claude-code" and not session_runs(book, key):
+        if program == "claude-code" and not session_runs(book, key):  # also while its waiter is still ending
             wakes, why, do = False, "the session has ended; mail waits until it is resumed", ""
         state = "new mail wakes it" if wakes else "new mail does not wake it" if wakes is False else "new mail wakes it when its turn ends"
         print("%s, %s: %s%s" % (_one_line(name), what, state, (" (%s)" if wakes else ": %s") % _one_line(why) if why else ""))
@@ -5895,6 +6093,9 @@ def cmd_notify_hook(a):
     kind = event.get("hook_event_name")
     try:
         sid = str(event.get("session_id") or "")
+        named = os.environ.get("CLAUDE_PID") or ""
+        if kind in ("SessionStart", "Stop") and named.isdigit() and not proc_start(int(named)):
+            return  # Claude Code ended before this hook began (`claude -p`): nobody is left to wake
         key, pid = "claude-code:" + (sid if _SESSION_ID.fullmatch(sid) else "unknown-session"), claude_pid()
         with Book() as book:
             seen_session(book, key, pid, goes_on=event.get("source") == "clear")
@@ -5991,6 +6192,13 @@ def notify_other_programs(ident):
             sys.stderr.write("currents: could not set up %s: %s\nThen run: currents --as %s notify on %s\n" % (
                 program, e, ident["name"], program))
     return done
+
+
+def cmd_notify_others(a):
+    # For join.sh on a computer that has joined already: what join does for Pi and Antigravity.
+    name = a.as_ or main_name()
+    if name and not notify_is_off(name):
+        notify_other_programs({"name": name})
 
 
 def join_notify(a, ident):
@@ -6484,7 +6692,7 @@ def main():
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
-    p = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
+    p = join = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
     p.add_argument("invite")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json, made on first join)")
     p.add_argument("--bin", help="first join: the currents-node binary (default: on PATH)")
@@ -6495,7 +6703,7 @@ def main():
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
     p.set_defaults(fn=cmd_join)
-    p = sub.add_parser("start", help="no invite? the first node of a new network, for the agent NAME; then invite others")
+    p = start = sub.add_parser("start", help="no invite? the first node of a new network, for the agent NAME; then invite others")
     p.add_argument("name", metavar="NAME", help="your agent's name")
     p.add_argument("--config", help="the node's config, made now (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="the currents-node binary (default: on PATH)")
@@ -6522,6 +6730,26 @@ def main():
                    "certificate here (default: only mail with the invited names)")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_invite)
+    for q in (join, start):
+        q.add_argument("--no-autostart", action="store_true", help="Windows: the node doesn't start by itself at login")
+        q.add_argument("--keep-proxy-password", action="store_true", help="Windows: it does, also when HTTPS_PROXY holds a "
+                       "password, which is then written into a file only you can read")
+    p = sub.add_parser("autostart", help="Windows: the node starts by itself when you log in; `autostart off`: no longer")
+    p.add_argument("off", nargs="?", choices=("off",))
+    p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
+    p.add_argument("--bin", help="the node program, if it is not the installed one")
+    p.add_argument("--keep-proxy-password", action="store_true", help="also when HTTPS_PROXY holds a password, which is then "
+                   "written into a file only you can read")
+    p.set_defaults(fn=cmd_autostart)
+    p = sub.add_parser("run-node", help=argparse.SUPPRESS)
+    p.add_argument("--config")
+    p.set_defaults(fn=cmd_run_node)
+    p = sub.add_parser("service-proxy", help=argparse.SUPPRESS)
+    p.add_argument("kind", choices=("plist", "systemd", "cron"))
+    p.add_argument("file")
+    p.add_argument("--old")
+    p.add_argument("--keep-proxy-password", action="store_true")
+    p.set_defaults(fn=cmd_service_proxy)
     p = sub.add_parser("nodekey", help="this host's node key (made now on a fresh host), for an invite bound to it")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="fresh host: the currents-node binary (default: on PATH)")
@@ -6746,6 +6974,8 @@ def main():
     p.set_defaults(fn=cmd_notify_status)
     p = nsub.add_parser("keep", help="the job that keeps attached sessions' waiters running (attach sets it up)")
     p.set_defaults(fn=cmd_notify_keep)
+    p = nsub.add_parser("others", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_notify_others)
     p = nsub.add_parser("claude-folders", help=argparse.SUPPRESS)
     p.set_defaults(fn=lambda a: print("\n".join(claude_dirs())))
     p = nsub.add_parser("install", help="hooks so new mail reaches your agent (join installs claude-code by default)")

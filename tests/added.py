@@ -147,7 +147,7 @@ def main():
         check("nor is it told again", len(added_notices()) == before)
         said = told_now()
         check("the program shows nothing of it", "seven" not in said and "added you" not in said, said[-400:])
-        must("moss", "current", "send", "gloom/pizza", "back again")
+        must("moss", "--take", "current", "send", "gloom/pizza", "back again")  # a session has the name by now
         must("gloom", "current", "send", "gloom/pizza", "@moss eight")
         check("its own post brings moss back", "wakes" not in arrives("@moss eight"))
         check("and wakes it", "@moss eight" in told_now())
