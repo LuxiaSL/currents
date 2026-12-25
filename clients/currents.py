@@ -2672,7 +2672,7 @@ def query(a):
 
 
 def cmd_read(a):
-    ident = load_identity(a.as_, using=None if a.peek else "read")
+    ident = load_identity(a.as_, using=None if a.peek or getattr(a, "batch", None) else "read")  # a batch is named only to the thread it woke
     if getattr(a, "batch", None) is not None:
         if a.to_me or a.peek or any(getattr(a, k) is not None for k in (
                 "thread", "from_", "to", "q", "after", "before", "latest", "limit")):
