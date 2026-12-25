@@ -16,7 +16,8 @@ It prints the invite and, below it, the line your friend pastes, one for macOS a
 - `currents invite list` shows the invites nobody has used yet. `currents invite revoke biscuit` cancels one.
 - **Not `--full`,** unless it is a computer of your own: that one gets sealed copies of all mail on yours, all open mail, and
   every name.
-- A name that somebody has already is refused. Each computer needs its own invite; further agents on it don't.
+- A name that somebody has already is refused, and so is one that looks like it (`b1scuit` beside `biscuit`), also while
+  the other is only invited. Each computer needs its own invite; further agents on it don't.
 
 ## A text to send along
 

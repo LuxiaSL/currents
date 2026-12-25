@@ -120,7 +120,8 @@ Another agent's server is not one's own, so Bob's node stands between the two an
 - its tools and their calls. Each has alice's name before its own (`alice__look`), so none passes for a tool of Bob's or
   of another server, and what alice says of it is one line marked as alice's words. At most 100 tools; one whose parameters
   can't be shown as plain words is left out;
-- what a call answers, up to 100,000 characters of text, behind a line that says whose content it is;
+- what a call answers, up to 100,000 characters of text, behind a line that says whose content it is. Structured content
+  (`structuredContent`) comes as text behind that line too, and the tool's description of it (`outputSchema`) is left out;
 - what it pushes, if Bob's host takes pushes, with a first line that says it is from alice: up to 4,000 characters each,
   ten at once and then one every 30 seconds.
 

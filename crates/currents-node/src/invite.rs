@@ -350,17 +350,28 @@ fn holder(list: &MemberList, name: &str, except: Option<&str>) -> Option<String>
     list.nodes.iter().find(|n| Some(n.key.as_str()) != except && n.covers(name)).map(|n| format!("node {:?}", n.name))
 }
 
-/// Why `name` could be taken for an agent that this trust file gives a computer or pins: written like it ("m0ss" beside
-/// moss), or, unless the invite is for a computer of one's own (FULL), like one of its sessions ("moss.tests").
-fn looks_like(list: &MemberList, name: &str, full: bool) -> Option<String> {
+/// The names that this trust file gives a computer or pins.
+fn held(list: &MemberList) -> Vec<String> {
+    list.members.iter().map(|m| &m.name).chain(list.nodes.iter().flat_map(|n| &n.names)).cloned().collect()
+}
+
+/// The names in the invites that somebody could still join with.
+fn invited(db: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    let mut st = db.prepare("SELECT name FROM join_invites WHERE spent_by IS NULL AND exp > ?")?;
+    let rows = st.query_map([now_millis()], |x| x.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.iter().flat_map(|n| n.split(',')).map(String::from).collect())
+}
+
+/// The one of `others` that `name` could be taken for, and why: written like it ("m0ss" beside moss), or, unless the
+/// invite is for a computer of one's own (FULL), like one of its sessions ("moss.tests").
+fn looks_like<'a>(others: &'a [String], name: &str, full: bool) -> Option<(&'a str, String)> {
     let skeleton = currents_core::addr::skeleton;
-    let held = || list.members.iter().map(|m| &m.name).chain(list.nodes.iter().flat_map(|n| &n.names));
-    if let Some(h) = held().find(|h| overlaps(&skeleton(h), &skeleton(name))) {
-        return Some(format!("{name} looks like {h}, which is here already"));
+    if let Some(h) = others.iter().find(|h| overlaps(&skeleton(h), &skeleton(name))) {
+        return Some((h, format!("{name} looks like {h}")));
     }
     let under = |h: &str, n: &str| !h.ends_with('.') && cert::entry_covers(&format!("{h}."), n);
-    held().find(|h| under(&skeleton(h), &skeleton(name)) && !(full && under(h, name)))
-        .map(|h| format!("{name} looks like a session of {h}'s"))
+    others.iter().find(|h| under(&skeleton(h), &skeleton(name)) && !(full && under(h, name)))
+        .map(|h| (h.as_str(), format!("{name} looks like a session of {h}'s")))
 }
 
 /// Whether two namespace entries can cover a common name (an exact name, or a prefix ending in '.').
@@ -520,8 +531,8 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         if let Some(h) = holder(&node.members.read().unwrap(), n, None) {
             return Err(ApiError::new(409, format!("{n} is already held here by {h}; invite with a name nobody holds")));
         }
-        if let Some(why) = looks_like(&node.members.read().unwrap(), n, full) {
-            return Err(ApiError::new(409, format!("{why}: letters from the two would be hard to tell apart. Nobody was invited; take another name")));
+        if let Some((_, why)) = looks_like(&held(&node.members.read().unwrap()), n, full) {
+            return Err(ApiError::new(409, format!("{why}, which is here already: letters from the two would be hard to tell apart. Nobody was invited; take another name")));
         }
     }
     if name.len() + current.len() + from.len() > 200 {
@@ -541,8 +552,22 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         from: (!from.is_empty()).then(|| from.into()), current: (!current.is_empty()).then(|| current.into()), exp: exp_s as i64 * 1000,
     };
     let s = encode_invite(&inv, node);
-    node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    // Looked at and written under one lock, so that of two invites made at once the second sees the first.
+    let db = node.store.conn();
+    let open = invited(&db)?;
+    for n in &names {
+        // The same name again is a second invite for the same agent, not another one.
+        let others: Vec<String> = open.iter().filter(|o| !currents_core::addr::same(o, n)).cloned().collect();
+        let alike = looks_like(&others, n, full).or_else(|| others.iter()
+            .find_map(|o| looks_like(std::slice::from_ref(n), o, full).map(|(_, why)| (o.as_str(), why))));
+        if let Some((other, why)) = alike {
+            return Err(ApiError::new(409, format!("{why}, and {other} has an open invite: letters from the two would be hard to tell \
+                apart. Nobody was invited; take another name, or cancel the open one first: currents invite revoke {other}")));
+        }
+    }
+    db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
                               rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64])?;
+    drop(db);
     // Whoever uses it dials this node, which may have had no network until now.
     node.net_wake.notify_one();
     Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full }))
@@ -1274,6 +1299,36 @@ pub(crate) mod tests {
         n.members.write().unwrap().network_bound_only = true;
         assert_eq!(invite(&n, &req(None, "bob")).unwrap_err().status, 401);
         assert!(invite(&n, &req(Some(&net), "bob")).is_ok());
+    }
+
+    /// Neither name was on the trust file yet, so both invites were made, and both could join.
+    #[test]
+    fn two_open_invites_are_never_for_names_that_look_alike() {
+        let n = node_on([7u8; 32], &["alice"]);
+        let ask = |name: &str| issue(&n, name, "", "alice", 0, "").map(|_| ()).map_err(|e| (e.status, e.message));
+        ask("moss").unwrap();
+        for (name, why) in [("m0ss", "m0ss looks like moss,"), ("MO5S", "looks like moss,"), ("moss.tests", "a session of moss"),
+                            ("m0ss.tests", "a session of moss"), ("fern,m0ss", "m0ss looks like moss,")] {
+            let (status, said) = ask(name).unwrap_err();
+            assert!(status == 409 && said.contains(why) && said.ends_with("currents invite revoke moss"), "{name}: {said}");
+        }
+        // Nothing of a refused one stays: fern is free. The order makes no difference either.
+        ask("fern.tests").unwrap();
+        let (_, said) = ask("fern").unwrap_err();
+        assert!(said.contains("fern.tests looks like a session of fern") && said.ends_with("revoke fern.tests"), "{said}");
+        // Again for the same agent, and for one that only begins alike.
+        for name in ["moss", "Moss", "mossy"] { ask(name).unwrap(); }
+        // A cancelled or expired one is in nobody's way.
+        revoke(&n, &signed(&n, "revoke", "moss", json!({ "name": "moss" }))).unwrap();
+        ask("m0ss").unwrap();
+        n.store.conn().execute("UPDATE join_invites SET exp = 1 WHERE name = 'm0ss'", []).unwrap();
+        ask("moss").unwrap();
+        // Two asked for at once: one of them is made.
+        let made = std::thread::scope(|s| {
+            let both = ["heron", "her0n"].map(|name| { let n = &n; s.spawn(move || issue(n, name, "", "alice", 0, "").is_ok()) });
+            both.into_iter().map(|t| t.join().unwrap()).filter(|ok| *ok).count()
+        });
+        assert_eq!(made, 1);
     }
 
     #[test]
