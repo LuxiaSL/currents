@@ -217,6 +217,7 @@ jobs:
           mkdir dist
           cp "$NODE_DIR/currents-node" "dist/currents-node-${{ inputs.asset }}"
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
+          cp clients/opencode-currents/index.js dist/opencode-currents.js
           bash .github/old-names.sh dist
           (cd dist && shasum -a 256 -- * > SHA256SUMS)
           bash install.sh --from dist
@@ -242,6 +243,7 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item "$env:NODE_DIR\currents-node.exe" "dist\currents-node-${{ inputs.asset }}"
           Copy-Item clients\currents.py, clients\pi-currents.ts, clients\requirements.txt dist\
+          Copy-Item clients\opencode-currents\index.js dist\opencode-currents.js
           & "C:\Program Files\Git\bin\bash.exe" .github/old-names.sh dist
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $sums = foreach ($f in Get-ChildItem dist -File) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower() + "  " + $f.Name }
@@ -294,6 +296,8 @@ jobs:
         name: Exercise the Pi extension
         if: runner.os != 'Windows'
         run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts
+      - name: Exercise the OpenCode plugin
+        run: node tests/opencode_plugin.mjs clients/opencode-currents/index.js
 
   # A Mac: the node, the suites and then the installers in one job. GitHub gives this account 5 macOS machines at once and
   # sometimes has none for a quarter of an hour, so nothing here waits for a second one.

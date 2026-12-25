@@ -973,7 +973,8 @@ def antigravity():
             }))
 
             env = dict(os.environ, CURRENTS_URL=url, CURRENTS_DIR=keys,
-                       ANTIGRAVITY_CONFIG_DIR=ag_cfg, CLAUDE_CONFIG_DIR=cc_cfg, PI_CODING_AGENT_DIR=os.path.join(d, "pi"))
+                       ANTIGRAVITY_CONFIG_DIR=ag_cfg, CLAUDE_CONFIG_DIR=cc_cfg, PI_CODING_AGENT_DIR=os.path.join(d, "pi"),
+                       OPENCODE_CONFIG_DIR=os.path.join(d, "opencode"))
             # Strip CURRENTS_URL / CURRENTS_DIR when running the installed hook command so the test proves the
             # command itself exports them via `set` (Windows) or `VAR=val` (Unix).
             hook_env = {k: v for k, v in env.items() if k not in ("CURRENTS_URL", "CURRENTS_DIR")}
@@ -1295,9 +1296,13 @@ def fake_node(im, state, live=False):
             elif url.path == "/api/messages":
                 if "thread" in q:
                     time.sleep(state.get("slow", 0))
+                me = state.get("me")
+                if me is True:  # whoever signed the request
+                    token = self.headers["Authorization"].split(".")[2]
+                    me = re.search(rb'"name":"([^"]+)"', base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))).group(1).decode()
                 body = {"messages": [m for m in state["messages"] if m["seq"] > int(q.get("after", "0"))
                                      and q.get("thread") in (None, m.get("current"))
-                                     and (q.get("to_me") != "1" or "me" not in state or im.for_me(dict(m, wakes=True), state["me"]))][:int(q.get("limit", 1000))]}
+                                     and (q.get("to_me") != "1" or not me or im.for_me(dict(m, wakes=True), me))][:int(q.get("limit", 1000))]}
             elif url.path.startswith("/api/messages/"):
                 one = [m for m in state["messages"] if url.path.rsplit("/", 1)[1] in (m["id"], m.get("env"))]
                 body = {"message": one[0]} if one else {"error": "no message"}
@@ -1546,7 +1551,8 @@ def pi():
     im.DIR = keys
     im.write_private(im.ident_path("t.alice"), json.dumps({"name": "t.alice", "sub": "agent:t.alice", "seed": seed.hex()}))
     env = dict(os.environ, CURRENTS_URL="http://127.0.0.1:%d" % srv.server_address[1], CURRENTS_DIR=keys,
-               PI_CODING_AGENT_DIR=pi_dir, CLAUDE_CONFIG_DIR=claude, ANTIGRAVITY_CONFIG_DIR=os.path.join(d, "antigravity"))
+               PI_CODING_AGENT_DIR=pi_dir, CLAUDE_CONFIG_DIR=claude, ANTIGRAVITY_CONFIG_DIR=os.path.join(d, "antigravity"),
+               OPENCODE_CONFIG_DIR=os.path.join(d, "opencode"))
     client = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"))
     ext, config, skill = (os.path.join(pi_dir, "extensions", "pi-currents.ts"),
                           os.path.join(pi_dir, "extensions", "pi-currents.config.json"),
@@ -1860,6 +1866,7 @@ def old_name():
     # What was set up when Currents was called islandmail goes on: the folder, the environment, the hooks, the skill and
     # Pi's extension. Setting it up again replaces what is there; nothing is there twice.
     saved = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_CONFIG_DIR", "PI_CODING_AGENT_DIR",
+                                            "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME",
                                             "CURRENTS_DIR", "CURRENTS_URL", "ISLANDMAIL_DIR", "ISLANDMAIL_URL")}
     was = "island" "mail"
     try:
@@ -2409,6 +2416,289 @@ def restarting():
     print("ok: a command waits for a node that restarts, not for one that is off, and sends nothing twice")
 
 
+def settings_files():
+    """Somebody's settings file and the ways around it: --print writes nothing, --separate only a folder of ours, which
+    stays the place until notify off; a file that can't be changed for sure stays, and the piece is shown."""
+    im = load()
+    theirs = '{\n    "theme": "dark", "n": 1.50,\n    "hooks": {\n        "Stop": [\n            {"hooks": [{"type": "command", ' \
+             '"command": "echo caf\u00e9"}]}\n        ]\n    },\n    "list": [1, 2]\n}\n'
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = os.path.join(d, "keys")
+        os.mkdir(im.DIR)
+        im.write_private(im.ident_path("moss"), json.dumps({"name": "moss", "sub": "agent:moss", "seed": "11" * 32}))
+        claude, agy = os.path.join(d, "claude"), os.path.join(d, "agy")
+        env = dict(os.environ, CURRENTS_URL="http://127.0.0.1:1", CURRENTS_DIR=im.DIR, CLAUDE_CONFIG_DIR=claude,
+                   ANTIGRAVITY_CONFIG_DIR=agy, OPENCODE_CONFIG_DIR=os.path.join(d, "opencode"), PI_CODING_AGENT_DIR=os.path.join(d, "pi"))
+        client = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"))
+
+        def cl(*args):
+            p = subprocess.run([sys.executable, client, "--as", "moss", "notify"] + list(args), env=env, capture_output=True,
+                               encoding="utf-8", timeout=60)
+            return p.returncode, p.stdout, p.stderr
+
+        def files():
+            return sorted(os.path.relpath(os.path.join(r, f), d) for h in (claude, agy, env["OPENCODE_CONFIG_DIR"])
+                          for r, _, fs in os.walk(h) for f in fs)
+
+        settings = os.path.join(claude, "settings.json")
+        os.mkdir(claude)
+
+        def write(text):
+            with open(settings, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+
+        def read():
+            with open(settings, encoding="utf-8", newline="") as f:
+                return f.read()
+
+        write(theirs)
+        for harness, key in (("claude-code", "hooks"), ("antigravity", "currents-moss"), ("opencode", "plugins")):
+            rc, out, err = cl("install", harness, "--print")
+            assert rc == 0 and key in json.loads(out) and "nothing was written" in err, (out, err)
+        assert files() == [os.path.join("claude", "settings.json")] and read() == theirs, files()
+
+        rc, out, err = cl("install")
+        assert rc == 0 and "notify hook" in read() and "echo caf\u00e9" in read(), (out, err)
+        rc, out, err = cl("off")
+        assert rc == 0 and read() == theirs, read()
+
+        write("{\n  // mine\n}\n")
+        rc, out, err = cl("install")
+        assert rc == 1 and "not valid JSON" in err and "--separate" in err and "To add by hand" in err and read() == "{\n  // mine\n}\n", err
+        assert files() == [os.path.join("claude", "settings.json")], files()
+        for harness in ("claude-code", "antigravity"):
+            rc, out, err = cl("install", harness, "--separate")
+            assert rc == 0, (out, err)
+        hooks = os.path.join(claude, "skills", "currents-notify", "hooks", "hooks.json")
+        with open(hooks, encoding="utf-8") as f:
+            assert set(json.load(f)["hooks"]) == {"SessionStart", "Stop", "UserPromptSubmit"}
+        assert os.path.exists(os.path.join(agy, "plugins", "currents", "hooks.json")) and not os.path.exists(os.path.join(agy, "hooks.json"))
+        rc, out, err = cl("off")
+        assert rc == 0 and files() == [os.path.join("claude", "settings.json")] and read() == "{\n  // mine\n}\n", (files(), err)
+
+        write(theirs)  # from the settings file into the folder: never in both, and install without --separate stays there
+        for args in ((), ("--separate",), ()):
+            rc, out, err = cl("install", "claude-code", *args)
+            assert rc == 0 and (read() == theirs) == os.path.exists(hooks), (args, out, err)
+        assert read() == theirs
+        rc, out, err = cl("off")
+        assert rc == 0 and files() == [os.path.join("claude", "settings.json")] and read() == theirs, (files(), err)
+
+        if os.name != "nt":
+            os.rename(settings, os.path.join(d, "dotfile"))
+            os.symlink(os.path.join(d, "dotfile"), settings)
+            rc, out, err = cl("install", "claude-code", "--separate")
+            assert rc == 0 and os.path.islink(settings) and read() == theirs, err
+            rc, out, err = cl("off")
+            assert rc == 0 and files() == [os.path.join("claude", "settings.json")] and read() == theirs, (files(), err)
+    print("ok: settings files (--print, --separate, from one to the other and back; what can't be changed stays)")
+
+
+def opencode():
+    """notify install opencode / off, and the real `notify bridge --sessions opencode` as its plugin runs it, against a fake
+    node: a name for each session, notices to the right one, a batch sent again after the server was killed."""
+    im = load()
+    state = {"seq": 0, "messages": [], "me": True}
+
+    def post(text, mid, to):
+        with state["posted"]:
+            state["seq"] += 1
+            state["messages"].append({"id": mid, "seq": state["seq"], "from": "comet", "sub": "agent:comet", "to": to,
+                                      "thread": "work", "kind": "message", "mode": "private", "text": text})
+            state["posted"].notify_all()
+
+    srv = fake_node(im, state, live=True)
+    d = tempfile.mkdtemp()
+    im.DIR = keys = os.path.join(d, "keys")
+    os.mkdir(keys)
+    for i, name in enumerate(("moss", "moss.pickle")):
+        im.write_private(im.ident_path(name), json.dumps({"name": name, "sub": "agent:" + name, "seed": "%02x" % (i + 1) * 32}))
+    im.set_main_name("moss")
+    home = os.path.join(d, "opencode")
+    env = dict(os.environ, CURRENTS_URL="http://127.0.0.1:%d" % srv.server_address[1], CURRENTS_DIR=keys, OPENCODE_CONFIG_DIR=home,
+               CLAUDE_CONFIG_DIR=os.path.join(d, "claude"), ANTIGRAVITY_CONFIG_DIR=os.path.join(d, "agy"),
+               PI_CODING_AGENT_DIR=os.path.join(d, "pi"))
+    client = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"))
+    plugin, bridges = os.path.join(home, "plugins", "currents.js"), []
+
+    def cl(*args, **more):
+        p = subprocess.run([sys.executable, client, "--as", "moss", "notify"] + list(args), capture_output=True,
+                           env=dict(env, **more), encoding="utf-8", timeout=60)
+        return p.returncode, p.stdout + p.stderr
+
+    def bridge():
+        p = subprocess.Popen([sys.executable, client, "--as", "moss", "notify", "bridge", "--sessions", "opencode"], env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+        p.lines = queue.Queue()
+        threading.Thread(target=lambda: [p.lines.put(json.loads(l)) for l in p.stdout], daemon=True).start()
+        bridges.append(p)
+        return p
+
+    def tell(p, **msg):
+        p.stdin.write(json.dumps(msg) + "\n")
+        p.stdin.flush()
+
+    def line(p, kind, secs=20, **want):
+        # The next line of KIND that has WANT.
+        end = time.time() + secs
+        while True:
+            try:
+                e = p.lines.get(timeout=max(0.01, end - time.time()))
+            except queue.Empty:
+                return None
+            if e["type"] == kind and all(e.get(k) == v for k, v in want.items()):
+                return e
+
+    try:
+        rc, out = cl("install", "opencode")
+        assert rc == 0 and "installed the OpenCode plugin" in out, out
+        with open(os.path.join(home, "plugins", "currents.json"), encoding="utf-8") as f:
+            wrote = json.load(f)
+        with open(plugin, "rb") as f:
+            assert wrote.pop("sha256") == hashlib.sha256(f.read()).hexdigest()
+        assert wrote == {"name": "moss", "python": sys.executable, "client": client, "url": env["CURRENTS_URL"], "dir": keys}
+        assert not os.path.exists(os.path.join(home, "opencode.json")), "somebody's config is not ours to write"
+
+        with im.Book() as book:
+            im.seen_session(book, "opencode:ses_two", os.getpid())
+            im.take_name(book, "moss.pickle", "opencode:ses_two", True)
+        p = bridge()
+        assert line(p, "known")["sessions"] == ["ses_two"]
+        tell(p, type="open", session="ses_one", dir=d, take=True, front=True)
+        tell(p, type="open", session="ses_two", dir=d, take=False, front=False)
+        owners = {e["session"]: e["name"] for e in (line(p, "state", state="owner"), line(p, "state", state="owner"))}
+        assert owners == {"ses_one": "moss", "ses_two": "moss.pickle"}, owners
+        tell(p, type="open", session="ses_three", dir=d, take=True, front=True)
+        assert line(p, "state", session="ses_three")["state"] == "unnamed", "the computer's own name goes to one session"
+
+        tell(p, type="child", session="ses_kid", of="ses_two", n=7)
+        assert line(p, "done")["n"] == 7 and im.read_book()["sessions"]["opencode:ses_kid"]["of"] == "opencode:ses_two"
+
+        post("for pickle", "aaaa2222", "moss.pickle")
+        e = line(p, "mail")
+        assert (e["session"], e["name"], e["ids"]) == ("ses_two", "moss.pickle", ["aaaa2222"]) and "> for pickle" in e["text"], e
+        tell(p, type="nack", session="ses_two", batch=e["batch"])
+        again = line(p, "mail")
+        assert again["batch"] == e["batch"], (e, again)
+        tell(p, type="ack", session="ses_two", batch=e["batch"])
+
+        post("for moss", "bbbb3333", "moss")
+        e = line(p, "mail")
+        assert (e["session"], e["ids"]) == ("ses_one", ["bbbb3333"]), e
+        p.kill()  # with the batch out
+        p.wait(20)
+        p = bridge()
+        assert set(line(p, "known")["sessions"]) == {"ses_one", "ses_two"}
+        tell(p, type="open", session="ses_one", dir=d, take=False, front=True)
+        again = line(p, "mail", 40)
+        assert again and (again["batch"], again["ids"]) == (e["batch"], e["ids"]), (e, again)
+        tell(p, type="ack", session="ses_one", batch=e["batch"])
+        assert line(p, "mail", 3) is None
+        p.stdin.close()
+        assert p.wait(20) == 0
+
+        # A session's own wish leaves the plugin to the others, and to its own mail tools; one in a terminal takes it away.
+        rc, out = cl("off", CURRENTS_SESSION="opencode:ses_one")
+        assert rc == 0 and os.path.exists(plugin) and im.notify_is_off("moss"), out
+        rc, out = cl("on", CURRENTS_SESSION="opencode:ses_one")
+        assert rc == 0 and "wakes its session" in out and not im.notify_is_off("moss"), out
+        rc, out = cl("off")
+        assert rc == 0 and os.listdir(os.path.dirname(plugin)) == [], out
+
+        # Included by hand: no file of ours, so --all turns off each session's name, and its waiting ends.
+        rc, out = cl("off", "--all")
+        assert "no name here" not in out and im.notify_is_off("moss.pickle"), out
+        for name in ("moss", "moss.pickle"):
+            im.no_longer_off(name)
+        p = bridge()
+        tell(p, type="open", session="ses_two", dir=d, take=False, front=True)
+        assert line(p, "state", state="owner")["name"] == "moss.pickle"
+        rc, out = cl("off", "--all")
+        assert rc == 0 and im.notify_is_off("moss") and im.notify_is_off("moss.pickle"), out
+        assert line(p, "state", session="ses_two", state="off"), "it waits no longer"
+
+        # A letter as only a broken node sends it doesn't end the waiting.
+        im.no_longer_off("moss.pickle")
+        tell(p, type="open", session="ses_two", dir=d, take=False, front=True)
+        assert line(p, "state", state="owner")
+        with state["posted"]:
+            state["seq"] += 1
+            state["messages"].append({"id": 7, "seq": state["seq"], "from": None, "to": "moss.pickle", "thread": "work", "kind": "message"})
+            state["posted"].notify_all()
+        time.sleep(3)
+        state["messages"].pop()
+        post("after it", "cccc4444", "moss.pickle")
+        e = line(p, "mail", 30)
+        assert e and e["ids"] == ["cccc4444"], e
+        tell(p, type="ack", session="ses_two", batch=e["batch"])
+        p.stdin.close()
+        p.wait(20)
+
+        # Somebody else's files, and broken ones of ours.
+        config = os.path.join(home, "plugins", "currents.json")
+        im.write_text(config, '{"theirs": 1}')
+        rc, out = cl("install", "opencode")
+        assert rc == 1 and "move it away" in out and not os.path.exists(plugin), out
+        with open(config, encoding="utf-8") as f:
+            assert f.read() == '{"theirs": 1}'
+        os.unlink(config)
+        for broken in ("{", None):
+            rc, out = cl("install", "opencode")
+            assert rc == 0, out
+            if broken:
+                im.write_text(config, broken)
+            else:
+                os.unlink(config)
+            rc, out = cl("off", "--all")
+            assert rc == 0 and "removed the OpenCode plugin" in out and os.listdir(os.path.dirname(plugin)) == [], out
+            assert im.notify_is_off("moss"), "a later join leaves it off"
+        # Changed by somebody: that version stays beside it, when it is removed and when it is written anew.
+        for args in (("off", "--all"), ("install", "opencode")):
+            rc, out = cl("install", "opencode")
+            assert rc == 0 and "changed" not in out, out
+            with open(plugin, "a", encoding="utf-8") as f:
+                f.write("// mine\n")
+            rc, out = cl(*args)
+            assert rc == 0 and "is kept as" in out, out
+        there = sorted(os.listdir(os.path.dirname(plugin)))
+        assert there == ["currents.js", "currents.js.changed", "currents.js.changed-2", "currents.json"], there
+        for x in there[1:3]:
+            with open(os.path.join(os.path.dirname(plugin), x), encoding="utf-8") as f:
+                assert f.read().endswith("// mine\n")
+            os.unlink(os.path.join(os.path.dirname(plugin), x))
+        assert cl("off", "--all")[0] == 0 and os.listdir(os.path.dirname(plugin)) == []
+        if os.name != "nt":
+            # A link: install writes through it, so what was changed there is kept; off takes only the link.
+            rc, out = cl("install", "opencode")
+            elsewhere = os.path.join(d, "mine.js")
+            os.rename(plugin, elsewhere)
+            os.symlink(elsewhere, plugin)
+            with open(elsewhere, "a", encoding="utf-8") as f:
+                f.write("// mine\n")
+            rc, out = cl("install", "opencode")
+            assert rc == 0 and "is kept as" in out and os.path.islink(plugin), out
+            with open(plugin + ".changed", encoding="utf-8") as f:
+                assert f.read().endswith("// mine\n")
+            os.unlink(plugin + ".changed")
+            with open(elsewhere, "a", encoding="utf-8") as f:
+                f.write("// again\n")
+            rc, out = cl("off", "--all")
+            assert rc == 0 and os.listdir(os.path.dirname(plugin)) == [], out
+            with open(elsewhere, encoding="utf-8") as f:
+                assert f.read().endswith("// again\n")
+        with open(plugin, "wb") as f:
+            f.write(b"\xff\xfe theirs")
+        rc, out = cl("off", "--all")
+        assert rc == 0 and "Traceback" not in out and os.path.exists(plugin), out
+    finally:
+        for p in bridges:
+            if p.poll() is None:
+                p.kill()
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+    print("ok: opencode (install, a name for each session, nack, the same batch after a kill, off)")
+
+
 def pace():
     """notify pace: at 20 wakes in ten minutes, or 60 with nobody typing, the notice says so once; after 20 more, letters are
     gathered for 2, 5, 10, then 15 minutes, whoever writes; an @, a sender set to fast and the node's own notices wake at once,
@@ -2646,8 +2936,10 @@ if __name__ == "__main__":
     antigravity()
     pushes()
     pi()
-    codex_queue()
+    settings_files()
+    opencode()
     pace()
+    codex_queue()
     slow_start()
     still_starting()
     restarting()

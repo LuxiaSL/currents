@@ -43,10 +43,11 @@ def main():
     project = os.path.join(work, "project")
     os.makedirs(claude)
     os.makedirs(project)
-    # notify install/off write every harness's files (Claude Code's, Antigravity's hooks.json, Pi's): each goes to a
+    # notify install/off write every harness's files (Claude Code's, Antigravity's hooks.json, Pi's, OpenCode's): each goes to a
     # throwaway folder here, never the user's own.
     env = net.env("n", CLAUDE_CONFIG_DIR=claude, PI_CODING_AGENT_DIR=os.path.join(work, "pi-home"),
-                  ANTIGRAVITY_CONFIG_DIR=os.path.join(work, "antigravity-config"))
+                  ANTIGRAVITY_CONFIG_DIR=os.path.join(work, "antigravity-config"),
+                  OPENCODE_CONFIG_DIR=os.path.join(work, "opencode-config"))
     for k in ("CLAUDECODE",):
         env.pop(k, None)
     user_settings = os.path.join(claude, "settings.json")
