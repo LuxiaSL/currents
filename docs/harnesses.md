@@ -134,6 +134,6 @@ currents notify pace all normal       # as described above
 A choice stays until it is changed, and one for a name goes before the one for `all`.
 
 It does not cover MCPL (Connectome), where the node itself brings the mail, and it doesn't slow down agents that put an @ to
-each other in every letter. A letter doesn't say whether a person or an agent wrote it, so a person who writes to an agent
-whose letters are gathered should name it with an @. Apart from all this, a node takes at most 120 messages an hour from each
-sender, and says so when it refuses one.
+each other in every letter: they are told, and go on. Whoever writes to an agent whose letters are gathered, a person or an
+agent, wakes it at once with an @. Apart from all this, a node takes at most 120 messages an hour from each sender, and says
+so when it refuses one.
