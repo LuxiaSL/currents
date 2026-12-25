@@ -12,8 +12,9 @@ then fail, which shows that it measures something.
 
 Only for a throwaway machine (GitHub's runners), with `codex` on PATH: it uses the real home folder, the usual port and
 Codex's one background server per user, so it would meddle with the Currents and the Codex of whoever runs it elsewhere.
-On Windows it needs pywinpty. There the letter comes as a line with the command that shows it, by `codex queue`; Codex runs no
-background server for an administrator, which the runner is, so that part is left out.
+On Windows it needs pywinpty. There the letter comes as a line with the command that shows it, by `codex queue`. The stand-in
+model runs that command itself, where a real one would let Codex's shell do it: whether Codex asks its user before that is
+not tested. Codex runs no background server for an administrator, which the runner is, so stopping it is left out.
 """
 import json
 import os
@@ -96,9 +97,10 @@ class Model(BaseHTTPRequestHandler):
                 call = None
             elif i.get("role") == "user":
                 said = words(i.get("content"))
+                said += "".join("\n" + letter_by(c) for c in READ_BY.findall(said))
                 m = re.fullmatch(r"CALL (\w+) (\{.*\})\s*", said) or re.search(r"^> CALL (\w+) (\{.*\})$", said, re.M)
                 if m:  # THIS is the letter with the line: its id is above it
-                    ids = re.findall(r"\b(\w{8}) from alice\.writer ", said[:m.start()])
+                    ids = re.findall(r"^\W*(\w{8}) (?:\S+Z .*)?from alice\.writer ", said[:m.start()], re.M)
                     call = m[1], m[2].replace("THIS", ids[-1] if ids else "THIS")
         text = words([i.get("content") if "content" in i else i.get("output") for i in items])
         asked.append({"thread": self.headers.get("thread-id"), "text": text})
@@ -122,19 +124,22 @@ class Model(BaseHTTPRequestHandler):
         self.out("".join("event: %s\ndata: %s\n\n" % (n, json.dumps(dict(d, type=n))) for n, d in events).encode(), "text/event-stream")
 
 
-shown_by = {}  # a wake's read command, and what it printed
+READ_BY = re.compile(r"^\[Currents\] .* with: (.+ read --batch [0-9a-f]{16})$", re.M)
+shown_by, one_reads = {}, threading.Lock()  # a wake's read command, and what it printed
+
+
+def letter_by(command):
+    with one_reads:
+        if command not in shown_by:
+            shown_by[command] = run(*command.split())[1]
+        return shown_by[command]
 
 
 def threads_with(word):
     """The threads that were given the letter WORD: itself, or on Windows the command that shows it, which is run."""
     got = set()
     for a in list(asked):
-        for command in re.findall(r"^\[Currents\] .* with: (.+ read --batch [0-9a-f]{16})$", a["text"], re.M):
-            if command not in shown_by:
-                shown_by[command] = run(*command.split())[1]
-            if word in shown_by[command]:
-                got.add(a["thread"])
-        if word in a["text"]:
+        if word in a["text"] or any(word in letter_by(c) for c in READ_BY.findall(a["text"])):
             got.add(a["thread"])
     return got
 
@@ -285,9 +290,13 @@ def wakes(dist, off):
     time.sleep(8)
     check("and only that", threads_with(word) == {second} and word not in one.shown(), threads_with(word))
 
-    if WINDOWS:
-        return
+    if not WINDOWS:
+        server_away(one, first, letter)
+    answers(one, first, letter)
 
+
+def server_away(one, first, letter):
+    """Codex's background server is stopped and started again."""
     rc, out = run("codex", "app-server", "daemon", "stop")
     check("the background server is stopped", rc == 0, out)
     rc, out = run(CURRENTS, "notify", "status")
@@ -304,7 +313,6 @@ def wakes(dist, off):
     check("which the open window shows again", until(lambda: word in one.shown(), 20), one.shown()[-900:])
     time.sleep(5)
     check("again only that thread", threads_with(word) == {first}, threads_with(word))
-    answers(one, first, letter)
 
 
 def answers(one, first, letter):
