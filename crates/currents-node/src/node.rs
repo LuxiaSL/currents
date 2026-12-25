@@ -3340,10 +3340,11 @@ impl Node {
         out.join("\n\n")
     }
 
-    /// This host's name for the node that wrote an envelope (its trust file entry), else its key's start.
+    /// This host's name for the node that wrote an envelope (its trust file entry), else its key's start. An inviter chose
+    /// it for its own node, so it stands in notices as `shown_name`.
     pub fn host_name(&self, key: &str) -> String {
         let named = parse_key(key).ok()
-            .and_then(|k| self.members.read().unwrap().node_by_key(&k).map(|n| n.name.clone()));
+            .and_then(|k| self.members.read().unwrap().node_by_key(&k).map(|n| shown_name(&n.name)));
         named.unwrap_or_else(|| format!("unknown node {}", key.chars().take(16).collect::<String>()))
     }
 
