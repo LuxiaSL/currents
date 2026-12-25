@@ -735,6 +735,9 @@ struct SyncProto {
     /// Who asked what, by the first word of the question.
     #[cfg(test)]
     asked: Arc<std::sync::Mutex<Vec<(usize, String)>>>,
+    /// On this connection nothing is answered, as if its packets were lost.
+    #[cfg(test)]
+    silent: Arc<AtomicU64>,
 }
 
 /// The one connection that stays open between a guest's node and the node that invited it, by peer. The guest's node
@@ -779,7 +782,7 @@ const PEER_ANSWERS: usize = crate::store::READERS / 2;
 impl SyncProto {
     fn new(node: Arc<Node>) -> Self {
         SyncProto { node, slots: Arc::new(tokio::sync::Semaphore::new(PEER_ANSWERS)), lines: Lines::default(),
-                    #[cfg(test)] asked: Default::default() }
+                    #[cfg(test)] asked: Default::default(), #[cfg(test)] silent: Default::default() }
     }
 
     async fn answer(&self, peer: [u8; 32], req: Vec<u8>) -> Result<Vec<u8>> {
@@ -814,6 +817,8 @@ impl SyncProto {
             }
             let req = tokio::time::timeout(Duration::from_secs(30), recv.read_to_end(MAX_REQ)).await
                 .map_err(AcceptError::from_err)?.map_err(AcceptError::from_err)?;
+            #[cfg(test)]
+            if self.silent.load(Relaxed) == conn.stable_id() as u64 { conn.closed().await; return Ok(()); }
             #[cfg(test)]
             if let Ok((_, req)) = serde_json::from_slice::<(String, Req)>(&req) {
                 let word = format!("{req:?}").split(|c: char| !c.is_alphanumeric()).next().unwrap().to_string();
@@ -1820,18 +1825,30 @@ impl Ctx {
                 }
             }
         }
+        // The first question on the open connection, too, waits no longer than that: a peer that says over a new connection
+        // that it has something may have lost this one.
+        let mut first = None;
+        if let Some(conn) = open {
+            let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
+            match tokio::time::timeout(LINE_WAIT, call(&conn, &network, &ask)).await {
+                Ok(Ok(trust)) => first = Some((conn, trust, had)),
+                _ => {
+                    tracing::debug!("the open connection to {} is of no use", peer.fmt_short());
+                    lines.end(&conn);
+                }
+            }
+        }
         let opened;
-        let conn = match open {
-            Some(conn) => conn,
+        let (conn, mut trust, had) = match first {
+            Some(first) => first,
             None => {
                 let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN))
                     .await.context("connect timed out")??;
-                opened = Opened(conn.clone(), lines.clone());
-                opened.0.clone()
+                opened = Opened(conn, lines.clone());
+                let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
+                (opened.0.clone(), call(&opened.0, &network, &ask).await?, had)
             }
         };
-        let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
-        let mut trust = call(&conn, &network, &ask).await?;
         // Of a guest's node and its inviting node, the guest's keeps the connection.
         let (scoped_here, scoped_there) = (node.members.read().unwrap().is_scoped(peer.as_bytes()), trust.can("scoped", currents_core::now_millis()));
         let (seen, keeps) = (trust.seen.take().filter(|_| scoped_here || scoped_there), scoped_there && !scoped_here);
@@ -3812,12 +3829,12 @@ mod tests {
         let at_c = currents_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: currents_core::b64u(&currents_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
             nodes: [(&a, "dana"), (&c, "cara")].map(|(s, name)| NodeEntry {
-                name: format!("{name}-host"), key: fmt_key(&s.public()), addrs: vec![free_udp()], names: vec![name.into()] }).to_vec(),
+                name: format!("{name}-host"), key: fmt_key(&s.public()), addrs: vec![free_udp()], names: if name == "dana" { vec![name.into(), "dora".into()] } else { vec![name.into()] } }).to_vec(),
         };
         let mut at_a = at_c.clone();
-        at_a.scoped = vec![currents_core::ScopedNode { key: fmt_key(&c.public()), share: vec!["dana".into()] }];
+        at_a.scoped = vec![currents_core::ScopedNode { key: fmt_key(&c.public()), share: vec!["dana".into(), "dora".into()] }];
         let nodes = stopped(&[at_a, at_c], &[a.clone(), c.clone()], &[])?;
-        let ([dana], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
+        let ([dana, dora], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana", "dora"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
         let (addr, cfg) = (nodes[1].1, nodes[1].2.clone());
         let mut nodes = running(nodes).await?;
         let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
@@ -3845,6 +3862,17 @@ mod tests {
         net_a.sync.asked.lock().unwrap().clear();
         until("quiet on another connection", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         assert!(net_a.sync.asked.lock().unwrap().iter().any(|(_, what)| what == "Days"));
+        // It falls silent without being closed: whoever has a letter says so over another one, and it is asked for there.
+        for (net, from, to, who, whom) in [(&net_a, &na, &nc, &dora, "cara"), (&net_c, &nc, &na, &cara, "dora")] {
+            let line = net.sync.lines.get(&if std::ptr::eq(net, &net_a) { net_c.endpoint.id() } else { net_a.endpoint.id() }).unwrap().stable_id();
+            net.sync.silent.store(line as u64, Relaxed);
+            let letter = from.post(who, &serde_json::json!({ "to": whom, "mode": "private", "text": "y" })).unwrap().row.env_id.clone();
+            let began = std::time::Instant::now();
+            until("the letter came past the silent connection", || to.store.has(&letter).unwrap()).await;
+            assert!(began.elapsed() < Duration::from_secs(25), "{:?}", began.elapsed());
+            net.sync.silent.store(0, Relaxed);
+            until("quiet after the silence", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
+        }
         // The guest's node starts again.
         net_c.shutdown().await?;
         net_a.sync.asked.lock().unwrap().clear();
