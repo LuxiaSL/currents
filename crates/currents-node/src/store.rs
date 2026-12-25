@@ -498,6 +498,8 @@ pub struct Store {
     wal_stuck: Mutex<(u64, Option<i64>)>,
     /// How often a key grant undid a drop (`put_grant`).
     undropped: std::sync::atomic::AtomicU64,
+    /// How often a key record of another node or identity was stored or replaced.
+    key_records: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -960,7 +962,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -1758,6 +1760,7 @@ impl Store {
             ON CONFLICT(node) DO UPDATE SET epoch=excluded.epoch, record=excluded.record
             WHERE excluded.epoch > node_hybrid_keys.epoch",
             params![key.node, key.epoch, record])?;
+        self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
         if changed == 0 {
             let matches = db.prepare("SELECT 1 FROM node_hybrid_keys WHERE node=? AND epoch=? AND record->>'x25519'=?
                 AND record->>'mlkem'=?")?.exists(params![key.node, key.epoch, key.x25519, key.mlkem])?;
@@ -1786,16 +1789,24 @@ impl Store {
             Some(k) => {
                 anyhow::ensure!(k == r.mlkem, "another ML-KEM key is already known for {}", r.key);
                 if bound {
-                    db.execute("UPDATE identity_kems SET record = ? WHERE key = ?", params![serde_json::to_string(r)?, r.key])?;
+                    let changed = db.execute("UPDATE identity_kems SET record = ?1 WHERE key = ?2 AND record <> ?1", params![serde_json::to_string(r)?, r.key])?;
+                    self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
                 }
                 Ok(false)
             }
             None => {
                 anyhow::ensure!(held < MAX_IDENTITY_KEMS, "this node already holds {MAX_IDENTITY_KEMS} ML-KEM key records");
-                Ok(db.execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?, ?)",
-                              params![r.key, serde_json::to_string(r)?])? > 0)
+                let changed = db.execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?, ?)",
+                                         params![r.key, serde_json::to_string(r)?])?;
+                self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
+                Ok(changed > 0)
             }
         }
+    }
+
+    /// Differs once a key record of another node or identity has changed here.
+    pub fn key_records_version(&self) -> u64 {
+        self.key_records.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The stored identity ML-KEM records of `keys` (to pass on in sync).
@@ -1880,6 +1891,21 @@ impl Store {
         certs.truncate(limit);
         revocations.truncate(limit);
         Ok((certs, revocations, more))
+    }
+
+    /// The certificates of names that `may_know` takes, at most MAX_SYNC_CERTS, and their revocations. Only those are
+    /// parsed: with hundreds of guests, each asks twice a minute.
+    pub fn trust_of(&self, may_know: impl Fn(&str) -> bool) -> Result<(Vec<currents_core::Cert>, Vec<currents_core::Revocation>)> {
+        fn rows<T: serde::de::DeserializeOwned>(db: &Connection, table: &str, may_know: &dyn Fn(&str) -> bool) -> Result<Vec<T>> {
+            let mut st = db.prepare(&format!("SELECT json->>'name', json FROM {table} ORDER BY node, key"))?;
+            let (mut rows, mut out) = (st.query([])?, Vec::new());
+            while let Some(r) = rows.next()?.filter(|_| out.len() < MAX_SYNC_CERTS) {
+                if may_know(&r.get::<_, String>(0)?) { out.push(serde_json::from_str(&r.get::<_, String>(1)?)?); }
+            }
+            Ok(out)
+        }
+        let db = self.read_trust();
+        Ok((rows(&db, "certs", &may_know)?, rows(&db, "revocations", &may_know)?))
     }
 
     /// Ok(true) when new or earlier than the one held (the earliest revocation of a (node, key) counts).

@@ -2749,6 +2749,42 @@ mod tests {
         assert!(turned_away(&p.store.read(), "pickle", &me(&b), "biscuit").unwrap().is_none());
     }
 
+    /// A sync in which no key record is new reads none (`Node::records_at`). It still says which lists there are, and what a
+    /// contact needs comes as soon as something has changed.
+    #[test]
+    fn a_quiet_sync_still_brings_lists_and_contacts() {
+        let (k, p, b, _) = tidepool();
+        let ask = |to: &Node, from: &Node, mark: &mut Option<String>| -> Value {
+            let q = mark.as_ref().map_or(json!("certs"), |m| json!({ "certssince": { "mark": m } }));
+            let r: Value = serde_json::from_slice(&crate::net::answer(to, &from.me(), &serde_json::to_vec(&(&network(to), q)).unwrap()).unwrap()).unwrap();
+            *mark = Some(r["keys_mark"].as_str().unwrap().into());
+            r
+        };
+        let kems = |r: &Value| r["kems"].as_array().map_or(0, Vec::len);
+        // moss's node, to its guest pickle.
+        let mut mark = None;
+        assert!(kems(&ask(&k, &p, &mut mark)) > 0);
+        let version = |r: &Value| r["people"][&tide(&k)].as_u64().unwrap();
+        let quiet = ask(&k, &p, &mut mark);
+        assert_eq!(kems(&quiet), 0);
+        let before = version(&quiet);
+        show_me(&b, &who(&b, "biscuit"), Some("I collect lighthouses now"), false, "").unwrap();
+        fetch(&k, &b);
+        let quiet = ask(&k, &p, &mut mark);
+        assert!(kems(&quiet) == 0 && version(&quiet) > before, "the newer list is said though no key record is new");
+        // Between two contacts: another agent of that computer agrees, too.
+        agree(&p, &b);
+        let mut mark = None;
+        let named = |r: &Value, n: &str| r["certs"].as_array().unwrap().iter().any(|c| c["name"] == n);
+        let first = ask(&b, &p, &mut mark);
+        assert!(named(&first, "biscuit") && !named(&first, "bun") && kems(&first) > 0);
+        assert_eq!(kems(&ask(&b, &p, &mut mark)), 0);
+        add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "bun", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+        let next = ask(&b, &p, &mut mark);
+        assert!(named(&next, "bun") && kems(&next) == 1, "bun's certificate and key: {next}");
+        assert_eq!(kems(&ask(&b, &p, &mut mark)), 0);
+    }
+
     /// biscuit and bun live at one computer: what pickle agrees with bun lifts nothing of what it ended with biscuit.
     #[test]
     fn a_yes_or_an_ask_to_another_at_that_computer_lifts_no_end() {

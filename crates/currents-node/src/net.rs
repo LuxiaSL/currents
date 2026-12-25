@@ -669,13 +669,15 @@ fn broke_off(e: &anyhow::Error) -> crate::invite::Outcome {
     crate::invite::Outcome::Unreachable("the connection failed; the node's log says more".into())
 }
 
-/// Presents `reply` to the inviting node `to` on JOIN_ALPN and returns its answer, or why there is none within `wait`.
+/// Presents `reply` to the inviting node `to` on JOIN_ALPN and returns its answer, or why there is none. `wait`: to reach it.
+/// `turn`: until it answers, once it was reached (when hundreds join at once, each waits its turn there).
 /// An inviting node with too many joins at once, or one whose answer was cut off, is asked again after a random time
 /// that grows; asking twice does no harm.
-pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, wait: Duration) -> crate::invite::Outcome {
+pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, wait: Duration, turn: Duration) -> crate::invite::Outcome {
     use crate::invite::Outcome;
+    let turn = turn.max(wait);
     // A node that was alone has no network yet.
-    *node.net_wanted.lock().unwrap() = Some(std::time::Instant::now() + JOIN_NET + wait);
+    *node.net_wanted.lock().unwrap() = Some(std::time::Instant::now() + JOIN_NET + turn);
     node.net_wake.notify_one();
     let up = async {
         loop {
@@ -703,11 +705,10 @@ pub async fn dial_join(node: &Node, to: &currents_core::NodeEntry, reply: &str, 
             most = (most + 500).min(3000);
         }
     };
-    match tokio::time::timeout(wait, tries).await {
-        Ok(o) => o,
-        Err(_) if reached.load(Relaxed) => Outcome::Busy(wait.as_secs()),
-        Err(_) => Outcome::Unreachable(format!("no answer within {} s", wait.as_secs())),
-    }
+    tokio::pin!(tries);
+    if let Ok(o) = tokio::time::timeout(wait, &mut tries).await { return o; }
+    if !reached.load(Relaxed) { return Outcome::Unreachable(format!("no answer within {} s", wait.as_secs())); }
+    tokio::time::timeout(turn - wait, tries).await.unwrap_or(Outcome::Busy(turn.as_secs()))
 }
 
 #[derive(Debug, Clone)]
@@ -804,17 +805,22 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             r.hybrid_key = node.hybrid_key_in_use();
             let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
             r.people = crate::people::versions_for(node, peer)?;
+            let mut at = Default::default();
             if let Some(scope) = &scope {
                 // Of the public keys, those it has use for.
                 let keys = node.keys_for(peer, scope)?;
-                r.kems = node.kem_records(Some(&keys));
-                let nodes: Vec<String> = keys.iter().map(currents_core::keys::fmt_key).collect();
-                r.hybrid_keys = node.store.peer_hybrid_keys(&nodes, epoch)?;
-                r.hybrid_keys.truncate(MAX_HYBRID_KEYS);
+                at = node.records_at(&keys, epoch);
+                if node.keys_given.lock().unwrap().has_all(peer, since.as_deref(), &at) {
+                    r.hybrid_key = None;
+                    r.keys_mark = since.clone();
+                } else {
+                    r.kems = node.kem_records(Some(&keys));
+                    let nodes: Vec<String> = keys.iter().map(currents_core::keys::fmt_key).collect();
+                    r.hybrid_keys = node.store.peer_hybrid_keys(&nodes, epoch)?;
+                    r.hybrid_keys.truncate(MAX_HYBRID_KEYS);
+                }
                 // Only the certificates of its own and its shared names, and their revocations; no key event logs.
-                let (certs, revocations, _) = node.store.sync_trust(None, 1 << 20)?;
-                r.certs = certs.into_iter().filter(|c| scope.may_know(&c.name)).take(crate::store::MAX_SYNC_CERTS).collect();
-                r.revocations = revocations.into_iter().filter(|v| scope.may_know(&v.name)).collect();
+                (r.certs, r.revocations) = node.store.trust_of(|name| scope.may_know(name))?;
             } else {
                 r.kems = node.kem_records(None);
                 r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
@@ -822,12 +828,13 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
                 let (kel, last, more) = node.store.kel_page(0)?;
                 (r.kel, r.kel_more) = (kel, more.then_some(last));
             }
-            let itself = currents_core::keys::fmt_key(peer);
-            r.kems.retain(|k| k.key != itself);
-            r.hybrid_keys.retain(|k| k.node != itself);
-            let mut given = node.keys_given.lock().unwrap();
-            given.keep_only(|k| node.members.read().unwrap().is_node(k));
-            r.keys_mark = Some(given.leave_new(peer, since.as_deref(), &mut r.hybrid_key, &mut r.hybrid_keys, &mut r.kems));
+            if r.keys_mark.is_none() {
+                let itself = currents_core::keys::fmt_key(peer);
+                r.kems.retain(|k| k.key != itself);
+                r.hybrid_keys.retain(|k| k.node != itself);
+                let mut given = node.keys_given.lock().unwrap();
+                r.keys_mark = Some(given.leave_new(peer, since.as_deref(), at, &mut r.hybrid_key, &mut r.hybrid_keys, &mut r.kems));
+            }
         }
         Req::Kel { after } => if scope.is_none() {
             let (kel, last, more) = node.store.kel_page(after)?;
@@ -1338,6 +1345,11 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             failed = true;
         }
     }
+    let before = had.and_then(|h| h.unknown);
+    let mark = trust.keys_mark.clone().filter(|m| m.len() <= 64);
+    if trust.hybrid_keys.is_empty() && trust.kems.is_empty() {
+        return mark.filter(|_| !failed).map(|mark| Had { mark, unknown: before });
+    }
     // Every six-hour record before any identity's: `Node::wrap_targets` relies on this order, so that a message written
     // meanwhile does not go to a node's long-lived key.
     let members = node.members.read().unwrap().clone();
@@ -1359,8 +1371,7 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
     }
     let kems = take_kems(node, &trust.kems, &peer.fmt_short().to_string());
     (failed, unknown) = (failed || kems.0, unknown || kems.1);
-    let before = had.and_then(|h| h.unknown);
-    let mark = trust.keys_mark.clone().filter(|m| !failed && m.len() <= 64)?;
+    let mark = mark.filter(|_| !failed)?;
     Some(Had { mark, unknown: before.or_else(|| unknown.then(|| key_records::known(&whom(node.known_identities(), &member_nodes)))) })
 }
 
@@ -1884,6 +1895,15 @@ impl Ctx {
 
 pub const TRUST_POLL: Duration = Duration::from_secs(1);
 
+/// Adopts RAW, read from the trust file at PATH; whether that changed anything. None: refused, but the file holds
+/// something else by now (this node writes it at every join, and adopts that itself), so the refusal says nothing about it.
+fn take_trust(path: &std::path::Path, raw: &[u8], node: &Node) -> Result<Option<bool>> {
+    match Config::parse_members(raw).and_then(|list| node.reload_members(&list)) {
+        Err(_) if std::fs::read(path).is_ok_and(|now| now != raw) => Ok(None),
+        r => r.map(Some),
+    }
+}
+
 /// Re-reads the trust file every TRUST_POLL and adopts a change (Node::reload_members wakes open sessions);
 /// `adopted` runs after each adopted change.
 pub async fn watch_trust_file(cfg: Config, node: Arc<Node>, adopted: impl Fn()) {
@@ -1910,13 +1930,14 @@ pub async fn watch_trust_file(cfg: Config, node: Arc<Node>, adopted: impl Fn()) 
             continue;
         }
         refused = false;
-        match block_in_place(|| Config::parse_members(&raw).and_then(|list| node.reload_members(&list))) {
-            Ok(true) => {
+        match block_in_place(|| take_trust(&cfg.members_file, &raw, &node)) {
+            Ok(None) => continue,
+            Ok(Some(true)) => {
                 // Held identities newly inside this node's names get their certificates now.
                 block_in_place(|| node.certify_identities());
                 adopted()
             }
-            Ok(false) => {}
+            Ok(Some(false)) => {}
             Err(e) => {
                 tracing::warn!("local trust file refused: {e:#}");
                 // A temporary database failure can clear while the file stays the same.
@@ -2641,16 +2662,25 @@ mod tests {
                 .accept(JOIN_ALPN, Trouble { proto: JoinProto::new(a.clone()), left: left.clone(), busy }).spawn();
             let to = entry(&a.seed, &ep);
             let (j, reply) = newcomer(&a, "moss").await?;
-            let Outcome::Answered(v) = dial_join(&j, &to, &reply, Duration::from_secs(60)).await else { panic!("busy {busy}: no answer") };
+            let Outcome::Answered(v) = dial_join(&j, &to, &reply, Duration::from_secs(60), Duration::ZERO).await else { panic!("busy {busy}: no answer") };
             assert_eq!(v["ok"], true, "{v}");
             assert_eq!(a.members.read().unwrap().nodes.len(), 2);
             if busy {
                 // Busy all the time: says so, and the same invite works afterwards.
                 let (j, reply) = newcomer(&a, "fern").await?;
                 left.store(1000, Relaxed);
-                assert!(matches!(dial_join(&j, &to, &reply, Duration::from_secs(3)).await, Outcome::Busy(3)));
+                assert!(matches!(dial_join(&j, &to, &reply, Duration::from_secs(1), Duration::from_secs(3)).await, Outcome::Busy(3)));
+                // Busy for longer than the time to reach it (each wait is half a second at least): the turn still comes.
+                let (k, reply_k) = newcomer(&a, "sorrel").await?;
+                left.store(4, Relaxed);
+                assert!(matches!(dial_join(&k, &to, &reply_k, Duration::from_secs(1), Duration::from_secs(60)).await, Outcome::Answered(v) if v["ok"] == true));
+                // One that is not there is not waited for longer.
+                let nobody = NodeEntry { key: fmt_key(&Seed::generate().public()), ..to.clone() };
+                let began = std::time::Instant::now();
+                assert!(matches!(dial_join(&j, &nobody, &reply, Duration::from_secs(1), Duration::from_secs(60)).await, Outcome::Unreachable(_)));
+                assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
                 left.store(0, Relaxed);
-                assert!(matches!(dial_join(&j, &to, &reply, Duration::from_secs(60)).await, Outcome::Answered(v) if v["ok"] == true));
+                assert!(matches!(dial_join(&j, &to, &reply, Duration::from_secs(60), Duration::ZERO).await, Outcome::Answered(v) if v["ok"] == true));
             }
             router.shutdown().await?;
         }
@@ -3071,6 +3101,34 @@ mod tests {
         *mac.keys_given.lock().unwrap() = Default::default();
         let (ask, again, _) = trust_from(&mac, &pod, &mut keys);
         assert!(matches!(ask, Req::CertsSince { .. }) && again.kems.iter().any(|k| k.key == fmt_key(&mac.me())));
+    }
+
+    /// The same for a guest, whose answer is told to be the old one without reading any record.
+    #[test]
+    fn a_guest_gets_only_the_key_records_it_lacks() {
+        use currents_core::node_key::{NodeHybridKey, ROTATION_MS};
+        let (mac, pod, _ops, _) = crate::node::tests::sealed_net();
+        mac.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = currents_core::now_millis().div_euclid(ROTATION_MS);
+        let mut keys = None;
+        assert!(records(&trust_from(&mac, &pod, &mut keys).1) >= 2);
+        trust_from(&mac, &pod, &mut keys);
+        for _ in 0..2 {
+            let (ask, idle, _) = trust_from(&mac, &pod, &mut keys);
+            assert!(matches!(ask, Req::CertsSince { .. }) && records(&idle) == 0 && idle.keys_mark.is_some());
+            assert!(idle.certs.iter().any(|c| c.name == "h.bob"), "the certificates come as before");
+        }
+        // This node's next six-hour key, and an agent the guest may now write to.
+        *mac.hybrid_key.write().unwrap() = Some(NodeHybridKey::issue(&mac.seed, &network, epoch, &Seed::generate()));
+        let (r, _) = asked(&mac, &pod, &Req::CertsSince { mark: keys.clone().unwrap().mark });
+        assert_eq!((records(&r), r.hybrid_key.is_some()), (1, true));
+        let new = Seed::generate();
+        mac.opts.identities.write().unwrap().push(("h.bob.tests".into(), new.clone()));
+        mac.certify_identities();
+        let (r, _) = asked(&mac, &pod, &Req::CertsSince { mark: r.keys_mark.unwrap() });
+        assert_eq!(r.kems.iter().map(|k| k.key.clone()).collect::<Vec<_>>(), [fmt_key(&new.public())]);
+        assert_eq!(records(&asked(&mac, &pod, &Req::CertsSince { mark: r.keys_mark.unwrap() }).0), 0);
     }
 
     /// Builds up to 0.5.2 ask `certs` and know neither the new question nor the mark.
@@ -3993,6 +4051,17 @@ mod tests {
         watcher.abort();
         let _ = watcher.await;
         assert_eq!(adopted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Read just before a join wrote the next one, which is in use by now: no refusal. The same in the file: refused.
+        let (old, new) = (serde_json::to_vec(&list(3, false)).unwrap(), serde_json::to_vec(&list(4, false)).unwrap());
+        std::fs::write(&file, &new).unwrap();
+        tokio::task::block_in_place(|| {
+            assert_eq!(take_trust(&file, &new, &node).unwrap(), Some(true));
+            assert_eq!(take_trust(&file, &old, &node).unwrap(), None);
+            for wrong in [&old[..], b"{"] {
+                std::fs::write(&file, wrong).unwrap();
+                assert!(take_trust(&file, wrong, &node).is_err());
+            }
+        });
         drop(node);
         std::fs::remove_dir_all(&dir).unwrap();
     }

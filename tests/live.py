@@ -462,7 +462,8 @@ def main():
         ha.call("live_write", text="second", **desk)
         ha.call("live_write", text="third", **desk)
         e2 = hb.told("> second\n> third")
-        check("the next push gathers what came and keeps its distance", e2 and e2["at"] - e["at"] > 1.9, "%s" % (e2 and e2["at"] - e["at"]))
+        # Two seconds apart at the node; when the first is handed over late here, less is measured. Without the pause it is near 0.
+        check("the next push gathers what came and keeps its distance", e2 and e2["at"] - e["at"] > 0.9, "%s" % (e2 and e2["at"] - e["at"]))
         out = hb.call("live_wake", pace=60, **desk)
         ha.call("live_write", text="no hurry", **desk)
         check("an agent chooses a slower pace", "At most once in 60 s" in out and not hb.told("> no hurry", 4), out)

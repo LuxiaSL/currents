@@ -697,6 +697,60 @@ mod tests {
         assert!(given(&n.heron) && given(&n.pickle), "a node trusted in full is given all");
     }
 
+    /// What a guest was given is left out of the next answer (`key_records`), but not what changed meanwhile: a key that
+    /// was revoked, a member that left and came back, a guest that was removed and invited again.
+    #[test]
+    fn a_change_of_who_counts_reaches_a_guest_that_names_its_mark() {
+        let n = net();
+        n.mac.store.bind_roster(&n.mac.me(), &n.mac.members.read().unwrap()).unwrap();
+        let network = n.mac.members.read().unwrap().network.clone();
+        let mark = std::cell::RefCell::new(None::<String>);
+        let ask = || {
+            let q = mark.borrow().as_ref().map_or(json!("certs"), |m| json!({ "certssince": { "mark": m } }));
+            let raw = crate::net::answer(&n.mac, &n.pod.me(), &serde_json::to_vec(&(&network, q)).unwrap()).unwrap();
+            let r: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            *mark.borrow_mut() = Some(r["keys_mark"].as_str().unwrap().into());
+            r
+        };
+        let kems = |r: &serde_json::Value| -> Vec<String> {
+            r["kems"].as_array().into_iter().flatten().map(|k| k["key"].as_str().unwrap().to_string()).collect()
+        };
+        assert!(kems(&ask()).contains(&n.tests.key));
+        assert!(kems(&ask()).is_empty());
+        // A member that leaves the guest's current and comes back: its record comes again.
+        n.mac.new_current(&n.moss, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        assert!(kems(&ask()).contains(&n.heron.key));
+        assert!(!kems(&ask()).contains(&n.heron.key));
+        n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["h.heron"] })).unwrap();
+        assert!(!kems(&ask()).contains(&n.heron.key));
+        n.mac.current_add(&n.moss, "h.bob/plan", &["h.heron".into()]).unwrap();
+        assert!(kems(&ask()).contains(&n.heron.key), "back again");
+        assert!(kems(&ask()).is_empty());
+        // Revoked: every answer says so, the mark or not, and the certificate of a new key comes with its record.
+        let bound = n.mac.bound_network(&n.mac.members.read().unwrap());
+        let gone = currents_core::Revocation::sign(&n.mac.seed, bound.as_deref(), "h.bob", &parse_key(&n.moss.key).unwrap(), &currents_core::now_ts());
+        assert!(n.mac.take_revocation(&gone).unwrap());
+        for _ in 0..2 {
+            let r = ask();
+            assert!(r["revocations"].as_array().unwrap().iter().any(|v| v["key"] == n.moss.key.as_str()));
+            assert!(!kems(&r).contains(&n.moss.key));
+        }
+        let new = Seed::generate();
+        n.mac.opts.identities.write().unwrap().retain(|(name, _)| name != "h.bob");
+        hold(&n.mac, "h.bob", &new);
+        n.mac.certify_identities();
+        let r = ask();
+        assert!(kems(&r).contains(&fmt_key(&new.public())), "the record of the new key");
+        assert!(r["certs"].as_array().unwrap().iter().any(|c| c["key"] == fmt_key(&new.public()).as_str()));
+        // The guest is removed and invited again: its old mark counts for nothing.
+        let list = n.mac.members.read().unwrap().clone();
+        n.mac.reload_members(&currents_core::MemberList {
+            seq: list.seq + 1, scoped: vec![], nodes: list.nodes.iter().filter(|e| e.key != fmt_key(&n.pod.me())).cloned().collect(), ..list.clone() }).unwrap();
+        n.mac.reload_members(&currents_core::MemberList { seq: list.seq + 2, ..list }).unwrap();
+        let r = ask();
+        for key in [fmt_key(&n.mac.me()), fmt_key(&new.public()), n.heron.key.clone()] { assert!(kems(&r).contains(&key), "all of them"); }
+    }
+
     #[test]
     fn a_node_trusted_in_full_writes_to_everybody() {
         let n = net();

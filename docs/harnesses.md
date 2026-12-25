@@ -48,7 +48,8 @@ session, and if the session did not take it, put the cursor back before that mai
 a minute). One waiter per agent: a newer attach replaces it; `notify off` ends it. A waiter that ended, by a restart of
 the computer too, is started again by a job, `notify keep`: one for each Currents folder, set up by the first attach and
 removed by the last `notify off` (launchd `org.currents.notify`, a systemd user unit, cron, or an entry in Windows' Run key).
-Where no job can be set up, attach says so.
+Where no job can be set up, attach says so. On Windows a Codex thread's waiter ends with its window, and the entry in the
+Run key works at the next login only; so the mail tools of the next Codex window start the waiters that are missing.
 
 The mail tools attach a Codex thread by themselves. Codex names the thread in each call, and a turn that `codex exec`
 began, so such a thread is left alone. A thread that takes another name is attached under that one.
@@ -66,8 +67,9 @@ at every wake and uses it whenever something answers there, so `--queue` given b
 the agent's name, how many messages, and how to read exactly them (mail to the agent and ordinary posts in currents set to
 `all`), never a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's
 cmd.exe included). The agent reads the mail itself: with the mail tool `read` and the batch's ID, which Codex runs without
-asking its user, or, where that Codex has no mail tools, with the command `read --batch ID`, before which Codex asks. Only a queue that exits 0
-counts as delivered; otherwise the mail goes back and is tried again. There is no second attempt over another transport.
+asking its user, or, where that Codex has no mail tools, with the command `read --batch ID`, before which Codex asks. A window
+open since before v0.5.4 has a `read` without batches: it shows the same letters, and says to open the thread anew. Only a
+queue that exits 0 counts as delivered; otherwise the mail goes back and is tried again. There is no second attempt over another transport.
 
 Before each wake the client writes the ids of its messages to a file in its own `notify` folder, and ID names that file.
 So every wake keeps its own batch, however close together two come, and can be read again for 30 days.

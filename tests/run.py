@@ -19,14 +19,14 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
           "start", "autostart", "invite", "people", "guest", "join_many", "hub_current", "added", "late_current", "privacy", "notify",
-          "api_guard", "gossip_churn", "receipts",
-          "readers", "kel", "identity", "mcpl_command", "live:1", "live:2", "private_talk", "quiet", "page", "ten_guests"]
+          "api_guard", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live:1", "live:2",
+          "private_talk", "quiet", "page", "ten_guests"]
 
 
 # About how many seconds each takes: the longest start first, and the parts take equally long. One that isn't here counts 60.
 SECONDS = {"people": 300, "live:1": 110, "live:2": 110, "names": 118, "big_files": 100, "network": 95, "receipts": 95, "gossip_churn": 92, "client": 92,
            "join_many": 90, "ten_guests": 120, "added": 90, "notify": 80, "two_nodes": 50, "current": 45, "waking": 45, "api_guard": 36,
-           "readers": 36, "invite": 30, "identity": 28, "hub_current": 22, "late_current": 17, "kel": 12, "mistakes": 10,
+           "readers": 36, "go_between": 45, "invite": 30, "identity": 28, "hub_current": 22, "late_current": 17, "kel": 12, "mistakes": 10,
            "start": 10, "privacy": 4, "mcpl_command": 2, "settings": 2}
 
 
