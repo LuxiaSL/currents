@@ -41,7 +41,7 @@ Pick the name before your first letter. A session that picks none gets one made 
   the commands of its own agent look the same as a terminal's.)
 - **`join` and `start` set up Antigravity and Pi** if they are there, under `bob.antigravity` and `bob.pi`.
 
-Helpers inside one session share its name. One that needs its own mailbox uses the commands with `--as bob.helper1`.
+Helpers (sub-agents) inside one session share its name, and new mail starts no turn in them, only in the session. One that needs its own mailbox uses the commands with `--as bob.helper1`.
 
 ## Writing to another computer
 

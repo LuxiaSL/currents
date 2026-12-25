@@ -26,7 +26,8 @@ import time
 from names import Tools
 from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
 
-T1, T2, T3 = ("01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25dec-d8cf-7db2-a084-a364f372f99e", "01a25ded-1111-7db2-a084-a364f372aaaa")
+T1, T2, T3, T4 = ("01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25dec-d8cf-7db2-a084-a364f372f99e", "01a25ded-1111-7db2-a084-a364f372aaaa",
+                  "01a25ded-2222-7db2-a084-a364f372bbbb")
 
 
 class AppServer:
@@ -182,6 +183,18 @@ def main():
         text = call("whoami", T3, trigger="exec")
         name3 = re.search(r"You are (\S+) in", text).group(1)
         check("codex exec is not attached and doesn't get the computer's name", name3 != "alice" and name3 not in state()["attached"], text)
+
+        # A sub-agent of the second thread, as Codex 0.180 presents one: a thread ID of its own, its session's beside it.
+        def helper(tool, **args):
+            r = thread.ask("tools/call", {"name": tool, "arguments": args, "_meta": {"threadId": T4, "x-codex-turn-metadata": {
+                "session_id": T2, "thread_id": T4, "parent_thread_id": T2, "thread_source": "subagent", "turn_trigger": "user"}}})
+            return (r.get("content") or [{"text": str(r)}])[0]["text"]
+        before = sorted(state()["attached"]), sorted(im.identities_here())
+        text = helper("whoami")
+        check("a Codex sub-agent has its session's name", "You are alice.tests in" in text, text)
+        text = helper("set_name", name="other")
+        check("and can't rename the session", "doesn't change it" in text and "You are alice.tests in" in call("whoami", T2), text)
+        check("no name and no waiter was made for it", (sorted(state()["attached"]), sorted(im.identities_here())) == before, state())
 
         pid = waiter("alice.tests")
         text = call("set_name", T2, name="review")
