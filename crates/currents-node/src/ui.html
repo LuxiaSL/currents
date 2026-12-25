@@ -500,7 +500,8 @@ function aim(chosen) {
   if (!V || !V.c || !S.loaded || (!chosen && V.c.ta.value.trim())) return;
   const c = V.c, open = meta().kind === 'open', name = currentName(meta());
   const picked = S.replyTo && S.msgs.find(m => m.id === S.replyTo);
-  const letters = open && !S.cur.includes('/') ? S.msgs.filter(letter) : [];
+  // Of kind letters: those that only have the name of a DM or a current, and stand beside it. Nothing is posted there.
+  const letters = meta().kind === 'letters' || (open && !S.cur.includes('/')) ? S.msgs.filter(letter) : [];
   const m = picked || letters.filter(x => !fromNode(x)).reduce((a, b) => (a && a.seq > b.seq ? a : b), null);
   const alone = m && letter(m), all = open && !alone, dead = m ? alone && fromNode(m) : letters.length > 0;
   V.aim = { reply_to: m ? m.id : undefined, open: all };

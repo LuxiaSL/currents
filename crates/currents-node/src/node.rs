@@ -1701,9 +1701,11 @@ impl Node {
     pub fn page_answer(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool) -> Result<Posted, ApiError> {
         let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
         // A post in a private current is private as well, but its answer belongs there (as in `channel_answer`).
-        let letter = match orig.as_ref().filter(|o| o.mode == "private" && o.thread == current) {
+        // A letter that only has the name of a DM or a current is shown beside it (`shown_in`), and answered there.
+        let letter = match orig.as_ref().filter(|o| o.mode == "private" && (o.thread == current || o.shown_in() == current)) {
             None => None,
-            Some(o) if o.current().is_none() => Some(o),
+            // Somebody can write in the thread "mail:NAME" itself: single letters there, too.
+            Some(o) if o.current().is_none() || crate::store::letters_of(current).is_some() => Some(o),
             Some(o) => {
                 let members = self.members.read().unwrap().clone();
                 (self.current_plan(current, &who.name, None, &members, &self.agents())?.mode != Mode::Private).then_some(o)
@@ -5049,10 +5051,31 @@ pub(crate) mod tests {
         assert_eq!((row.kind.as_str(), row.readers.as_deref()), ("mail", Some(",h.eve,h.finn,")));
         assert_eq!(texts(&finn, "mail:dm:dana+h.eve"), ["from h.finn", "yes"]);
 
+        // The browser view answers there too: whoever got the letter, and nobody of the DM or the current besides.
+        let id_of = |text: &str, id: &str| {
+            let rows = node.store.thread_causal(id, &eve, &q, 100).unwrap().0;
+            currents_core::short_id(&rows.into_iter().find(|r| r.text.as_deref() == Some(text)).unwrap().env_id)
+        };
+        node.post(&finn, &json!({ "to": "dana,h.eve", "thread": dm, "text": "to you two" })).unwrap();
+        node.send(&finn, &json!({ "to": "h.eve", "thread": "mail:h.eve/launch", "text": "straight there" })).unwrap();
+        for (id, text, to, readers) in [("mail:h.eve/launch", "straight there", "h.finn", ",h.eve,h.finn,"),
+                                        ("mail:dm:dana+h.eve", "from h.finn", "h.finn", ",h.eve,h.finn,"),
+                                        ("mail:dm:dana+h.eve", "to you two", "dana,h.finn", ",dana,h.eve,h.finn,"),
+                                        ("mail:h.eve/launch", "from h.finn", "h.finn", ",h.eve,h.finn,"),
+                                        ("mail:h.eve/launch", "from dana", "dana", ",dana,h.eve,")] {
+            let (letter, said) = (id_of(text, id), format!("page: {id} {text}"));
+            assert_eq!(status(node.page_answer(&eve, id, &said, Some(&letter), true)), 400);
+            let row = node.page_answer(&eve, id, &said, Some(&letter), false).unwrap().row;
+            assert_eq!((row.kind.as_str(), row.recipient.as_str(), row.readers.as_deref()), ("mail", to, Some(readers)), "{said}");
+            assert_eq!(row.shown_in(), id, "{said}");
+            assert!(!texts(&eve, id.strip_prefix("mail:").unwrap()).contains(&said));
+        }
+
         // Who joins the current later reads its posts, and not the letters that only have its name.
         node.current_add(&eve, plan, &["h.finn".to_string()]).unwrap();
         assert!(texts(&finn, plan).iter().any(|t| t.starts_with("created")));
-        assert_eq!(texts(&finn, "mail:h.eve/launch"), ["from h.finn"]);
+        assert_eq!(texts(&finn, "mail:h.eve/launch").into_iter().collect::<HashSet<_>>(), ["from h.finn", "straight there",
+            "page: mail:h.eve/launch from h.finn", "page: mail:h.eve/launch straight there"].map(String::from).into());
     }
 
     #[test]
