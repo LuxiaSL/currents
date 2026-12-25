@@ -29,13 +29,29 @@ fn next(count: u32, ran: Duration) -> u32 {
 /// Starts the program anew with the same arguments, folder and log. The mail store is whole at any moment. Uses
 /// nothing that a blocked thread could hold up, and returns only if it did not work. `ran`: how long it has run.
 pub fn now(why: &'static str, ran: Duration) {
-    let n = next(count(), ran);
+    again(next(count(), ran));
+}
+
+/// A program that was started anew and cannot start (a file that is being written, a port that is not free yet) has
+/// nobody who would start it a second time: it tries again by itself. Returns if it cannot.
+pub async fn after_failed_start(e: &anyhow::Error) {
+    tracing::error!("starting anew failed, next try in {} s: {e:#}", PAUSE.as_secs());
+    tokio::time::sleep(PAUSE).await;
+    again(count());
+}
+
+const PAUSE: Duration = Duration::from_secs(30);
+
+/// Replaces this program by a new one, the `n`th in a row.
+fn again(n: u32) {
     say(move || tracing::error!("the node hangs: {why}; starting the program anew"));
     let mut args = std::env::args_os();
     let first = args.next();
     let rest: Vec<OsString> = args.collect();
     // By the name it was started with first: after an update, the path of the running program is a deleted file.
-    for program in first.into_iter().chain(std::env::current_exe().ok().map(OsString::from)) {
+    // Linux can start even that one.
+    let running = cfg!(target_os = "linux").then(|| OsString::from("/proc/self/exe"));
+    for program in first.into_iter().chain(std::env::current_exe().ok().map(OsString::from)).chain(running) {
         let mut c = Command::new(&program);
         c.args(&rest).env(AFTER, n.to_string());
         let e = replace(c);

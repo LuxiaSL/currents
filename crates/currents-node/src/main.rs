@@ -18,7 +18,12 @@ const USAGE: &str = "usage:\n  currents-node run CONFIG.json\n  currents-node ke
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let out = match args.first().map(|s| s.as_str()) {
-        Some("run") if args.len() == 2 => return run(Path::new(&args[1])).await,
+        Some("run") if args.len() == 2 => {
+            let config = Path::new(&args[1]);
+            let done = run(config).await;
+            if let (Err(e), true) = (&done, restart::count() > 0 && config.exists()) { restart::after_failed_start(e).await; }
+            return done;
+        }
         Some("keygen") if args.len() == 2 => {
             let s = currents_core::keys::Seed::generate();
             config::write_seed(Path::new(&args[1]), &s)?;
