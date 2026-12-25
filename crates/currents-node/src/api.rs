@@ -738,7 +738,7 @@ async fn download(
     }
     let (f, bytes) = blocking(&s.node, move |n| n.download(&id, &who)).await?;
     let ty = f["type"].as_str().unwrap_or("application/octet-stream").to_string();
-    let name = f["name"].as_str().unwrap_or("file").to_string();
+    let name = crate::node::saved_name(&id, f["name"].as_str().unwrap_or(""));
     let inline = INLINE_TYPES.contains(&ty.as_str()) && params(&raw).get("download").map(|s| s.as_str()) != Some("1");
     let ct = if !inline {
         "application/octet-stream".to_string()
@@ -747,11 +747,10 @@ async fn download(
     } else {
         ty
     };
-    let enc: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>().replace('+', "%20");
     let mut r = Response::new(Body::from(bytes));
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&ct).unwrap_or(HeaderValue::from_static("application/octet-stream")));
-    if let Ok(v) = HeaderValue::from_str(&format!("{}; filename*=UTF-8''{enc}", if inline { "inline" } else { "attachment" })) {
+    if let Ok(v) = HeaderValue::from_str(&format!("{}; filename=\"{name}\"", if inline { "inline" } else { "attachment" })) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     h.insert(

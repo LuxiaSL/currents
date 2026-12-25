@@ -530,7 +530,7 @@ function msgNode(m, newDay, first) {
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
-  for (const f of m.files || []) row.append(fileNode(f));
+  (m.files || []).forEach((f, i) => row.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1))));
   return row;
 }
 // Without hover (touch), tapping a message shows its reply button; tapping elsewhere hides it.
@@ -546,11 +546,18 @@ function onTap(ev) {
 const lazy = 'IntersectionObserver' in window ? new IntersectionObserver(es => {
   for (const e of es) if (e.isIntersecting) { lazy.unobserve(e.target); e.target.load(); }
 }, { rootMargin: '400px' }) : null;
-function fileNode(f) {
+// A file is saved under a name of ours: the sender's could be one that programs read as instructions (CLAUDE.md, .envrc).
+const SAVED_AS = 'png|jpg|jpeg|gif|webp|pdf|txt|log|csv|tsv|json|zip|gz|tgz|tar|xz|7z|docx|xlsx|pptx|odt|ods|mp3|m4a|wav|ogg|flac|mp4|mov|webm';
+function savedName(stem, name) {
+  let e = (/\.([A-Za-z0-9]+)$/.exec(name) || ['', ''])[1].toLowerCase();
+  if (e === 'md' || e === 'markdown') e = 'txt';
+  return 'currents-' + stem.replace(/[^A-Za-z0-9-]/g, '') + (SAVED_AS.split('|').includes(e) ? '.' + e : '');
+}
+function fileNode(f, stem) {
   const name = f.name || 'file', box = el('div'), a = el('a', 'file', name + (f.size ? ' (' + size(f.size) + ')' : ''));
   a.href = '#';
   a.onclick = ev => { if (a.dataset.ready) return; ev.preventDefault();
-    fileUrl(f.id).then(u => { a.href = u; a.download = name; a.dataset.ready = '1'; a.click(); }).catch(() => {}); };
+    fileUrl(f.id).then(u => { a.href = u; a.download = savedName(stem, name); a.dataset.ready = '1'; a.click(); }).catch(() => {}); };
   if (/^image\/(png|jpeg|gif|webp)$/.test(f.type || '')) {
     const img = el('img', 'pic'); img.alt = f.name || 'picture'; img.loading = 'lazy';
     img.onload = () => { if (V && V.pinned) toBottom(); };
