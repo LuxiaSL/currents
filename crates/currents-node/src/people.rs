@@ -96,7 +96,7 @@ pub fn init(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS people_lost (grp TEXT NOT NULL, mark TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (grp, mark));
         CREATE TABLE IF NOT EXISTS people_gone (grp TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (grp, name));
         CREATE TABLE IF NOT EXISTS people_out (grp TEXT NOT NULL, node TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (grp, node, name));
-        CREATE TABLE IF NOT EXISTS people_members (grp TEXT NOT NULL, name TEXT NOT NULL, node TEXT NOT NULL, mark TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (grp, name));
+        CREATE TABLE IF NOT EXISTS people_members (grp TEXT NOT NULL, name TEXT NOT NULL, node TEXT NOT NULL, mark TEXT NOT NULL UNIQUE, since INTEGER NOT NULL, PRIMARY KEY (grp, name));
         CREATE TABLE IF NOT EXISTS people_offers (grp TEXT NOT NULL, me TEXT NOT NULL, yes INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL,
             at INTEGER NOT NULL, PRIMARY KEY (grp, me));
         CREATE TABLE IF NOT EXISTS people_cards (grp TEXT NOT NULL, me TEXT NOT NULL, card TEXT, acked INTEGER NOT NULL DEFAULT 0,
@@ -2910,6 +2910,43 @@ mod tests {
         for n in [&g, &p] { fetch(&k, n); }
         assert!(ask_to(&p, &g, Some(before.clone()), "gloom", "pickle").error.is_some() && pass(&g).marks != before.marks);
         assert_eq!(state(&ask_to(&p, &g, Some(pass(&g)), "gloom", "pickle")), "waiting");
+    }
+
+    /// zebra comes, and is put out before anybody but moss's node has a list with its mark.
+    #[test]
+    fn a_pass_newer_than_the_list_is_void_where_the_next_list_is() {
+        let (k, p, b, _) = tidepool();
+        let (id, seed) = (tide(&k), Seed::generate());
+        let z = node(&network(&k), &seed, &["zebra"], &[(&k.seed, &["moss"], false)]);
+        edit_trust(&k, |list, _, _| {
+            list.nodes.push(NodeEntry { name: "zebra".into(), key: me(&z), addrs: vec![], names: vec!["zebra".into()] });
+            list.scoped.push(ScopedNode { key: me(&z), share: vec![] });
+            Ok(())
+        }).unwrap();
+        show_me(&p, &who(&p, "pickle"), Some("I grow moss"), true, "").unwrap();
+        for n in [&p, &b] { fetch(&k, n); }
+        moss(&k, "add", "zebra");
+        fetch(&k, &z);
+        let old = pass(&z);
+        moss(&k, "remove", "zebra");
+        let news = |n: &Node| say_to(n, &z, Some(old.clone()), What::News { list: id.clone(), have: 0, cards: None });
+        let leave = |n: &Node, slot: &str| leave_raw(n, &z, Some(old.clone()), slot, &Left::issue(&z.seed, &network(&z), &me(&k), &now_ts(), b"{}").unwrap());
+        // biscuit's node has the new list.
+        fetch(&k, &b);
+        assert!(ask_to(&b, &z, Some(old.clone()), "zebra", "biscuit").error.is_some() && news(&b).error.is_some() && leave(&b, "s").error.is_some());
+        assert!(asks(&b.store.read(), "1 = 1", []).unwrap().is_empty());
+        // pickle's has not: there zebra still reads the list, leaves things for others, and gets the yes that everybody in the current gets.
+        assert!(news(&p).list.is_some());
+        assert_eq!((state(&leave(&p, "s")), state(&ask_to(&p, &z, Some(old.clone()), "zebra", "pickle"))), ("held", "yes"));
+        assert!(trusts(&p, &z));
+        // With the new list that contact ends, and the pass is void there too.
+        fetch(&k, &p);
+        assert!(!trusts(&p, &z) && news(&p).error.is_some() && leave(&p, "t").error.is_some());
+        assert!(ask_to(&p, &z, Some(old.clone()), "zebra", "pickle").error.is_some());
+        // Let in again, zebra has another mark.
+        moss(&k, "add", "zebra");
+        fetch(&k, &z);
+        assert_ne!(pass(&z).marks, old.marks);
     }
 
     #[test]

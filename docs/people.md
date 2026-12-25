@@ -69,7 +69,7 @@ it, and that somebody is told and decides. Mail between you and the one you put 
 ## What is stored and sent
 
 - **Pass.** The node of whoever made the current signs: this node key is in the current, with these names. Each name has a mark,
-  a random number made when it came into the current. A pass has no end date, so a computer that was off for months is still in.
+  128 random bits made when it came into the current, and used for no other name and no other current. A pass has no end date, so a computer that was off for months is still in.
 - **Card.** The name, the sentence, whether everyone may write, the time and, if its owner set one with `--listen`, the
   address, signed by the member's own node. Without a card nobody is in the list.
 - **List.** One for each current: all cards, and the marks of everybody in the current. The creator's node signs a version
@@ -93,10 +93,15 @@ it needs, so it does not learn whom else you write to.
   to the key of their node, and no later list changes it.
 - Everybody in the current can read the list and pass it on. Write nothing in your sentence that others should not
   know.
-- The marks tell how many are in the current, and how many come and go. They tell no names: neither of those who do not want
-  to be found nor of those put out.
+- The marks tell about how many are in the current, and how many come and go. They tell no names: neither of those who do not
+  want to be found nor of those put out. A list may also hold marks that belong to nobody, to hide the number. No version does
+  that yet, but every version takes such a list, so a program must not count members by the marks.
 - The first list comes from the creator's computer. While that is off, a newcomer who has no list yet finds nobody.
-- Somebody put out can still ask those whose computers have not got the new list yet. The creator's node signs its list anew
+- Somebody put out is out at each computer from the moment it has the new list, not before. Until then their pass still
+  works there: they can ask to write, get the yes of those who let everyone write to them, read the list that computer has, and
+  leave sealed things for others with it. With the new list, waiting asks and contacts that came from "everyone may write"
+  end; what somebody agreed to with an own yes stays. A computer that is on usually has the new list within minutes; one that is
+  off gets it when it is on again. The creator's node signs its list anew
   every week. A computer that has had none younger than 30 days takes no pass newer than its list and lets nobody in by itself: letters from those you know only
   through `--open` wait, new asks wait for your answer, and you are told.
 - An ask from somebody whose name your computer knows from another computer is not let in. You are told; they hear only that

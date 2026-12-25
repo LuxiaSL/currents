@@ -47,7 +47,8 @@ pub fn valid_list(list: &str) -> bool {
         && current.split_once('/').is_some_and(|(creator, n)| valid_name(creator) && name(n)))
 }
 
-/// A new mark (see `Pass`): random, so it tells nobody a name or a key.
+/// A new mark (see `Pass`): 128 bits from the system's random source, so it tells nobody a name or a key. Each is for one
+/// name in one current, once: a name that comes back gets another.
 pub fn new_mark() -> String {
     b64u(&crate::random_bytes::<16>())
 }
@@ -100,7 +101,8 @@ impl Pass {
     pub fn check(&self, network: &str) -> Result<()> {
         ensure!(valid_list(&self.list) && parse_key(&self.node).is_ok() && parse_ts(&self.ts).is_some()
                 && self.names.len() <= crate::members::MAX_NAMES && self.names.iter().all(|n| valid_name(n))
-                && self.marks.len() == self.names.len() && self.marks.iter().all(|m| valid_mark(m)), "malformed pass");
+                && self.marks.len() == self.names.len() && self.marks.iter().all(|m| valid_mark(m))
+                && self.marks.iter().collect::<std::collections::HashSet<_>>().len() == self.marks.len(), "malformed pass");
         check_sig(home_of(&self.list), &self.sig, &self.bytes(network))
     }
 
@@ -165,6 +167,8 @@ pub struct Entry {
 }
 
 /// The mark of a name that is in the current, whether or not it wants to be found, and the version of the list that brought it.
+/// A list may hold marks that belong to nobody, so that their number does not tell how many are in the current. No node does
+/// that yet, and every node takes such a list: whoever reads one must not take the number of marks for that of members.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct In {
     pub mark: String,
@@ -301,6 +305,9 @@ mod tests {
         p.check(NET).unwrap();
         assert!(p.covers("Pickle") && !p.covers("pickle.snails") && !p.covers("moss"));
         assert!(p.check("other").is_err());
+        let twice = new_mark();
+        let two = [("pickle".into(), twice.clone()), ("bun".into(), twice)];
+        assert!(Pass::issue(&k, NET, &tidepool(&k), &fmt_key(&pickle.public()), &two, true, &now_ts()).check(NET).is_err(), "one mark for two names");
         assert!(p.mark_of("PICKLE") == Some(p.marks[0].as_str()) && p.mark_of("moss").is_none());
         for change in [|p: &mut Pass| p.names.push("moss".into()), |p: &mut Pass| { p.names.push("moss".into()); p.marks.push(new_mark()) },
                        |p: &mut Pass| p.marks[0] = new_mark(), |p: &mut Pass| p.list = p.list.replace("tidepool", "reef"),
@@ -343,6 +350,8 @@ mod tests {
         let mut old = h.clone();
         old.version = 9;
         assert!(old.check(NET, &all, &marks).is_err(), "a version of its own");
+        let padded: Vec<In> = marks.iter().cloned().chain((0..50).map(|_| In { mark: new_mark(), at: 3 })).collect();
+        Head::issue(&k, NET, &id, 3, &now_ts(), &digest(&all, &padded)).check(NET, &all, &padded).unwrap();
         let without = &marks[1..];
         assert!(Head::issue(&k, NET, &id, 3, &now_ts(), &digest(&all, without)).check(NET, &all, without).is_err(), "a card of somebody who is not in it");
     }
