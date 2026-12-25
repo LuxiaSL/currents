@@ -360,8 +360,9 @@ impl Row {
         if self.len > shown {
             m["truncated"] = json!(self.len);
         }
-        // Its "to" is what the sender wrote. Where that says more than who got it, whom an answer to all of them goes to.
-        if let Some(got) = self.got().filter(|got| currents_core::addr::items(&self.recipient).any(|n| !got.contains(&norm(n.as_ref())))) {
+        // Its "to" is what the sender wrote. Where that says more than who got it, whom an answer to all of them goes to. Not for
+        // a post in a private current: its answer goes there, and the list can be long.
+        if let Some(got) = self.got().filter(|_| self.kind == "mail").filter(|got| currents_core::addr::items(&self.recipient).any(|n| !got.contains(&norm(n.as_ref())))) {
             m["got_by"] = json!(got);
         }
         let meta = self.meta.as_deref().and_then(|r| currents_core::current::Meta::parse(r).ok()).unwrap_or_default();

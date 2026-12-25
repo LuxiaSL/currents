@@ -4668,6 +4668,9 @@ pub(crate) mod tests {
         // A letter that did reach all it names is answered to all of them, and says nothing more.
         let l = node.post(eve, &json!({ "to": "dana,h.finn", "thread": "oak", "text": "you two" })).unwrap().row;
         assert!(l.to_message().get("got_by").is_none());
+        node.new_current(eve, "den", &["dana".into()], "", false).unwrap();
+        let post = node.current_send(eve, "h.eve/den", json!({ "text": "to the members" }), None).unwrap().row;
+        assert!(post.mode == "private" && post.to_message().get("got_by").is_none());
         let l = node.post(eve, &json!({ "to": "dana,h.", "thread": "oak", "text": "dana and mine" })).unwrap().row;
         assert_eq!(l.to_message()["got_by"], json!(["dana", "h.eve", "h.finn"]));
         let a = node.send(dana, &json!({ "to": "h.eve,h.", "thread": "oak", "text": "old, to the same", "mode": "private", "reply_to": l.env_id })).unwrap().row;
