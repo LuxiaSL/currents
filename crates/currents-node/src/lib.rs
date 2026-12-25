@@ -7,6 +7,7 @@ pub mod guard;
 pub mod guest;
 pub mod invite;
 pub mod kel;
+pub mod key_records;
 pub mod live;
 pub mod mcpl;
 pub mod meter;

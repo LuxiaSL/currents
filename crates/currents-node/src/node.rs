@@ -282,6 +282,10 @@ pub struct Node {
     grant_failed: std::sync::atomic::AtomicI64,
     /// Whom the guests' nodes may write to here (`guest`).
     pub(crate) guests: Mutex<crate::guest::Guests>,
+    /// The key records each peer has from here.
+    pub(crate) keys_given: Mutex<crate::key_records::Given>,
+    /// This node's own ML-KEM records, by key, whether signed in the hybrid form, and network.
+    issued_kems: Mutex<HashMap<(PublicKey, bool, Option<String>), currents_core::kem::IdentityKem>>,
     /// Held while a sync session stores what it fetched (`net::take_in_order`).
     pub storing: Mutex<()>,
     /// Set once the network is up: how `join` dials an inviting node that does not trust this one yet.
@@ -414,6 +418,8 @@ impl Node {
             lost: Mutex::default(),
             grant_failed: Default::default(),
             guests: Mutex::default(),
+            keys_given: Mutex::default(),
+            issued_kems: Mutex::default(),
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
             live: Mutex::default(),
@@ -539,13 +545,30 @@ impl Node {
     /// holds, then the ones it has from peers. Each is signed by its own identity, so passing them on needs no trust,
     /// and a writer gets the key of a reader whose node it does not sync with (a vouched agent's home) through the
     /// nodes between them.
-    pub fn kem_records(&self) -> Vec<currents_core::kem::IdentityKem> {
+    ///
+    /// `of`: only of these keys.
+    pub fn kem_records(&self, of: Option<&HashSet<PublicKey>>) -> Vec<currents_core::kem::IdentityKem> {
+        let wanted = |k: &PublicKey| of.is_none_or(|of| of.contains(k));
         let bound = self.bound_network(&self.members.read().unwrap());
-        let mut out = vec![self.seed.kem_record(bound.as_deref())];
         let view = self.kel_view();
-        out.extend(self.held().iter().map(|(n, s)| currents_core::kem::IdentityKem::issue(s, view.hybrid(n, &s.public()).is_some(), bound.as_deref())));
+        let held = self.held();
+        let own = std::iter::once((&self.seed, false)).chain(held.iter().map(|(n, s)| (s, view.hybrid(n, &s.public()).is_some())));
+        let mut out = Vec::new();
+        {
+            // Issued once: a hybrid signature differs each time, and a record that differs is sent again (`key_records`).
+            let mut issued = self.issued_kems.lock().unwrap();
+            let mut in_use = HashMap::new();
+            for (seed, hybrid) in own {
+                let at = (seed.public(), hybrid, bound.clone());
+                let record = issued.remove(&at).or_else(|| in_use.get(&at).cloned())
+                    .unwrap_or_else(|| currents_core::kem::IdentityKem::issue(seed, hybrid, bound.as_deref()));
+                if wanted(&at.0) { out.push(record.clone()); }
+                in_use.insert(at, record);
+            }
+            *issued = in_use;
+        }
         let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
-        let mut known: Vec<String> = self.known_identities().iter().map(fmt_key).filter(|k| !seen.contains(k)).collect();
+        let mut known: Vec<String> = self.known_identities().iter().filter(|k| wanted(k)).map(fmt_key).filter(|k| !seen.contains(k)).collect();
         known.sort();
         known.truncate(crate::store::RELAYED_KEMS);
         match self.store.identity_kem_records(&known) {
@@ -5072,7 +5095,7 @@ pub(crate) mod tests {
         assert_eq!(pod.store.revoked_at(&old.node, &old.key).unwrap(), Some(old.ts_ms()));
         assert!(pod.take_cert(&v2).unwrap() && !pod.take_cert(&v1).unwrap());
         assert_eq!(pod.store.cert(&v2.node, &v2.key).unwrap().unwrap(), v2, "bound replaces v1, never the reverse");
-        let record = mac.kem_records().into_iter().find(|r| r.key == v2.key).unwrap();
+        let record = mac.kem_records(None).into_iter().find(|r| r.key == v2.key).unwrap();
         assert!(record.verify(&list, None).unwrap().2);
         pod.store.put_identity_kem(&dana.kem_record(None), false).unwrap();
         pod.store.put_identity_kem(&record, true).unwrap();
@@ -5614,7 +5637,7 @@ pub(crate) mod tests {
         assert_eq!(e.status, 503);
         assert!(e.message.contains("no ML-KEM key for node pod"), "{}", e.message);
         // The pod's identity record (sync `certs`) is enough to bootstrap: a hybrid wrap to its long-lived identity.
-        for r in pod.kem_records() {
+        for r in pod.kem_records(None) {
             let bound = r.verify(&mac.members.read().unwrap(), None).unwrap().2;
             mac.store.put_identity_kem(&r, bound).unwrap();
         }
@@ -6009,7 +6032,7 @@ pub(crate) mod tests {
 
     /// A private current of h.bob's with one letter in it, and the letter's id.
     fn current_with_a_letter(mac: &Node, pod: &Node, bob: &Caller) -> String {
-        for r in pod.kem_records() { mac.store.put_identity_kem(&r, false).unwrap(); }
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
         mac.new_current(bob, "plan", &[], "", false).unwrap();
         mac.current_send(bob, "h.bob/plan", json!({ "text": "from before" }), None).unwrap().row.env_id
     }
@@ -6134,7 +6157,7 @@ pub(crate) mod tests {
     #[test]
     fn a_v2_envelopes_key_travels_only_in_a_v2_grant() {
         let (mac, pod, _, bob) = sealed_net();
-        for r in pod.kem_records() {
+        for r in pod.kem_records(None) {
             mac.store.put_identity_kem(&r, false).unwrap();
         }
         let m = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "pq"})).unwrap());
