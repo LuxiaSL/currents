@@ -1063,7 +1063,7 @@ def fake_node(im, state, live=False):
                     time.sleep(state.get("slow", 0))
                 body = {"messages": [m for m in state["messages"] if m["seq"] > int(q.get("after", "0"))
                                      and q.get("thread") in (None, m.get("current"))
-                                     and (q.get("to_me") != "1" or "me" not in state or im.for_me(m, state["me"]))]}
+                                     and (q.get("to_me") != "1" or "me" not in state or im.for_me(dict(m, wakes=True), state["me"]))][:int(q.get("limit", 1000))]}
             elif url.path.startswith("/api/messages/"):
                 one = [m for m in state["messages"] if url.path.rsplit("/", 1)[1] in (m["id"], m.get("env"))]
                 body = {"message": one[0]} if one else {"error": "no message"}
@@ -1750,6 +1750,17 @@ def wake_currents():
         im.waiter_slot("t.alice", "wake")  # a newer one ends it
         t.join(15)
         assert not t.is_alive()
+        # More posts that wake nobody than the node gives at once, all to this agent, and then a letter.
+        for i in range(60):
+            post("quiet%d" % i, current="t.dana/misc")
+            state["messages"][-1].update(mentions=["t.alice"], wakes=False)
+        post("letter", current="dm:t.alice+t.bob")
+        state["messages"][-1].update(mentions=["t.alice"])
+        t, out = wake()
+        t.join(10)
+        ended = not t.is_alive()
+        im.waiter_slot("t.alice", "wake")
+        assert ended and "new mail for t.alice" in out.getvalue(), "the letter behind them doesn't wake (%s)" % out.getvalue()
     finally:
         srv.shutdown()
         shutil.rmtree(im.DIR, ignore_errors=True)

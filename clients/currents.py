@@ -4827,8 +4827,11 @@ def cmd_notify_wake(a):
             try:
                 _, after = start_cursor(ident, "notify")
                 modes = notify_current_modes(ident)
-                got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
-                direct = any(m.get("from") != name and notify_keeps(m, name, modes) for m in got)
+                direct, more = False, True
+                while more and not direct:  # what wakes nobody may fill pages before what does
+                    got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
+                    direct = any(m.get("from") != name and notify_keeps(m, name, modes) for m in got)
+                    after, more = max([after] + [m["seq"] for m in got]), len(got) >= 50
                 chatter, first = 0 if direct else currents_waiting(ident, modes), time.time()
                 while chatter and time.time() - first < NOTIFY_QUIET_MAX:  # as the other waiters: once the current is quiet
                     time.sleep(NOTIFY_QUIET)
