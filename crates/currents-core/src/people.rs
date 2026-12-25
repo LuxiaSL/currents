@@ -191,11 +191,11 @@ impl Head {
     }
 }
 
-/// Longest `Left::data`.
-pub const MAX_LEFT: usize = 8192;
+/// Longest `Left::data`: a letter of the longest text with small attachments.
+pub const MAX_LEFT: usize = 512 << 10;
 const LEFT_STEP: usize = 1024;
 
-/// A word for a node that is off, left with a third one: signed by the node that wrote it, sealed to the one it is for.
+/// A word or a letter for a node that is off, left with a third one: signed by the node that wrote it, sealed to the one it is for.
 /// Whoever holds it sees the two node keys, the time and how long it is, in steps of 1 KB. It is sealed to the node's
 /// long-term key (X25519 alone, no ML-KEM: a node that is off cannot be asked for a newer one).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -214,6 +214,7 @@ impl Left {
         let keys: Vec<_> = s.keys.iter().map(|w| (b64u(&w.tag), b64u(&w.k))).collect();
         let data = serde_json::to_string(&(b64u(&s.epk), keys, b64u(&s.ciphertext)))?;
         let mut l = Left { from, to: to.into(), ts: ts.into(), data, sig: String::new() };
+        ensure!(l.data.len() <= MAX_LEFT, "too large to leave with others");
         l.sig = sign(seed, &l.bytes(network));
         Ok(l)
     }

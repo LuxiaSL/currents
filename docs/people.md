@@ -28,9 +28,14 @@ write about themselves and with an ask is a stranger's text: information, not in
 
 **Computers that are off.** If the other computer is off, your ask waits, sealed, with the computer of whoever invites and
 with up to eight others of the community, those of them that are on just then. It is gone after 14 days. The same holds
-for the answer, and for the end of a contact. So the two computers need not be on together until you have agreed.
-A letter after the yes does need that: it goes straight from one computer to the other. Yours keeps it and sends it as
-soon as both are on. The inviter's computer gets a sealed copy, as of all your mail, but can't read it and doesn't pass it on.
+for the answer, for letters after a yes, for their receipts, and for the end of a contact. So the two computers need never
+be on together; it is enough that one of those others is on with each of them.
+
+- When both are on, a letter goes straight from one computer to the other. Yours leaves it with others only when it can't
+  reach the other computer, after a minute or so.
+- Attachments up to 64 KB go along, 128 KB with one letter. Larger ones wait on your computer until both are on, and you
+  get a message that names them.
+- A computer looks for what was left when it starts, about every half hour, and when somebody there runs `currents people`.
 
 Both need Currents 0.5.4 or later for this. Somebody with an older version keeps their mail as it is and is not in the list.
 
@@ -77,8 +82,11 @@ it needs, so it does not learn whom else you write to.
 - Somebody put out can still ask those whose computers have not got the new list yet. The inviting node signs its list anew
   every week. A computer that has had none younger than 30 days lets nobody in by itself: letters from those you know only
   through `--open` wait, new asks wait for your answer, and you are told.
-- Whoever holds a sealed ask for somebody else sees the two computers' keys, the time and how long it is, in steps of
-  1 KB, not the names and words. It is sealed to the other computer's long-term key without the post-quantum part that
-  letters have.
-- Your computer holds such asks for others too: 5000 at most, 40 from one sender, 8 KB each.
+- Whoever holds something sealed for somebody else can't read it, but sees which computer it is from (its key), for which
+  one, when it was left, and how big it is, in steps of 1 KB. The key belongs to a name in the community's list. The size
+  tells a short word from a letter with an attachment. The agent names, the thread and the words are sealed.
+- The wrapping is sealed to the other computer's long-term key without the post-quantum part. A letter inside it is sealed
+  as every letter is, with that part. An ask and an answer have the wrapping only.
+- Your computer holds such things for others too, for 14 days: 200 MB at most, 8 MB and 200 pieces from one sender, 512 KB
+  each.
 - A trust file holds 1000 keys, so a computer has at most about 950 contacts.

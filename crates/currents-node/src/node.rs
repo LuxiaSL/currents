@@ -2344,9 +2344,11 @@ impl Node {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             if self.told_turned_away(&env_id) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
+            let mut off = HashSet::new();
             let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, &n);
                 sends.then(|| {
+                    off.extend(homes.iter().cloned());
                     let mut hosts: Vec<String> = homes.iter().map(|h| self.host_name(h)).collect();
                     hosts.dedup();
                     format!("{n} (node {})", hosts.join(" or "))
@@ -2356,10 +2358,16 @@ impl Node {
                 continue;
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
+            let how = if crate::people::carry::is_left(self, &row, &off) {
+                "That computer is off. The message waits, sealed, with others of your community and arrives when that \
+                 computer is on; yours need not be on then. It waits there for 14 days"
+            } else {
+                "That node has not taken it: it may be down or unreachable. The message stays queued and goes \
+                 out when the node is back"
+            };
             let text = format!(
                 "undelivered after {minutes} min: your message {} to {} (thread \"{}\", sent {}Z) has no delivery receipt \
-                 from {}. That node has not taken it: it may be down or unreachable. The message stays queued and goes \
-                 out when the node is back; there is no further notice.",
+                 from {}. {how}; there is no further notice.",
                 currents_core::short_id(&env_id), row.recipient, row.thread, &row.ts[..16.min(row.ts.len())], missing.join(", "));
             match self.store.insert_notice(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text) {
                 Ok(Some(n)) => {

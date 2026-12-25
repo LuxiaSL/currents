@@ -488,10 +488,16 @@ impl ProtocolHandler for PeopleProto {
         let res = async {
             // Not longer: silent connections would hold the places of others.
             let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await??;
-            let req = tokio::time::timeout(Duration::from_secs(4), recv.read_to_end(crate::people::MAX_REQUEST)).await??;
+            let started = tokio::time::Instant::now();
+            let (mut req, mut part) = (Vec::new(), vec![0; 16 << 10]);
+            // A letter left here for somebody else is up to half a megabyte, and may take longer than a word.
+            while let Some(n) = tokio::time::timeout_at(started + Duration::from_secs(if req.len() < 32 << 10 { 4 } else { 25 }), recv.read(&mut part)).await?? {
+                req.extend_from_slice(&part[..n]);
+                anyhow::ensure!(req.len() <= crate::people::MAX_REQUEST, "too long a request");
+            }
             let resp = tokio::task::spawn_blocking(move || crate::people::serve(&node, &peer, &req)).await?;
-            // A whole list is a few hundred kilobytes: more time than a word needs.
-            tokio::time::timeout(Duration::from_secs(20), async {
+            // A whole list is a few hundred kilobytes, and letters are up to a megabyte: more time than a word needs.
+            tokio::time::timeout(Duration::from_secs(40), async {
                 send.write_all(&resp).await?;
                 send.finish()?;
                 conn.closed().await;
@@ -1268,16 +1274,21 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             tracing::debug!("refused a relayed hybrid key record from {}: {e:#}", peer.fmt_short());
         }
     }
-    // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
+    take_kems(node, &trust.kems, &peer.fmt_short().to_string());
+}
+
+/// Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
+pub(crate) fn take_kems(node: &Node, kems: &[currents_core::kem::IdentityKem], from: &str) {
+    let members = node.members.read().unwrap().clone();
     let known = node.known_identities();
-    for record in trust.kems.iter().take(MAX_KEMS) {
+    for record in kems.iter().take(MAX_KEMS) {
         let hybrid = parse_key(&record.key).ok().and_then(|k| node.kel_view().hybrid_key(&k));
         let checked = record.verify(&members, hybrid.as_ref()).and_then(|(key, _, bound)| {
             anyhow::ensure!(known.contains(&key), "not an identity this node knows");
             node.store.put_identity_kem(record, bound)
         });
         if let Err(e) = checked {
-            tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
+            tracing::debug!("refused an ML-KEM key record from {from}: {e:#}");
         }
     }
 }

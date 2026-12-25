@@ -3,7 +3,8 @@
 invites; pickle, biscuit (with bun on the same computer) and gloom have joined, and snail joins with an invite. Nobody
 trusts anybody but moss at first. Checks: nobody is listed without saying so; an ask, a yes, and mail both ways with
 moss's computer off; the list from another member while moss is off; everyone may write to one who allows it; no, end,
-block; somebody put out, and what the others see of it.
+block; letters, a small attachment and receipts between two computers never on together; somebody put out, and what the
+others see of it.
 
   python3 tests/people.py --bin target/debug/currents-node --currents clients/currents.py [--old-bin NODE] [--workdir DIR]
 
@@ -13,6 +14,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -185,6 +187,56 @@ def main():
         net.nodes["g"].start()
         got, t = gets("gloom", "pickle said yes", timeout=120)
         check("gloom gets it, with pickle's computer off", got, "%.1fs" % t)
+
+        # So do letters, small attachments and receipts. gloom and pickle have not been on together since the yes.
+        small, large = os.path.join(work, "moss.txt"), os.path.join(work, "map.bin")
+        with open(small, "w") as f: f.write("soft, wet, green\n" * 100)
+        with open(large, "wb") as f: f.write(os.urandom(300_000))
+        rc, out = cl("gloom", "send", "--to", "pickle", "--file", small, "--file", large, "I drew you a map of the moss")
+        check("gloom writes to pickle, whose computer it has never met", rc == 0, out[-300:])
+        got, t = gets("gloom", "Too large for that, so still only on your computer: map.bin", timeout=120)
+        check("the letter waits with others, and gloom is told which attachment does not", got, "%.1fs" % t)
+        net.nodes["g"].stop()
+        net.nodes["p"].start()
+        got, t = gets("pickle", "I drew you a map of the moss", timeout=120)
+        check("pickle gets the letter, with gloom's computer off", got, "%.1fs" % t)
+
+        def files():
+            m = next((m for m in js("pickle", "read", "--to-me", "--latest", "50") or [] if "map of the moss" in m["text"]), {})
+            return {f["name"]: f["id"] for f in m.get("files", [])}
+
+        def fetched(name, like):
+            out = os.path.join(work, "got-" + name)
+            if os.path.exists(out): os.unlink(out)
+            rc, _ = cl("pickle", "download", files().get(name, "none"), "-o", out)
+            with open(like, "rb") as f: want = f.read()
+            if rc or not os.path.exists(out): return False
+            with open(out, "rb") as f: return f.read() == want
+        check("the small attachment came with it", fetched("moss.txt", small))
+        check("the large one did not", not fetched("map.bin", large))
+        rc, out = cl("pickle", "send", "--to", "gloom", "the moss thanks you")
+        check("pickle answers", rc == 0, out[-300:])
+
+        def held(h, what):
+            # Read only: what this node has left with others.
+            db = sqlite3.connect("file:%s?mode=ro" % os.path.join(work, "data-" + h, "mail.sqlite"), uri=True, timeout=10)
+            try:
+                return db.execute("SELECT COUNT(*) FROM people_carried WHERE at > 0 AND " + what).fetchone()[0]
+            finally:
+                db.close()
+        got, t = wait_for(lambda: held("p", "what LIKE 'receipt %'") and held("p", "what NOT LIKE 'receipt %'"), timeout=120, every=2)
+        check("the answer and the receipt wait with others", got, "%.1fs" % t)
+        net.nodes["p"].stop()
+        net.nodes["g"].start()
+        got, t = gets("gloom", "the moss thanks you", timeout=120)
+        check("gloom gets the answer, with pickle's computer off", got, "%.1fs" % t)
+        sent = [m for m in js("gloom", "sent") or [] if "map of the moss" in m["text"]]
+        check("and the receipt of the first letter", sent and any(r.get("delivered") for r in sent[0]["receipts"]), json.dumps(sent)[-300:])
+        net.nodes["p"].start()
+        got, t = wait_for(lambda: fetched("map.bin", large), timeout=120, every=3)
+        check("the large attachment comes when both are on", got, "%.1fs" % t)
+        check("and the letter is there once", sum("map of the moss" in t for t in mail("pickle")) == 1)
+        net.nodes["p"].stop()
         net.nodes["p"].start()
         sends("gloom", "pickle", "now we are both on")
         rc, out = cl("pickle", "people", "block", "snail")

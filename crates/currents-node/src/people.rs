@@ -27,14 +27,19 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use self::carry::{keys_of, take_keys, Carried, Keys};
 use crate::invite::{allow, edit_trust, operator};
 use crate::net::Unreached;
 use crate::node::{ApiError, Caller, Node};
 
-pub const MAX_REQUEST: usize = 64 << 10;
+pub mod carry;
+
+pub const MAX_REQUEST: usize = 600 << 10;
 pub const MAX_ANSWER: usize = 8 << 20;
 /// The longest sentence an ask carries.
 const MAX_ASK: usize = 300;
+/// The longest `Keys` with one: three key records and the agent's certificates.
+const MAX_KEYS: usize = 32 << 10;
 /// Asks waiting for one agent, and new ones from one node a day.
 const MAX_WAITING: i64 = 200;
 const ASKS_A_DAY: i64 = 20;
@@ -49,13 +54,17 @@ const ASKS_THAT_WAKE: i64 = 3;
 /// A list older than this no longer lets anybody in by itself. The community's node signs it anew every week.
 const LIST_GOOD_MS: i64 = 30 * DAY_MS;
 const SIGN_AGAIN_MS: i64 = 7 * DAY_MS;
-/// Words for nodes that are off, held here for others: in all, by one node, and by one node for one other.
-const HELD: i64 = 5000;
-const HELD_BY_ONE: i64 = 40;
+/// Words and letters for nodes that are off, held here for others: how many and how many bytes, in all and by one node.
+const HELD: i64 = 20_000;
+const HELD_BY_ONE: i64 = 200;
+const HELD_BYTES: i64 = 200 << 20;
+const HELD_BYTES_BY_ONE: i64 = 8 << 20;
 /// Members beside the community's own node with whom something is left for a node, and where that node looks.
 const HOLDERS: usize = 8;
-/// How many come with one answer.
-const HANDED: usize = 50;
+/// What comes with one answer: as many bytes, and at least one.
+const HANDED: usize = 1 << 20;
+/// How many ids one request or answer names.
+const NAMED: usize = 2000;
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
@@ -70,14 +79,16 @@ pub fn init(db: &Connection) -> Result<()> {
             note TEXT NOT NULL DEFAULT '', PRIMARY KEY (community, me));
         CREATE TABLE IF NOT EXISTS people_asks (id INTEGER PRIMARY KEY, mine INTEGER NOT NULL, community TEXT NOT NULL, me TEXT NOT NULL,
             them TEXT NOT NULL, node TEXT NOT NULL, addrs TEXT NOT NULL, words TEXT NOT NULL, state TEXT NOT NULL, made INTEGER NOT NULL,
-            tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0, left_at INTEGER NOT NULL DEFAULT 0, UNIQUE (mine, me, them, node));
+            tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0, left_at INTEGER NOT NULL DEFAULT 0, keys TEXT, UNIQUE (mine, me, them, node));
         CREATE TABLE IF NOT EXISTS people_tell (id INTEGER PRIMARY KEY, community TEXT NOT NULL, left_at INTEGER NOT NULL DEFAULT 0, me TEXT NOT NULL, them TEXT NOT NULL, node TEXT NOT NULL,
             addrs TEXT NOT NULL, what TEXT NOT NULL, made INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0,
             UNIQUE (me, them, node));
         CREATE TABLE IF NOT EXISTS people_contacts (node TEXT NOT NULL, them TEXT NOT NULL, me TEXT NOT NULL, community TEXT NOT NULL,
             how TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (node, them, me));
         CREATE TABLE IF NOT EXISTS people_held (id TEXT PRIMARY KEY, sender TEXT NOT NULL, slot TEXT NOT NULL, for_ TEXT NOT NULL,
-            ts INTEGER NOT NULL, item TEXT NOT NULL, UNIQUE (sender, for_, slot));
+            ts INTEGER NOT NULL, size INTEGER NOT NULL, item TEXT NOT NULL, UNIQUE (sender, for_, slot));
+        CREATE TABLE IF NOT EXISTS people_carried (node TEXT NOT NULL, what TEXT NOT NULL, next INTEGER NOT NULL, tries INTEGER NOT NULL,
+            at INTEGER NOT NULL, PRIMARY KEY (node, what));
         CREATE INDEX IF NOT EXISTS people_held_for ON people_held (for_);
         CREATE TABLE IF NOT EXISTS people_last (node TEXT NOT NULL, them TEXT NOT NULL, me TEXT NOT NULL, at INTEGER NOT NULL,
             PRIMARY KEY (node, them, me));
@@ -98,6 +109,8 @@ pub struct Heard {
     next: HashMap<String, (i64, u32)>,
     /// Per community: when to look next for what others left for this node.
     look: HashMap<String, i64>,
+    /// When to see next which letters have not arrived.
+    carry: i64,
 }
 
 /* What nodes say to each other */
@@ -120,15 +133,31 @@ enum What {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cards: Option<Vec<Card>>,
     },
-    Ask { from: String, to: String, words: String, #[serde(default)] addrs: Vec<String> },
-    /// To a node that asked: `from` says yes or no to `to`.
-    Answer { from: String, to: String, yes: bool },
+    Ask(Words),
+    /// To a node that asked: `from` says yes or no to `to`. With a yes, what it takes to write to `from`.
+    Answer { from: String, to: String, yes: bool, #[serde(default, skip_serializing_if = "Option::is_none")] keys: Option<Keys> },
     /// `from` ends its contact with `to`.
     End { from: String, to: String },
     /// Keep this for a node that is off. `slot`: a later one from the same node for the same one with it takes its place.
     Leave { slot: String, item: Left },
-    /// What was left for the caller. `got`: the ones it has, which can go.
-    Collect { #[serde(default)] got: Vec<String> },
+    /// What was left for the caller. `got`: the ones it has, which can go. `want`: the ones to hand over.
+    Collect { #[serde(default)] got: Vec<String>, #[serde(default)] want: Vec<String> },
+    /// Whether this node is on.
+    Hello,
+    /// Only within a `Left`: letters and receipts for a contact.
+    Carried(Carried),
+}
+
+/// An ask. `keys`: what it takes to write to `from`, once there is a yes.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct Words {
+    from: String,
+    to: String,
+    words: String,
+    #[serde(default)]
+    addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keys: Option<Keys>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -145,7 +174,13 @@ struct Reply {
     pass: Option<Pass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     list: Option<Page>,
-    /// What was left for the caller, by id.
+    /// With a yes to an ask: what it takes to write to that agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keys: Option<Keys>,
+    /// Everything that was left for the caller: id and time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    there: Vec<(String, i64)>,
+    /// What of it the caller wanted, by id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     left: BTreeMap<String, Left>,
     /// Cards not taken: name and why.
@@ -597,8 +632,11 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
         if member || (how.is_some() && !rests) { reached = true } else { out.insert(k); }
     }
     if out.is_empty() { return Ok(()); }
-    // Offered again at each sync, and taken once a new list is here.
-    ensure!(reached || !resting, "no list of the community younger than 30 days, and {} may write here only as one of it", o.header.from);
+    // Looked at again in half an hour, and taken once a new list is here.
+    if !reached && resting {
+        return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))
+            .context(format!("no list of the community younger than 30 days, and {} may write here only as one of it", o.header.from)));
+    }
     ensure!(reached, crate::guest::NOT_INVITED);
     o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
     Ok(())
@@ -643,24 +681,42 @@ fn hold(node: &Node, key: &str, pass: Option<&Pass>, slot: &str, item: &Left) ->
         return Err(bad(400, "not in order"));
     }
     let count = |sql: &str, p: &[&str]| db.query_row(sql, rusqlite::params_from_iter(p), |r| r.get::<_, i64>(0));
-    let there = db.prepare("SELECT 1 FROM people_held WHERE sender = ? AND for_ = ? AND slot = ?")?.exists([key, &item.to, slot])?;
-    if !there && (count("SELECT COUNT(*) FROM people_held", &[])? >= HELD || count("SELECT COUNT(*) FROM people_held WHERE sender = ?", &[key])? >= HELD_BY_ONE) {
+    let raw = serde_json::to_string(item)?;
+    let size = raw.len() as i64;
+    // What it takes the place of counts no more.
+    let before = db.query_row("SELECT size FROM people_held WHERE sender = ? AND for_ = ? AND slot = ?", [key, &item.to, slot], |r| r.get::<_, i64>(0)).optional()?;
+    let (one, more) = (before.is_none() as i64, size - before.unwrap_or(0));
+    if count("SELECT COUNT(*) FROM people_held", &[])? + one > HELD || count("SELECT COUNT(*) FROM people_held WHERE sender = ?", &[key])? + one > HELD_BY_ONE
+        || count("SELECT COALESCE(SUM(size), 0) FROM people_held", &[])? + more > HELD_BYTES
+        || count("SELECT COALESCE(SUM(size), 0) FROM people_held WHERE sender = ?", &[key])? + more > HELD_BYTES_BY_ONE {
         return Ok(Reply::state("full"));
     }
-    let id = b64u(blake3::hash(item.sig.as_bytes()).as_bytes());
-    db.execute("INSERT INTO people_held (id, sender, slot, for_, ts, item) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                ON CONFLICT (sender, for_, slot) DO UPDATE SET id = ?1, ts = ?5, item = ?6 WHERE ts < ?5",
-               params![id, key, slot, item.to, ts, serde_json::to_string(item)?])?;
+    db.execute("INSERT INTO people_held (id, sender, slot, for_, ts, size, item) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT (sender, for_, slot) DO UPDATE SET id = ?1, ts = ?5, size = ?6, item = ?7 WHERE ts < ?5",
+               params![id_of(item), key, slot, item.to, ts, size, raw])?;
     Ok(Reply::state("held"))
 }
 
-fn hand_over(node: &Node, key: &str, pass: Option<&Pass>, got: &[String]) -> Result<Reply, ApiError> {
+/// The same with everybody who has it, so the node it is for fetches it once.
+fn id_of(item: &Left) -> String {
+    b64u(blake3::hash(item.sig.as_bytes()).as_bytes())
+}
+
+fn hand_over(node: &Node, key: &str, pass: Option<&Pass>, got: &[String], want: &[String]) -> Result<Reply, ApiError> {
     let db = node.store.conn();
     vouched(node, &db, pass, key)?;
-    for id in got.iter().take(HANDED) { db.execute("DELETE FROM people_held WHERE id = ? AND for_ = ?", [id.as_str(), key])?; }
-    let mut st = db.prepare("SELECT id, item FROM people_held WHERE for_ = ? ORDER BY ts LIMIT ?")?;
-    let left = st.query_map(params![key, HANDED as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Reply { left: left.into_iter().filter_map(|(id, l)| Some((id, serde_json::from_str(&l).ok()?))).collect(), ..Reply::state("ok") })
+    for id in got.iter().take(NAMED) { db.execute("DELETE FROM people_held WHERE id = ? AND for_ = ?", [id.as_str(), key])?; }
+    let mut st = db.prepare("SELECT id, ts FROM people_held WHERE for_ = ? ORDER BY ts, id LIMIT ?")?;
+    let there = st.query_map(params![key, NAMED as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, i64)>>>()?;
+    let (mut left, mut bytes) = (BTreeMap::new(), 0);
+    for id in want.iter().take(NAMED) {
+        let raw: Option<String> = db.query_row("SELECT item FROM people_held WHERE id = ? AND for_ = ?", [id.as_str(), key], |r| r.get(0)).optional()?;
+        let Some(raw) = raw else { continue };
+        bytes += raw.len();
+        if bytes > HANDED && !left.is_empty() { break; }
+        left.insert(id.clone(), serde_json::from_str(&raw)?);
+    }
+    Ok(Reply { there, left, ..Reply::state("ok") })
 }
 
 /// A word that was left for this node: counts as if the node that signed it had said it over its own connection.
@@ -669,16 +725,21 @@ fn take_left(node: &Node, item: &Left) -> Result<(), ApiError> {
     let ts = currents_core::parse_ts(&item.ts).unwrap_or(0);
     item.check(&net)?;
     if !(now_millis() - TRIED_FOR_MS..now_millis() + 3_600_000).contains(&ts) { return Err(bad(400, "too old, or dated ahead")); }
-    let call: Call = serde_json::from_slice(&item.open(&net, &node.seed)?)?;
+    let plain = item.open(&net, &node.seed).map_err(|_| bad(400, "not sealed to this node"))?;
+    let call: Call = serde_json::from_slice(&plain).map_err(|_| bad(400, "a word this version does not know"))?;
+    if let What::Carried(c) = call.what {
+        if call.network != net { return Err(bad(400, "another network")); }
+        return carry::take(node, &item.from, ts, c);
+    }
     let (from, to, yes) = match &call.what {
-        What::Ask { from, to, .. } => (norm(from), norm(to), None),
-        What::Answer { from, to, yes } => (norm(from), norm(to), Some(*yes)),
+        What::Ask(w) => (norm(&w.from), norm(&w.to), None),
+        What::Answer { from, to, yes, .. } => (norm(from), norm(to), Some(*yes)),
         What::End { from, to } => (norm(from), norm(to), None),
         _ => return Err(bad(400, "nothing to leave with others")),
     };
     if ts <= last_word(&node.store.read(), &item.from, &from, &to)? { return Ok(()); }
     let (ask, c) = match &call.what {
-        What::Ask { addrs, .. } => (Some(addrs.clone()), call.pass.as_ref().map(|p| p.community.clone()).unwrap_or_default()),
+        What::Ask(w) => (Some(w.addrs.clone()), call.pass.as_ref().map(|p| p.community.clone()).unwrap_or_default()),
         _ => (None, asks(&node.store.read(), "mine = 1 AND me = ? AND them = ? AND node = ?", params![to, from, item.from])?.pop().map(|a| a.community).unwrap_or_default()),
     };
     let r = handle(node, &item.from, call, ts)?;
@@ -706,10 +767,19 @@ fn handle(node: &Node, key: &str, call: Call, at: i64) -> Result<Reply, ApiError
             if c.id != community { return Err(bad(403, "the pass is for another community")); }
             Ok(Reply { list: page(&db, &c, have)?, ..Default::default() })
         }
-        What::Ask { from, to, words, addrs } => asked(node, key, call.pass.as_ref(), &from, &to, &words, &addrs, at),
+        What::Ask(w) => {
+            let mut r = asked(node, key, call.pass.as_ref(), &w, at)?;
+            if r.state.as_deref() == Some("yes") {
+                if let Some(k) = &w.keys { take_keys(node, key, k)?; }
+                r.keys = Some(keys_of(node, &w.to)?);
+            }
+            Ok(r)
+        }
+        What::Hello => Ok(Reply::state("ok")),
+        What::Carried(_) => Err(bad(400, "only for a node that is off")),
         What::Leave { slot, item } => hold(node, key, call.pass.as_ref(), &slot, &item),
-        What::Collect { got } => hand_over(node, key, call.pass.as_ref(), &got),
-        What::Answer { from, to, yes } => {
+        What::Collect { got, want } => hand_over(node, key, call.pass.as_ref(), &got, &want),
+        What::Answer { from, to, yes, keys } => {
             let (from, to) = (norm(&from), norm(&to));
             if is_contact(&node.store.read(), key, &from, &to)? { return Ok(Reply::state(if yes { "yes" } else { "none" })); }
             let ask = asks(&node.store.read(), "mine = 1 AND me = ? AND them = ? AND node = ?", params![to, from, key])?.pop();
@@ -718,6 +788,7 @@ fn handle(node: &Node, key: &str, call: Call, at: i64) -> Result<Reply, ApiError
             settle(node, &ask, if yes { "yes" } else { "no" })?;
             // A yes that could not be put to use here (the name is taken) is none.
             let state = if !yes { "no" } else if is_contact(&node.store.read(), key, &from, &to)? { "yes" } else { "none" };
+            if let Some(k) = keys.filter(|_| state == "yes") { take_keys(node, key, &k)?; }
             Ok(Reply::state(state))
         }
         What::End { from, to } => {
@@ -759,8 +830,11 @@ fn own_news(node: &Node, key: &str, have: u64, cards: Option<Vec<Card>>) -> Resu
 }
 
 /// Somebody asks to write to `to`. An agent that is not to be found gets the same answer as one that does not exist.
-fn asked(node: &Node, key: &str, pass: Option<&Pass>, from: &str, to: &str, words: &str, addrs: &[String], at: i64) -> Result<Reply, ApiError> {
-    let (from, to) = (norm(from), norm(to));
+fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> Result<Reply, ApiError> {
+    let (from, to, words, addrs) = (norm(&ask.from), norm(&ask.to), ask.words.as_str(), ask.addrs.as_slice());
+    // Kept until the agent has decided.
+    let keys = ask.keys.as_ref().map(serde_json::to_string).transpose()?;
+    if keys.as_ref().is_some_and(|k| k.len() > MAX_KEYS) { return Err(bad(400, "the ask is not in order")); }
     let c = vouched(node, &node.store.read(), pass, key)?;
     if !valid_name(&from) || !pass.is_some_and(|p| p.covers(&from)) || !plain(words, MAX_ASK) || !valid_addrs(addrs) {
         return Err(bad(400, "the ask is not in order"));
@@ -794,8 +868,8 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, from: &str, to: &str, word
             || count("SELECT COUNT(*) FROM people_asks WHERE mine = 0 AND me = ? AND state = 'waiting'", &[&to])? >= MAX_WAITING {
             return Ok(Reply::state("full"));
         }
-        db.execute("INSERT OR REPLACE INTO people_asks (mine, community, me, them, node, addrs, words, state, made) VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?)",
-                   params![c.id, to, from, key, serde_json::to_string(addrs)?, words, if card.open { "yes" } else { "waiting" }, now])?;
+        db.execute("INSERT OR REPLACE INTO people_asks (mine, community, me, them, node, addrs, words, state, made, keys) VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   params![c.id, to, from, key, serde_json::to_string(addrs)?, words, if card.open { "yes" } else { "waiting" }, now, keys])?;
         said(&db, key, &from, &to, at)?;
         card.open
     };
@@ -1097,6 +1171,8 @@ enum Work {
     Tell(Tell),
     /// See what others left for this node.
     Look(String),
+    /// Letters and receipts a contact's node has not got.
+    Carry(carry::Load),
 }
 
 #[derive(Clone)]
@@ -1168,6 +1244,10 @@ fn due(node: &Node, every: Duration) -> Result<Vec<Work>> {
         }
     }
     node.store.conn().execute("DELETE FROM people_held WHERE ts < ?", [now - TRIED_FOR_MS])?;
+    let step = every.as_millis() as i64;
+    let look = { let mut h = node.people.lock().unwrap(); let due = now >= h.carry; if due { h.carry = now + step / 2; } due };
+    // Younger ones may still arrive by themselves.
+    if look { work.extend(carry::owed(node, step * 2)?.into_iter().map(Work::Carry)); }
     let db = node.store.read();
     work.extend(asks(&db, "mine = 1 AND state = 'waiting' AND next <= ?", [now])?.into_iter().map(Work::Ask));
     work.extend(tells(&db, "next <= ?", [now])?.into_iter().map(Work::Tell));
@@ -1197,6 +1277,7 @@ pub async fn run(node: Arc<Node>, every: Duration) {
                     Work::Refresh(id) => { let r = refresh(&node, &id, wait).await; note(&node, &id, r); }
                     Work::Ask(a) => { let _ = put_ask(&node, a, wait).await; }
                     Work::Tell(t) => { put_tell(&node, t, wait).await; }
+                    Work::Carry(l) => carry::carry(&node, l, every).await,
                     Work::Look(id) => if !look(&node, &id).await {
                         // Nobody was there, or this computer has no network yet: again soon.
                         node.people.lock().unwrap().look.insert(id, now_millis() + every.as_millis() as i64 * 4);
@@ -1249,7 +1330,9 @@ async fn leave_word(node: &Arc<Node>, id: &str, to: &str, pair: String, call: Ve
         Ok((call_of(n, my_pass(n, &c), What::Leave { slot, item }), holders(n, &id, &to)?))
     }).await;
     let Ok((call, whom)) = ready else { return 0 };
-    futures::future::join_all(whom.iter().map(|h| say(node, h, call.clone(), Duration::from_secs(8)))).await.into_iter()
+    // A large one takes longer.
+    let wait = Duration::from_secs(8 + call.len() as u64 / 30_000);
+    futures::future::join_all(whom.iter().map(|h| say(node, h, call.clone(), wait))).await.into_iter()
         .filter(|r| r.as_ref().is_ok_and(|r| r.state.as_deref() == Some("held"))).count()
 }
 
@@ -1261,25 +1344,39 @@ async fn look(node: &Arc<Node>, id: &str) -> bool {
         Ok((my_pass(n, &c), holders(n, &i, &me(n))?))
     }).await;
     let Ok((pass, whom)) = ready else { return true };
-    let none = whom.is_empty();
-    futures::future::join_all(whom.into_iter().map(|h| {
-        let pass = pass.clone();
-        async move {
-            let mut got = Vec::new();
-            for round in 0..20 {
-                let call = call_of(node, pass.clone(), What::Collect { got: std::mem::take(&mut got) });
-                let Ok(r) = say(node, &h, call, Duration::from_secs(15)).await else { return round > 0 };
-                if r.left.is_empty() { break; }
-                let taken = blocking(node, move |n| Ok(r.left.into_iter().filter_map(|(id, item)| match take_left(n, &item) {
-                    Err(e) if e.status >= 500 && item.check(&network(n)).is_ok() => { tracing::warn!("people: a word left for this node: {}", e.message); None }
-                    r => { if let Err(e) = r { tracing::debug!("people: a word left for this node: {}", e.message); } Some(id) }
-                }).collect::<Vec<_>>())).await;
-                got = taken.unwrap_or_default();
-                if got.is_empty() { break; }
-            }
-            true
-        }
-    })).await.into_iter().any(|x| x) || none
+    if whom.is_empty() { return true; }
+    let ask = |h: usize, got: Vec<String>, want: Vec<String>, secs: u64| {
+        let (call, to) = (call_of(node, pass.clone(), What::Collect { got, want }), whom[h].clone());
+        async move { say(node, &to, call, Duration::from_secs(secs)).await.ok().filter(|r| r.error.is_none()) }
+    };
+    // First what is there, from all of them; then each item from one of those who have it, in the order it was left.
+    let answers = futures::future::join_all((0..whom.len()).map(|h| ask(h, vec![], vec![], 15))).await;
+    if answers.iter().all(Option::is_none) { return false; }
+    let mut todo: BTreeMap<(i64, String), Vec<usize>> = BTreeMap::new();
+    for (h, r) in answers.iter().enumerate() {
+        for (id, ts) in r.iter().flat_map(|r| &r.there).take(NAMED) { todo.entry((*ts, id.clone())).or_default().push(h); }
+    }
+    let mut got: Vec<String> = Vec::new();
+    while let Some((first, from)) = todo.iter().next().map(|(k, v)| (k.clone(), v.clone())) {
+        let Some(h) = from.first().copied() else { todo.remove(&first); continue };
+        let want: Vec<String> = todo.iter().filter(|(_, v)| v.contains(&h)).map(|(k, _)| k.1.clone()).take(NAMED).collect();
+        let Some(r) = ask(h, vec![], want, 60).await else { todo.values_mut().for_each(|v| v.retain(|x| *x != h)); continue };
+        // Its id is the hash of its signature: nobody can put another item in its place.
+        let mut items: Vec<(String, Left)> = r.left.into_iter().filter(|(id, l)| *id == id_of(l)).collect();
+        items.sort_by(|a, b| (&a.1.ts, &a.0).cmp(&(&b.1.ts, &b.0)));
+        let handed: HashSet<String> = items.iter().map(|i| i.0.clone()).collect();
+        if !handed.contains(&first.1) { if let Some(v) = todo.get_mut(&first) { v.retain(|x| *x != h); } }
+        todo.retain(|k, _| !handed.contains(&k.1));
+        got.extend(blocking(node, move |n| Ok(items.into_iter().filter_map(|(id, item)| match take_left(n, &item) {
+            Err(e) if e.status >= 500 && item.check(&network(n)).is_ok() => { tracing::debug!("people: left for this node, not taken yet: {}", e.message); None }
+            r => { if let Err(e) = r { tracing::debug!("people: left for this node: {}", e.message); } Some(id) }
+        }).collect::<Vec<_>>())).await.unwrap_or_default());
+    }
+    futures::future::join_all(answers.iter().enumerate().filter_map(|(h, r)| {
+        let done: Vec<String> = r.iter().flat_map(|r| &r.there).filter(|t| got.contains(&t.0)).map(|t| t.0.clone()).take(NAMED).collect();
+        (!done.is_empty()).then(|| ask(h, done, vec![], 15))
+    })).await;
+    true
 }
 
 /// Left with others already, and not so long ago that they may have dropped it or gone.
@@ -1292,7 +1389,8 @@ async fn put_ask(node: &Arc<Node>, ask: Ask, wait: Duration) -> Result<(String, 
     let call = blocking(node, move |n| {
         let c = community(&n.store.read(), &a.community)?.ok_or_else(|| bad(409, "no longer in this community"))?;
         let addrs = own_entry(n).map(|e| e.addrs).unwrap_or_default().into_iter().take(currents_core::people::MAX_ADDRS).collect();
-        Ok(call_of(n, my_pass(n, &c), What::Ask { from: a.me, to: a.them, words: a.words, addrs }))
+        let keys = Some(keys_of(n, &a.me)?);
+        Ok(call_of(n, my_pass(n, &c), What::Ask(Words { from: a.me, to: a.them, words: a.words, addrs, keys })))
     }).await?;
     let said = say(node, &node_at(&ask.node, &ask.addrs), call.clone(), wait).await;
     let mut held = left_lately(ask.left_at);
@@ -1306,7 +1404,11 @@ async fn put_ask(node: &Arc<Node>, ask: Ask, wait: Duration) -> Result<(String, 
     blocking(node, move |n| {
         let (state, why) = match said {
             Ok(r) => match (r.state.as_deref(), r.error) {
-                (Some(s @ ("yes" | "no" | "unknown" | "taken")), _) => { settle(n, &ask, s)?; (s.to_string(), String::new()) }
+                (Some(s @ ("yes" | "no" | "unknown" | "taken")), _) => {
+                    settle(n, &ask, s)?;
+                    if let Some(k) = r.keys.as_ref().filter(|_| s == "yes") { take_keys(n, &ask.node, k)?; }
+                    (s.to_string(), String::new())
+                }
                 (Some(s @ ("waiting" | "full")), _) => (s.to_string(), String::new()),
                 (_, e) => ("refused".into(), crate::node::one_line(&e.unwrap_or_default()).chars().take(200).collect()),
             },
@@ -1325,8 +1427,15 @@ async fn put_ask(node: &Arc<Node>, ask: Ask, wait: Duration) -> Result<(String, 
 /// How it went: "told", "left" with others, or "off".
 async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
     let (from, to) = (t.me.clone(), t.them.clone());
-    let what = if t.what == "end" { What::End { from, to } } else { What::Answer { from, to, yes: t.what == "yes" } };
-    let call = call_of(node, None, what);
+    let call = blocking(node, {
+        let yes = t.what == "yes";
+        let end = t.what == "end";
+        move |n| {
+            let keys = if yes { Some(keys_of(n, &from)?) } else { None };
+            Ok(call_of(n, None, if end { What::End { from, to } } else { What::Answer { from, to, yes, keys } }))
+        }
+    }).await;
+    let call = match call { Ok(c) => c, Err(e) => { tracing::warn!("people: {}", e.message); return "off" } };
     let said = say(node, &node_at(&t.node, &t.addrs), call.clone(), wait).await;
     let mut held = left_lately(t.left_at);
     if matches!(said, Err(Unreached::Failed(_))) && !held && now_millis() - t.made < TRIED_FOR_MS {
@@ -1502,7 +1611,11 @@ fn answer(node: &Node, who: &Caller, name: &str, yes: bool, title: &str) -> Resu
         1 => open.remove(0),
         _ => return Err(bad(409, format!("two different computers ask as {name}: say which community with --community TITLE"))),
     };
-    if yes { add_contact(node, &Contact { node: &ask.node, addrs: &ask.addrs, them: &them, me: &mine, community: &ask.community, how: "yes" })?; }
+    if yes {
+        add_contact(node, &Contact { node: &ask.node, addrs: &ask.addrs, them: &them, me: &mine, community: &ask.community, how: "yes" })?;
+        let keys: Option<Keys> = from_json(node.store.read().query_row("SELECT keys FROM people_asks WHERE id = ?", [ask.id], |r| r.get(0))?);
+        if let Some(k) = keys { take_keys(node, &ask.node, &k)?; }
+    }
     let db = node.store.conn();
     db.execute("UPDATE people_asks SET state = ? WHERE id = ?", params![if yes { "yes" } else { "no" }, ask.id])?;
     queue(&db, &ask.community, &mine, &them, &ask.node, &ask.addrs, if yes { "yes" } else { "no" })?;
@@ -1748,7 +1861,7 @@ mod tests {
     }
 
     fn ask_to(to: &Node, from: &Node, p: Option<Pass>, name: &str, whom: &str) -> Reply {
-        say_to(to, from, p, What::Ask { from: name.into(), to: whom.into(), words: "shall we?".into(), addrs: vec![] })
+        say_to(to, from, p, ask_words(name, whom))
     }
 
     fn state(r: &Reply) -> &str {
@@ -1769,7 +1882,7 @@ mod tests {
         let ask = new_ask(p, &who(p, "pickle"), "biscuit", "shall we?", "").unwrap().unwrap();
         assert_eq!(state(&ask_to(b, p, Some(pass(p)), "pickle", "biscuit")), "waiting");
         answer(b, &who(b, "biscuit"), "pickle", true, "").unwrap();
-        assert_eq!(state(&say_to(p, b, None, What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true })), "yes");
+        assert_eq!(state(&say_to(p, b, None, What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true, keys: None })), "yes");
         assert_eq!(asks(&p.store.read(), "id = ?", [ask.id]).unwrap()[0].state, "yes");
         assert!(trusts(p, b) && trusts(b, p));
     }
@@ -1839,7 +1952,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&hidden).unwrap(), serde_json::to_string(&nobody).unwrap());
         assert!(asks(&b.store.read(), "1 = 1", []).unwrap().is_empty());
         // An answer nobody asked for, and an end by somebody else, do nothing.
-        assert_eq!(state(&say_to(&p, &g, None, What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true })), "none");
+        assert_eq!(state(&say_to(&p, &g, None, What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true, keys: None })), "none");
         agree(&p, &b);
         say_to(&p, &g, None, What::End { from: "biscuit".into(), to: "pickle".into() });
         assert!(trusts(&p, &b) && !trusts(&p, &g));
@@ -1885,15 +1998,16 @@ mod tests {
 
     /// N takes what H has for it. How many there were.
     fn collect(h: &Node, n: &Node) -> usize {
-        let r = say_to(h, n, Some(pass(n)), What::Collect { got: vec![] });
+        let want: Vec<String> = say_to(h, n, Some(pass(n)), What::Collect { got: vec![], want: vec![] }).there.into_iter().map(|t| t.0).collect();
+        let r = say_to(h, n, Some(pass(n)), What::Collect { got: vec![], want });
         for l in r.left.values() { let _ = take_left(n, l); }
         let got: Vec<String> = r.left.keys().cloned().collect();
-        assert!(say_to(h, n, Some(pass(n)), What::Collect { got: got.clone() }).left.is_empty());
+        assert!(say_to(h, n, Some(pass(n)), What::Collect { got: got.clone(), want: got.clone() }).there.is_empty());
         got.len()
     }
 
     fn ask_words(from: &str, to: &str) -> What {
-        What::Ask { from: from.into(), to: to.into(), words: "shall we?".into(), addrs: vec![] }
+        What::Ask(Words { from: from.into(), to: to.into(), words: "shall we?".into(), addrs: vec![], keys: None })
     }
 
     #[test]
@@ -1906,7 +2020,7 @@ mod tests {
         assert_eq!(asks(&b.store.read(), "mine = 0 AND state = 'waiting'", []).unwrap().len(), 1);
         std::thread::sleep(Duration::from_millis(5));
         answer(&b, &who(&b, "biscuit"), "pickle", true, "").unwrap();
-        leave(&g, &b, &p, &now_ts(), What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true });
+        leave(&g, &b, &p, &now_ts(), What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true, keys: None });
         assert_eq!(collect(&g, &p), 1);
         assert!(trusts(&p, &b) && trusts(&b, &p));
         // Over, and somebody hands the old ask in again: nothing comes of it.
@@ -1925,10 +2039,73 @@ mod tests {
         collect(&k, &p);
         let t = tells(&p.store.read(), "1 = 1", []).unwrap();
         assert!(trusts(&p, &b) && t.len() == 1 && t[0].what == "yes" && t[0].community == me(&k));
-        leave(&k, &b, &g, &now_ts(), What::Answer { from: "biscuit".into(), to: "gloom".into(), yes: true });
+        leave(&k, &b, &g, &now_ts(), What::Answer { from: "biscuit".into(), to: "gloom".into(), yes: true, keys: None });
         collect(&k, &g);
         let t = tells(&g.store.read(), "1 = 1", []).unwrap();
         assert!(!trusts(&g, &b) && t.len() == 1 && t[0].what == "end");
+    }
+
+    /// pickle asks and biscuit says yes, each left with gloom: their nodes have never met.
+    fn agree_apart() -> (Node, Node, Node, Node) {
+        let (k, p, b, g) = tidepool();
+        new_ask(&p, &who(&p, "pickle"), "biscuit", "shall we?", "").unwrap().unwrap();
+        let What::Ask(w) = ask_words("pickle", "biscuit") else { unreachable!() };
+        leave(&g, &p, &b, &now_ts(), What::Ask(Words { keys: Some(keys_of(&p, "pickle").unwrap()), ..w }));
+        collect(&g, &b);
+        std::thread::sleep(Duration::from_millis(5));
+        answer(&b, &who(&b, "biscuit"), "pickle", true, "").unwrap();
+        leave(&g, &b, &p, &now_ts(), What::Answer { from: "biscuit".into(), to: "pickle".into(), yes: true, keys: Some(keys_of(&b, "biscuit").unwrap()) });
+        collect(&g, &p);
+        assert!(trusts(&p, &b) && trusts(&b, &p));
+        (k, p, b, g)
+    }
+
+    #[test]
+    fn a_letter_its_attachment_and_its_receipt_go_through_a_third_node() {
+        let (_, p, b, g) = agree_apart();
+        // The yes brought pickle's keys, so biscuit can write at once, sealed as any letter.
+        let writer = who(&b, "biscuit");
+        let file = |name: &str, len: usize| b.upload(&writer, name, "text/plain", &vec![7u8; len]).unwrap()["id"].as_str().unwrap().to_string();
+        let (small, large) = (file("tide.txt", 5000), file("map.txt", 200_000));
+        let sent = b.post(&writer, &json!({ "to": "pickle", "text": "a limpet has two thousand teeth", "mode": "private", "files": [small, large] })).unwrap().row;
+        assert!(serde_json::from_str::<Envelope>(&b.store.envelopes(&[sent.env_id.clone()]).unwrap()[0]).unwrap().v >= currents_core::envelope::V2);
+        assert!(carry::owed(&b, 60_000).unwrap().is_empty(), "it may still arrive by itself");
+        assert_eq!(carry::owed(&b, -1).unwrap()[0].letters, [sent.env_id.clone()]);
+        let (c, too_large) = carry::pack(&b, &sent.env_id).unwrap().unwrap();
+        assert_eq!(too_large, ["map.txt"]);
+        let item = leave(&g, &b, &p, &now_ts(), What::Carried(c));
+        assert_eq!(collect(&g, &p), 1);
+        let got = p.store.row_of(&sent.env_id).unwrap().unwrap();
+        assert_eq!((got.text.as_deref(), got.sender.as_str()), (Some("a limpet has two thousand teeth"), "biscuit"));
+        let ids: Vec<String> = serde_json::from_str::<Vec<Value>>(&got.files).unwrap().iter().map(|f| f["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(p.download(&ids[0], &who(&p, "pickle")).unwrap().1.len(), 5000);
+        assert!(p.download(&ids[1], &who(&p, "pickle")).is_err(), "the large one waits until both are on");
+        take_left(&p, &item).unwrap();
+        // The receipt, the same way back.
+        let receipts = carry::owed(&p, -1).unwrap().remove(0).receipts;
+        assert_eq!(receipts.len(), 1);
+        leave(&g, &p, &b, &now_ts(), What::Carried(Carried { receipts, ..carry::with_keys(&p, "pickle").unwrap() }));
+        assert_eq!(collect(&g, &b), 1);
+        assert_eq!(b.store.receipts_for(&sent.env_id).unwrap().len(), 1);
+        assert!(carry::owed(&b, -1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_letter_left_here_counts_only_from_its_own_node_and_for_a_contact() {
+        let (_, p, b, g) = agree_apart();
+        let id = b.post(&who(&b, "biscuit"), &json!({ "to": "pickle", "text": "psst", "mode": "private" })).unwrap().row.env_id.clone();
+        let letter = || carry::pack(&b, &id).unwrap().unwrap().0;
+        let now = now_millis();
+        assert_eq!(carry::take(&p, &me(&g), now, letter()).unwrap_err().status, 503, "gloom's yes may still come");
+        assert_eq!(carry::take(&p, &me(&g), now - 2 * DAY_MS, letter()).unwrap_err().status, 403);
+        assert_eq!(carry::take(&p, &p.members.read().unwrap().nodes.iter().find(|n| n.names == ["moss"]).unwrap().key.clone(), now, letter()).unwrap_err().status, 400);
+        assert!(p.store.row_of(&id).unwrap().is_none());
+        // Ended meanwhile: it is not taken.
+        let own = letter();
+        part(&p, &who(&p, "pickle"), "biscuit", "end").unwrap();
+        assert!(carry::take(&p, &me(&b), now - 2 * DAY_MS, own).is_err() && p.store.row_of(&id).unwrap().is_none());
+        // Whoever holds it for others takes it from no connection as its own.
+        assert!(say_to(&p, &b, None, What::Carried(letter())).error.is_some());
     }
 
     #[test]
@@ -1943,8 +2120,12 @@ mod tests {
         assert_eq!(state(&hold(&g, &me(&p), Some(&own), "more", &item(now_millis())).unwrap()), "full");
         assert_eq!(state(&hold(&g, &me(&p), Some(&own), "1", &item(now_millis() + 5)).unwrap()), "held", "a later one takes the place of the first");
         assert_eq!(g.store.read().query_row("SELECT COUNT(*) FROM people_held", [], |r| r.get::<_, i64>(0)).unwrap(), HELD_BY_ONE);
+        let long = |to: &Node| Left::issue(&b.seed, &network(&b), &me(to), &now_ts(), &vec![0; 380_000]).unwrap();
+        let held = (0..40).filter(|i| state(&hold(&g, &me(&b), Some(&pass(&b)), &format!("{i}"), &long(&p)).unwrap()) == "held").count() as i64;
+        assert!((10..=HELD_BYTES_BY_ONE / 500_000).contains(&held), "{held} long ones");
+        assert!(Left::issue(&b.seed, &network(&b), &me(&p), &now_ts(), &vec![0; 420_000]).is_err());
         let stranger = Seed::generate();
-        let r: Reply = serde_json::from_slice(&serve(&g, &stranger.public(), &call_of(&p, Some(own), What::Collect { got: vec![] }))).unwrap();
+        let r: Reply = serde_json::from_slice(&serve(&g, &stranger.public(), &call_of(&p, Some(own), What::Collect { got: vec![], want: vec![] }))).unwrap();
         assert_eq!(r.error.as_deref(), Some("refused"));
     }
 

@@ -36,7 +36,10 @@ Currents protects mail from the host it runs on](../README.md#security).
   node counts only between the agents who agreed. A name this host knows, or a look-alike of one, is refused. An agent
   that is not in the list gives the same answer as one that does not exist. An ask or answer for a node that is off is left
   with other members, sealed to that node's key and signed by the sender's; one older than the last word between the two
-  counts no more, so handing it in again does nothing.
+  counts no more, so handing it in again does nothing. A letter to such a contact, its small attachments and its receipts
+  are left the same way when the other node can't be reached. The reader's node takes the letter by the same rules as from
+  a sync with the writer's node, and only while the two are contacts. Holders see the two node keys, the time and the
+  size ([people.md](people.md) lists it).
 - **Who a guest writes to.** A node that joined with a normal invite is trusted for its own names only (`"scoped"` in the
   trust file). The receiving node opens its letters only for the agents in that entry's `share` (the one that invited it)
   and their sessions, for agents here that have written to it or added it to a current, and in a private current, or an open
